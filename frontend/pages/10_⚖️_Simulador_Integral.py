@@ -589,7 +589,58 @@ else:
                     if df_pob is not None and not df_pob.empty: pob_bd = float(df_pob['Total'].iloc[0])
                 except Exception: pass
                 
-                rurh_bd_m3s = float(st.session_state.get('aleph_concesiones_m3s', 0.0))
+                @st.cache_data(ttl=3600, show_spinner=False)
+                def _obtener_rurh_weap_sql(zona_txt, escala_txt):
+                    out = {"n_conc": 0, "q_cons_m3s": 0.0, "q_nocons_m3s": 0.0, "n_vert": 0, "q_vert_m3s": 0.0, "lote": "N/D"}
+                    eng = get_engine()
+                    if eng is None: return out
+                    limp = lambda t: re.sub(r'\s+', ' ', unicodedata.normalize('NFKD', str(t or '')).encode('ascii', 'ignore').decode('utf-8').upper().strip())
+                    z_raw = str(zona_txt or '').replace("CAR:", "").strip()
+                    z_clean = limp(z_raw.split(" - (")[0])
+                    z_key = re.sub(r'[^A-Z0-9]', '', z_clean)
+                    esc = limp(escala_txt)
+                    m_cod = re.search(r'\(([\d\-]+)\)', z_raw)
+                    SUBREG = {
+                        "VALLEDEABURRA": ["MEDELLIN","BELLO","ITAGUI","ENVIGADO","SABANETA","LA ESTRELLA","CALDAS","COPACABANA","GIRARDOTA","BARBOSA"],
+                        "ORIENTE": ["ABEJORRAL","ALEJANDRIA","ARGELIA","EL CARMEN DE VIBORAL","CARMEN DE VIBORAL","COCORNA","CONCEPCION","EL PENOL","PENOL","EL RETIRO","RETIRO","EL SANTUARIO","SANTUARIO","GRANADA","GUARNE","GUATAPE","LA CEJA","LA UNION","MARINILLA","NARINO","RIONEGRO","SAN CARLOS","SAN FRANCISCO","SAN LUIS","SAN RAFAEL","SAN VICENTE","SAN VICENTE FERRER","SONSON"],
+                        "URABA": ["APARTADO","ARBOLETES","CAREPA","CHIGORODO","MURINDO","MUTATA","NECOCLI","SAN JUAN DE URABA","SAN PEDRO DE URABA","TURBO","VIGIA DEL FUERTE"],
+                        "BAJOCAUCA": ["CACERES","CAUCASIA","EL BAGRE","BAGRE","NECHI","TARAZA","ZARAGOZA"],
+                        "MAGDALENAMEDIO": ["CARACOLI","MACEO","PUERTO BERRIO","PUERTO NARE","PUERTO TRIUNFO","YONDO"],
+                        "NORDESTE": ["AMALFI","ANORI","CISNEROS","REMEDIOS","SAN ROQUE","SANTO DOMINGO","SEGOVIA","VEGACHI","YALI","YOLOMBO"],
+                        "NORTE": ["ANGOSTURA","BELMIRA","BRICENO","CAMPAMENTO","CAROLINA","CAROLINA DEL PRINCIPE","DONMATIAS","DON MATIAS","ENTRERRIOS","GOMEZ PLATA","GUADALUPE","ITUANGO","SAN ANDRES DE CUERQUIA","SAN JOSE DE LA MONTANA","SAN PEDRO DE LOS MILAGROS","SANTA ROSA DE OSOS","TOLEDO","VALDIVIA","YARUMAL"],
+                        "OCCIDENTE": ["ABRIAQUI","ANZA","ARMENIA","BURITICA","CANASGORDAS","DABEIBA","EBEJICO","FRONTINO","GIRALDO","HELICONIA","LIBORINA","OLAYA","PEQUE","SABANALARGA","SAN JERONIMO","SANTA FE DE ANTIOQUIA","SANTAFE DE ANTIOQUIA","SOPETRAN","URAMITA"],
+                        "SUROESTE": ["AMAGA","ANDES","ANGELOPOLIS","BETANIA","BETULIA","CAICEDO","CARAMANTA","CIUDAD BOLIVAR","CONCORDIA","FREDONIA","HISPANIA","JARDIN","JERICO","LA PINTADA","MONTEBELLO","PUEBLORRICO","PUEBLO RICO","SALGAR","SANTA BARBARA","TAMESIS","TARSO","TITIRIBI","URRAO","VALPARAISO","VENECIA"]
+                    }
+                    w, par = "TRUE", {}
+                    if "ANTIOQUIA" in z_clean or "DEPARTAMENT" in esc or "NACION" in esc:
+                        w = "TRUE"
+                    elif "CAR" in esc or "AUTORIDAD" in esc or z_key in ("CORANTIOQUIA","CORNARE","CORPOURABA","AMVA","ANLA"):
+                        w, par = "UPPER(TRIM(autoridad)) = :a", {"a": z_key}
+                    elif m_cod:
+                        c = m_cod.group(1).strip()
+                        w, par = "(nss3 = :c OR nss3 LIKE :p)", {"c": c, "p": c + "-%"}
+                    elif z_key in SUBREG:
+                        w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = ANY(:m)", {"m": SUBREG[z_key]}
+                    elif "CUENCA" in esc or "NSS" in esc or "SZH" in esc:
+                        w, par = "translate(UPPER(COALESCE(\"Territorio\", '')), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') LIKE :p", {"p": "%" + z_clean + "%"}
+                    else:
+                        w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = :m", {"m": z_clean}
+                    qc = text("SELECT COUNT(*) FILTER (WHERE es_vigente AND qa_clase IN ('consuntivo','no_consuntivo')) AS n, COALESCE(SUM(CASE WHEN es_vigente AND qa_clase IN ('consuntivo','no_consuntivo') THEN q_consuntivo_m3s ELSE 0 END),0) AS qc, COALESCE(SUM(CASE WHEN es_vigente AND qa_clase='no_consuntivo' THEN q_m3s ELSE 0 END),0) AS qn, MAX(lote_sync) AS l FROM public.vw_sihcli_rurh_concesiones WHERE " + w)
+                    qv = text("SELECT COUNT(*) FILTER (WHERE es_vigente) AS n, COALESCE(SUM(CASE WHEN es_vigente THEN q_vert_m3s ELSE 0 END),0) AS qv FROM public.vw_sihcli_rurh_vertimientos WHERE " + w)
+                    try:
+                        with eng.connect() as conn:
+                            rc = conn.execute(qc, par).mappings().first()
+                            rv = conn.execute(qv, par).mappings().first()
+                        if rc:
+                            out.update(n_conc=int(rc["n"] or 0), q_cons_m3s=float(rc["qc"] or 0), q_nocons_m3s=float(rc["qn"] or 0), lote=str(rc["l"] or "SIRH/CAR"))
+                        if rv:
+                            out.update(n_vert=int(rv["n"] or 0), q_vert_m3s=float(rv["qv"] or 0))
+                    except Exception:
+                        pass
+                    return out
+
+                rurh_weap = _obtener_rurh_weap_sql(territorio_str, nivel_jerarquico)
+                rurh_bd_m3s = float(rurh_weap["q_cons_m3s"])
 
                 # 🛡️ 2. Paneles de Control WEAP (4 Columnas - Sincronizados)
                 wc1, wc2, wc3, wc4 = st.columns(4)
@@ -607,14 +658,15 @@ else:
                     
                 with wc2:
                     st.markdown("##### 👥 Presiones Humanas")
-                    pob_weap = st.number_input("Población Base (hab):", min_value=0.0, value=float(pob_bd), step=1000.0)
+                    pob_weap = st.number_input("Población Base (hab):", min_value=0.0, value=float(pob_bd), step=1000.0, key=f"weap_pob_{clave_slider}_{anio_analisis}")
                     dotacion_weap = st.number_input("Dotación (L/hab/día):", min_value=50, max_value=400, value=150)
                     var_pob = st.slider("Crecimiento Flotante %", 0, 100, 0, 5)
 
                 with wc3:
                     st.markdown("##### 🏭 RURH y Retornos")
                     tope_rurh = max(caudal_medio * 2, rurh_bd_m3s * 1.5, 0.1)
-                    var_rurh = st.slider("Concesiones RURH (m³/s)", 0.0, float(tope_rurh), float(rurh_bd_m3s), 0.01)
+                    var_rurh = st.slider("Concesiones RURH consuntivas (m³/s)", 0.0, float(tope_rurh), float(rurh_bd_m3s), 0.01, key=f"weap_rurh_{clave_slider}")
+                    st.caption(f"💧 {rurh_weap['n_conc']:,} conc. vig. ({rurh_weap['q_cons_m3s']:,.3f} m³/s cons. · {rurh_weap['q_nocons_m3s']:,.2f} m³/s no cons.) | 🚱 {rurh_weap['n_vert']:,} vert. ({rurh_weap['q_vert_m3s']:,.3f} m³/s)")
                     var_retorno = st.slider("Retorno de Aguas %", 0, 100, 80, 5)
                     var_reuso = st.slider("Reuso Industrial %", 0, 100, 0, 5)
 
