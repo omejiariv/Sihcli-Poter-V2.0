@@ -658,6 +658,10 @@ with st.spinner(f"Cruzando datos espacialmente con {nombre_seleccion}..."):
             "uraba": ["apartado", "arboletes", "carepa", "chigorodo", "murindo", "mutata", "necocli", "san juan de uraba", "san pedro de uraba", "turbo", "vigia del fuerte"]
         }
 
+        if 'car_norm' in df_in.columns and ('CAR' in str(nivel_sel_interno).upper() or lugar_key in ('corantioquia','cornare','corpouraba','amva','anla')):
+            mask_c = df_in['car_norm'].astype(str).apply(normalizar_texto) == lugar_norm
+            if mask_c.any(): return df_in[mask_c].copy()
+
         if 'municipio_norm' in df_in.columns:
             serie_mpio = df_in['municipio_norm'].astype(str).apply(normalizar_texto)
             if lugar_key in GRUPOS_TERRITORIALES:
@@ -1864,7 +1868,7 @@ with tab_mapa:
         "4. Caudal Requerido Teórico (Topología por Municipio)"
     ])
     
-    if "Teórica" in var_mapa:
+    if "Teóric" in var_mapa:
         st.caption("Mapa de calor jerárquico (Treemap) basado en cálculos poblacionales.")
         
         # 🚀 FIX DEFINITIVO: Carga Obligatoria de Demografía desde PostgreSQL
@@ -1884,7 +1888,10 @@ with tab_mapa:
             
             def norm_muni(x):
                 if pd.isna(x): return ""
-                return unicodedata.normalize('NFKD', str(x)).encode('ascii', 'ignore').decode('utf-8').upper().strip()
+                return unicodedata.normalize('NFKD', str(x)).encode('ascii', 'ignore').decode('utf-8').lower().strip()
+            if 'Area' in df_mpios.columns:
+                m_tot = df_mpios['Area'].astype(str).str.lower().str.contains('tot', na=False)
+                if m_tot.any(): df_mpios = df_mpios[m_tot].copy()
             df_mpios['municipio_norm'] = df_mpios['municipio'].apply(norm_muni)
             
             col_pob = next((c for c in df_mpios.columns if c.lower() in ['pob_base', 'poblacion_base', 'poblacion', 'pob_total']), None)
@@ -1959,25 +1966,14 @@ with tab_mapa:
         from sqlalchemy import text
         from modules.db_manager import get_engine
         
-        tabla_obj = "public.vw_sihcli_rurh_concesiones" if "Concesión" in var_mapa else "public.vw_sihcli_rurh_vertimientos"
-        col_z = 'q_consuntivo_lps' if "Concesión" in var_mapa else 'q_vert_lps'
-        col_x = 'lon'
-        col_y = 'lat'
-        
-        # 1. Intentar leer desde PostgreSQL
-        df_map = pd.DataFrame()
-        try:
-            with get_engine().connect() as conn:
-                df_map = pd.read_sql(text(f"SELECT * FROM {tabla_obj}"), conn)
-        except Exception:
-            pass # Si la tabla no existe, seguimos en silencio
-            
-        # 2. Fallback a la memoria si PostgreSQL falla (Asegura que Vertimientos siga funcionando)
-        if df_map.empty:
-            if "Concesión" in var_mapa and 'df_c' in locals() and not df_c.empty:
-                df_map = df_c.copy()
-            elif "Vertimiento" in var_mapa and 'df_v' in locals() and not df_v.empty:
-                df_map = df_v.copy()
+        if "Concesión" in var_mapa:
+            df_map = df_c.copy() if ('df_c' in locals() and not df_c.empty) else pd.DataFrame()
+            col_z = 'caudal_lps'
+        else:
+            df_map = df_v.copy() if ('df_v' in locals() and not df_v.empty) else pd.DataFrame()
+            col_z = 'caudal_vert_lps'
+        col_x = 'coordenada_x'
+        col_y = 'coordenada_y'
         
         # Compatibilidad hacia atrás (nombres de columnas antiguos)
         if col_x not in df_map.columns and 'coordenada_x' in df_map.columns:
