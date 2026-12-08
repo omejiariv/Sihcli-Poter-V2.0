@@ -722,11 +722,65 @@ aves = st.session_state.get('ica_aves_calc_met', 0.0)
 demanda_domestica_L_dia = (pob_total * 150) + (bovinos * 40) + (porcinos * 15) + (aves * 0.3)
 demanda_domestica_m3s = (demanda_domestica_L_dia / 1000) / 86400
 
-# Llamamos a las concesiones de la industria y el agro (RURH)
-dem_rurh_m3s = st.session_state.get('aleph_concesiones_m3s', 0.0)
+# 🔌 CONSULTA SQL DIRECTA A VISTAS MAESTRAS RURH/SIRH POR TERRITORIO ACTIVO
+@st.cache_data(ttl=3600, show_spinner=False)
+def obtener_rurh_territorio_sql(zona_txt, escala_txt):
+    import re, unicodedata
+    out = {"n_conc": 0, "q_cons_m3s": 0.0, "q_nocons_m3s": 0.0, "n_vert": 0, "q_vert_m3s": 0.0, "lote": "N/D"}
+    eng = get_engine()
+    if eng is None: return out
+    limp = lambda t: re.sub(r'\s+', ' ', unicodedata.normalize('NFKD', str(t or '')).encode('ascii', 'ignore').decode('utf-8').upper().strip())
+    z_raw = str(zona_txt or '').replace("CAR:", "").strip()
+    z_clean = limp(z_raw.split(" - (")[0])
+    z_key = re.sub(r'[^A-Z0-9]', '', z_clean)
+    esc = limp(escala_txt)
+    m_cod = re.search(r'\(([\d\-]+)\)', z_raw)
+    SUBREG = {
+        "VALLEDEABURRA": ["MEDELLIN","BELLO","ITAGUI","ENVIGADO","SABANETA","LA ESTRELLA","CALDAS","COPACABANA","GIRARDOTA","BARBOSA"],
+        "ORIENTE": ["ABEJORRAL","ALEJANDRIA","ARGELIA","EL CARMEN DE VIBORAL","CARMEN DE VIBORAL","COCORNA","CONCEPCION","EL PENOL","PENOL","EL RETIRO","RETIRO","EL SANTUARIO","SANTUARIO","GRANADA","GUARNE","GUATAPE","LA CEJA","LA UNION","MARINILLA","NARINO","RIONEGRO","SAN CARLOS","SAN FRANCISCO","SAN LUIS","SAN RAFAEL","SAN VICENTE","SAN VICENTE FERRER","SONSON"],
+        "URABA": ["APARTADO","ARBOLETES","CAREPA","CHIGORODO","MURINDO","MUTATA","NECOCLI","SAN JUAN DE URABA","SAN PEDRO DE URABA","TURBO","VIGIA DEL FUERTE"],
+        "BAJOCAUCA": ["CACERES","CAUCASIA","EL BAGRE","BAGRE","NECHI","TARAZA","ZARAGOZA"],
+        "MAGDALENAMEDIO": ["CARACOLI","MACEO","PUERTO BERRIO","PUERTO NARE","PUERTO TRIUNFO","YONDO"],
+        "NORDESTE": ["AMALFI","ANORI","CISNEROS","REMEDIOS","SAN ROQUE","SANTO DOMINGO","SEGOVIA","VEGACHI","YALI","YOLOMBO"],
+        "NORTE": ["ANGOSTURA","BELMIRA","BRICENO","CAMPAMENTO","CAROLINA","CAROLINA DEL PRINCIPE","DONMATIAS","DON MATIAS","ENTRERRIOS","GOMEZ PLATA","GUADALUPE","ITUANGO","SAN ANDRES DE CUERQUIA","SAN JOSE DE LA MONTANA","SAN PEDRO DE LOS MILAGROS","SANTA ROSA DE OSOS","TOLEDO","VALDIVIA","YARUMAL"],
+        "OCCIDENTE": ["ABRIAQUI","ANZA","ARMENIA","BURITICA","CANASGORDAS","DABEIBA","EBEJICO","FRONTINO","GIRALDO","HELICONIA","LIBORINA","OLAYA","PEQUE","SABANALARGA","SAN JERONIMO","SANTA FE DE ANTIOQUIA","SANTAFE DE ANTIOQUIA","SOPETRAN","URAMITA"],
+        "SUROESTE": ["AMAGA","ANDES","ANGELOPOLIS","BETANIA","BETULIA","CAICEDO","CARAMANTA","CIUDAD BOLIVAR","CONCORDIA","FREDONIA","HISPANIA","JARDIN","JERICO","LA PINTADA","MONTEBELLO","PUEBLORRICO","PUEBLO RICO","SALGAR","SANTA BARBARA","TAMESIS","TARSO","TITIRIBI","URRAO","VALPARAISO","VENECIA"]
+    }
+    w, par = "TRUE", {}
+    if "ANTIOQUIA" in z_clean or "DEPARTAMENT" in esc or "NACION" in esc:
+        w = "TRUE"
+    elif "CAR" in esc or "AUTORIDAD" in esc or z_key in ("CORANTIOQUIA","CORNARE","CORPOURABA","AMVA","ANLA"):
+        w, par = "UPPER(TRIM(autoridad)) = :a", {"a": z_key}
+    elif m_cod:
+        c = m_cod.group(1).strip()
+        w, par = "(nss3 = :c OR nss3 LIKE :p)", {"c": c, "p": c + "-%"}
+    elif z_key in SUBREG:
+        w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = ANY(:m)", {"m": SUBREG[z_key]}
+    elif "CUENCA" in esc or "NSS" in esc or "SZH" in esc:
+        w, par = "translate(UPPER(COALESCE(\"Territorio\", '')), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') LIKE :p", {"p": "%" + z_clean + "%"}
+    else:
+        w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = :m", {"m": z_clean}
+    qc = text("SELECT COUNT(*) FILTER (WHERE es_vigente AND qa_clase IN ('consuntivo','no_consuntivo')) AS n, COALESCE(SUM(CASE WHEN es_vigente AND qa_clase IN ('consuntivo','no_consuntivo') THEN q_consuntivo_m3s ELSE 0 END),0) AS qc, COALESCE(SUM(CASE WHEN es_vigente AND qa_clase='no_consuntivo' THEN q_m3s ELSE 0 END),0) AS qn, MAX(lote_sync) AS l FROM public.vw_sihcli_rurh_concesiones WHERE " + w)
+    qv = text("SELECT COUNT(*) FILTER (WHERE es_vigente) AS n, COALESCE(SUM(CASE WHEN es_vigente THEN q_vert_m3s ELSE 0 END),0) AS qv FROM public.vw_sihcli_rurh_vertimientos WHERE " + w)
+    try:
+        with eng.connect() as conn:
+            rc = conn.execute(qc, par).mappings().first()
+            rv = conn.execute(qv, par).mappings().first()
+        if rc:
+            out.update(n_conc=int(rc["n"] or 0), q_cons_m3s=float(rc["qc"] or 0), q_nocons_m3s=float(rc["qn"] or 0), lote=str(rc["l"] or "SIRH/CAR"))
+        if rv:
+            out.update(n_vert=int(rv["n"] or 0), q_vert_m3s=float(rv["qv"] or 0))
+    except Exception:
+        pass
+    return out
 
-# La verdadera Demanda Total
-demanda_m3s = demanda_domestica_m3s + dem_rurh_m3s
+rurh_terr = obtener_rurh_territorio_sql(nombre_zona, escala)
+dem_rurh_m3s = float(rurh_terr["q_cons_m3s"])
+st.session_state['total_concesiones'] = int(rurh_terr["n_conc"])
+st.session_state['volumen_concesionado_m3s'] = float(dem_rurh_m3s)
+st.session_state['total_vertimientos'] = int(rurh_terr["n_vert"])
+st.session_state['volumen_vertimientos_m3s'] = float(rurh_terr["q_vert_m3s"])
+demanda_m3s = max(demanda_domestica_m3s, dem_rurh_m3s) if dem_rurh_m3s > 0 else demanda_domestica_m3s
 
 st.session_state['demanda_total_m3s'] = demanda_m3s
 st.session_state['poblacion_servida'] = pob_total
@@ -739,7 +793,7 @@ origen_pecu = locals().get('origen_pecu', False)
 origen_hidro = locals().get('origen_hidro', False)
 
 if origen_demo and origen_pecu and origen_hidro:
-    st.success(f"✅ **Sincronización Perfecta:** Las matrices maestras y el RURH están en línea.")
+    st.success(f"✅ **Sincronización Perfecta:** RURH/SIRH en línea — 💧 **{rurh_terr['n_conc']:,}** conc. vig. (**{dem_rurh_m3s:,.3f} m³/s** cons. · {rurh_terr['q_nocons_m3s']:,.2f} m³/s no cons.) | 🚱 **{rurh_terr['n_vert']:,}** vert. vig. (**{rurh_terr['q_vert_m3s']:,.3f} m³/s**) · `{rurh_terr['lote']}`.")
     origen_carga = "Modelación SQL Exacta"
 else:
     st.warning(f"⚠️ **Sincronización Parcial:** Faltan datos en uno de los motores para '{nombre_zona}'. Se han activado valores refugio.")
@@ -2633,9 +2687,9 @@ with st.spinner("Sincronizando inventario predial de Supabase..."):
             # 2. ENSAMBLADOR DE NARRATIVA 
             impacto_rio = "grave" if od_pct < 40 else "moderado" if od_pct < 70 else "bajo"
             
-            num_concesiones = st.session_state.get('total_concesiones', 145)
-            vol_concesionado = st.session_state.get('volumen_concesionado_m3s', 2.3)
-            num_vertimientos = st.session_state.get('total_vertimientos', 89)
+            num_concesiones = st.session_state.get('total_concesiones', 0)
+            vol_concesionado = st.session_state.get('volumen_concesionado_m3s', 0.0)
+            num_vertimientos = st.session_state.get('total_vertimientos', 0)
             
             cap2_txt = f"El análisis demográfico y sectorial para {nombre_zona} proyecta una población de {pob_total:,.0f} habitantes para el año {anio_actual}. Esta presión poblacional se complementa con una intensa actividad pecuaria estimada en {bovinos:,.0f} bovinos, {porcinos:,.0f} porcinos y {aves:,.0f} aves. La síntesis de estas dinámicas metabólicas genera una carga orgánica estimada de {carga_total_ton:,.1f} Ton/año de DBO5.\n\n" \
                        f"En términos de gobernanza y administración del recurso, la base de datos espacial registra un total de {num_concesiones} concesiones de agua activas, captando un volumen agregado de {vol_concesionado:.2f} m³/s, y un inventario de {num_vertimientos} permisos de vertimiento formales.\n\n" \
