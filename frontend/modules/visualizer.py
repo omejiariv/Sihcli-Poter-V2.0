@@ -6573,7 +6573,54 @@ def display_enso_system_dynamics_tab(df_monthly_filtered, nombre_zona, gdf_zona=
     pob_total = float(st.session_state.get('aleph_pob_total', 0.0))
     area_km2 = float(st.session_state.get('aleph_area_km2', 0.0))
     altitud_m = float(st.session_state.get('aleph_altitud_m', 1500.0))
-    rurh_m3s = float(st.session_state.get('aleph_concesiones_m3s', 0.0))
+    @st.cache_data(ttl=3600, show_spinner=False)
+    def _rurh_enso_territorio_sql(zona_txt, escala_txt):
+        import re, unicodedata
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+        eng = get_engine()
+        if eng is None:
+            return 0.0
+        limp = lambda t: re.sub(r'\s+', ' ', unicodedata.normalize('NFKD', str(t or '')).encode('ascii', 'ignore').decode('utf-8').upper().strip())
+        z_raw = str(zona_txt or '').replace("CAR:", "").strip()
+        z_clean = limp(z_raw.split(" - (")[0])
+        z_key = re.sub(r'[^A-Z0-9]', '', z_clean)
+        esc = limp(escala_txt)
+        m_cod = re.search(r'\(([\d\-]+)\)', z_raw)
+        SUBREG = {
+            "VALLEDEABURRA": ["MEDELLIN","BELLO","ITAGUI","ENVIGADO","SABANETA","LA ESTRELLA","CALDAS","COPACABANA","GIRARDOTA","BARBOSA"],
+            "ORIENTE": ["ABEJORRAL","ALEJANDRIA","ARGELIA","EL CARMEN DE VIBORAL","CARMEN DE VIBORAL","COCORNA","CONCEPCION","EL PENOL","PENOL","EL RETIRO","RETIRO","EL SANTUARIO","SANTUARIO","GRANADA","GUARNE","GUATAPE","LA CEJA","LA UNION","MARINILLA","NARINO","RIONEGRO","SAN CARLOS","SAN FRANCISCO","SAN LUIS","SAN RAFAEL","SAN VICENTE","SAN VICENTE FERRER","SONSON"],
+            "URABA": ["APARTADO","ARBOLETES","CAREPA","CHIGORODO","MURINDO","MUTATA","NECOCLI","SAN JUAN DE URABA","SAN PEDRO DE URABA","TURBO","VIGIA DEL FUERTE"],
+            "BAJOCAUCA": ["CACERES","CAUCASIA","EL BAGRE","BAGRE","NECHI","TARAZA","ZARAGOZA"],
+            "MAGDALENAMEDIO": ["CARACOLI","MACEO","PUERTO BERRIO","PUERTO NARE","PUERTO TRIUNFO","YONDO"],
+            "NORDESTE": ["AMALFI","ANORI","CISNEROS","REMEDIOS","SAN ROQUE","SANTO DOMINGO","SEGOVIA","VEGACHI","YALI","YOLOMBO"],
+            "NORTE": ["ANGOSTURA","BELMIRA","BRICENO","CAMPAMENTO","CAROLINA","CAROLINA DEL PRINCIPE","DONMATIAS","DON MATIAS","ENTRERRIOS","GOMEZ PLATA","GUADALUPE","ITUANGO","SAN ANDRES DE CUERQUIA","SAN JOSE DE LA MONTANA","SAN PEDRO DE LOS MILAGROS","SANTA ROSA DE OSOS","TOLEDO","VALDIVIA","YARUMAL"],
+            "OCCIDENTE": ["ABRIAQUI","ANZA","ARMENIA","BURITICA","CANASGORDAS","DABEIBA","EBEJICO","FRONTINO","GIRALDO","HELICONIA","LIBORINA","OLAYA","PEQUE","SABANALARGA","SAN JERONIMO","SANTA FE DE ANTIOQUIA","SANTAFE DE ANTIOQUIA","SOPETRAN","URAMITA"],
+            "SUROESTE": ["AMAGA","ANDES","ANGELOPOLIS","BETANIA","BETULIA","CAICEDO","CARAMANTA","CIUDAD BOLIVAR","CONCORDIA","FREDONIA","HISPANIA","JARDIN","JERICO","LA PINTADA","MONTEBELLO","PUEBLORRICO","PUEBLO RICO","SALGAR","SANTA BARBARA","TAMESIS","TARSO","TITIRIBI","URRAO","VALPARAISO","VENECIA"]
+        }
+        w, par = "TRUE", {}
+        if "ANTIOQUIA" in z_clean or "DEPARTAMENT" in esc or "NACION" in esc:
+            w = "TRUE"
+        elif "CAR" in esc or "AUTORIDAD" in esc or z_key in ("CORANTIOQUIA","CORNARE","CORPOURABA","AMVA","ANLA"):
+            w, par = "UPPER(TRIM(autoridad)) = :a", {"a": z_key}
+        elif m_cod:
+            c = m_cod.group(1).strip()
+            w, par = "(nss3 = :c OR nss3 LIKE :p)", {"c": c, "p": c + "-%"}
+        elif z_key in SUBREG:
+            w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = ANY(:m)", {"m": SUBREG[z_key]}
+        elif "CUENCA" in esc or "NSS" in esc or "SZH" in esc:
+            w, par = "translate(UPPER(COALESCE(\"Territorio\", '')), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') LIKE :p", {"p": "%" + z_clean + "%"}
+        else:
+            w, par = "translate(UPPER(TRIM(municipio)), 'ÁÉÍÓÚÜÑ', 'AEIOUUN') = :m", {"m": z_clean}
+        q = text("SELECT COALESCE(SUM(CASE WHEN es_vigente AND qa_clase IN ('consuntivo','no_consuntivo') THEN q_consuntivo_m3s ELSE 0 END),0) FROM public.vw_sihcli_rurh_concesiones WHERE " + w)
+        try:
+            with eng.connect() as conn:
+                val = conn.execute(q, par).scalar()
+            return float(val or 0.0)
+        except Exception:
+            return 0.0
+
+    rurh_m3s = _rurh_enso_territorio_sql(nombre_zona, st.session_state.get('aleph_escala', ''))
     
     # Cálculo de Área (¡Éste ya vimos que funciona perfecto!)
     if area_km2 <= 0 and gdf_zona is not None and not gdf_zona.empty:
