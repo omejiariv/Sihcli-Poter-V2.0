@@ -115,78 +115,66 @@ def cargar_municipios():
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def cargar_vertimientos():
-    gdf = cargar_maestros_nube("vertimientos")
-    if gdf.empty: return pd.DataFrame()
-    
-    df = pd.DataFrame(gdf)
-    df['caudal_vert_lps'] = df.get('Caudal_Lps', 0.0)
-    df['municipio_norm'] = df.get('Municipio', '').apply(normalizar_texto)
-    df['tipo_vertimiento'] = df.get('Tipo_Vertimiento', 'No Registrado')
-    df['car_norm'] = df.get('Autoridad', '').apply(normalizar_texto)
-    
-    if 'geometry' in gdf.columns:
-        centroides = gdf.geometry.centroid
-        df['coordenada_x'] = centroides.x.fillna(0)
-        df['coordenada_y'] = centroides.y.fillna(0)
-        df = df.drop(columns=['geometry'])
-        
-    return df
+    engine = get_engine()
+    if engine is not None:
+        try:
+            with engine.connect() as conn:
+                df = pd.read_sql(text("SELECT * FROM public.vw_sihcli_rurh_vertimientos"), conn)
+            if not df.empty:
+                df['caudal_vert_lps'] = pd.to_numeric(df.get('q_vert_lps', 0.0), errors='coerce').fillna(0.0)
+                df['municipio_norm'] = df.get('municipio', '').apply(normalizar_texto)
+                df['tipo_vertimiento'] = df.get('tipo_vertimiento', 'No Registrado').fillna('No Registrado')
+                df['car_norm'] = df.get('autoridad', '').apply(normalizar_texto)
+                df['Altitud_m'] = pd.to_numeric(df.get('altitud_m', np.nan), errors='coerce')
+                df['coordenada_x'] = pd.to_numeric(df.get('lon', 0.0), errors='coerce').fillna(0.0)
+                df['coordenada_y'] = pd.to_numeric(df.get('lat', 0.0), errors='coerce').fillna(0.0)
+                ct = next((c for c in df.columns if c.lower() == 'territorio'), None)
+                df['Territorio'] = df[ct].fillna('').astype(str).str.strip() if ct else ''
+                return df
+        except Exception as e:
+            st.warning(f"⚠️ Error leyendo vw_sihcli_rurh_vertimientos ({e}).")
+    return pd.DataFrame()
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def cargar_concesiones():
     engine = get_engine()
     if engine is None: return pd.DataFrame()
-        
     try:
-        # 🚀 FIX: Conexión explícita requerida por Pandas moderno
-        query = text("SELECT * FROM concesiones_maestras_rurh_raw")
         with engine.connect() as conn:
-            df = pd.read_sql(query, conn)
-        
+            df = pd.read_sql(text("SELECT * FROM public.vw_sihcli_rurh_concesiones"), conn)
         if df.empty: return pd.DataFrame()
-
-        cols = df.columns.tolist()
-        col_caudal = next((c for c in cols if str(c).lower() in ['caudal_total_requerido_lps', 'caudal_lps', 'caudal', 'caudal_m3s']), None)
-        col_x = next((c for c in cols if str(c).lower() in ['x_coord', 'longitud_w', 'coordenada_x', 'lon', 'x']), None)
-        col_y = next((c for c in cols if str(c).lower() in ['y_coord', 'latitud_n', 'coordenada_y', 'lat', 'y']), None)
-
-        df['caudal_lps'] = pd.to_numeric(df[col_caudal], errors='coerce').fillna(0) if col_caudal else 0.0
-        if col_caudal and 'm3s' in str(col_caudal).lower(): df['caudal_lps'] = df['caudal_lps'] * 1000.0
-
-        df['coordenada_x'] = pd.to_numeric(df[col_x], errors='coerce').fillna(0) if col_x else 0.0
-        df['coordenada_y'] = pd.to_numeric(df[col_y], errors='coerce').fillna(0) if col_y else 0.0
-        
-        col_terr = next((c for c in cols if str(c).lower() == 'territorio'), None)
-        if col_terr: df['Territorio'] = df[col_terr].astype(str).str.strip()
-        
-        col_muni = next((c for c in cols if 'municipio' in str(c).lower()), None)
-        if col_muni: df['municipio_norm'] = df[col_muni].astype(str)
-
-        df['tipo_agua'] = df.get('Tipo_Fuente', 'Superficial')
-        df['uso_detalle'] = df.get('Uso_Agua', 'Consolidado')
-        df['estado'] = df.get('Estado', 'Otorgada')
-        
-        def clasificar_uso(u):
-            u = str(u).lower()
-            if any(x in u for x in ['domestico', 'consumo humano', 'abastecimiento']): return 'Doméstico'
-            elif any(x in u for x in ['agricola', 'pecuario', 'riego']): return 'Agrícola/Pecuario'
-            elif any(x in u for x in ['industrial', 'mineria']): return 'Industrial'
-            else: return 'Doméstico'
-            
-        df['Sector_Sihcli'] = df['uso_detalle'].apply(clasificar_uso)
+        df['caudal_bruto_lps'] = pd.to_numeric(df.get('q_lps', 0.0), errors='coerce').fillna(0.0)
+        df['caudal_lps'] = pd.to_numeric(df.get('q_consuntivo_lps', df['caudal_bruto_lps']), errors='coerce').fillna(0.0)
+        df['coordenada_x'] = pd.to_numeric(df.get('lon', 0.0), errors='coerce').fillna(0.0)
+        df['coordenada_y'] = pd.to_numeric(df.get('lat', 0.0), errors='coerce').fillna(0.0)
+        ct = next((c for c in df.columns if c.lower() == 'territorio'), None)
+        df['Territorio'] = df[ct].fillna('').astype(str).str.strip() if ct else ''
+        df['municipio_norm'] = df.get('municipio', '').apply(normalizar_texto)
+        df['car_norm'] = df.get('autoridad', '').apply(normalizar_texto)
+        df['tipo_agua'] = df.get('tipo_recurso', 'Superficial').apply(lambda v: 'Subterránea' if 'subterr' in normalizar_texto(v) else 'Superficial')
+        df['uso_detalle'] = df.get('uso_principal', 'No especificado').fillna('No especificado')
+        df['estado'] = df.get('estado', 'Activo').fillna('Activo')
+        df['es_vigente'] = df.get('es_vigente', True).fillna(True).astype(bool)
+        df['qa_clase'] = df.get('qa_clase', 'consuntivo').fillna('consuntivo')
+        def cls_uso(row):
+            qa = str(row.get('qa_clase', '')).lower()
+            u = normalizar_texto(row.get('uso_detalle', ''))
+            if qa == 'no_consuntivo' or any(x in u for x in ['generaci', 'energ', 'hidroel', 'acuic', 'piscic']): return 'No Consuntivo (Energía/Acuíc.)'
+            if any(x in u for x in ['domest', 'consumo humano', 'abastec']): return 'Doméstico'
+            if any(x in u for x in ['agric', 'pecuar', 'riego']): return 'Agrícola/Pecuario'
+            if any(x in u for x in ['industr', 'miner']): return 'Industrial'
+            return 'Consuntivo General (SIRH)'
+        df['Sector_Sihcli'] = df.apply(cls_uso, axis=1)
         return df
     except Exception as e:
-        st.error(f"Error cargando concesiones RURH: {e}")
+        st.error(f"Error cargando vw_sihcli_rurh_concesiones: {e}")
         return pd.DataFrame()
 
-# ==============================================================================
-# 🚀 FIX: ENCENDIDO DEL RURH EN LA TELEMETRÍA (NIVEL GLOBAL)
-# ==============================================================================
-# Invocamos la función y enviamos silenciosamente la data a la memoria del Aleph
 df_rurh_global = cargar_concesiones()
 if not df_rurh_global.empty:
-    st.session_state['aleph_concesiones_m3s'] = df_rurh_global['caudal_lps'].sum() / 1000.0
-    st.session_state['aleph_rurh_puntos'] = len(df_rurh_global)
+    mv = df_rurh_global['es_vigente'] & df_rurh_global['qa_clase'].isin(['consuntivo', 'no_consuntivo'])
+    st.session_state['aleph_concesiones_m3s'] = float(df_rurh_global.loc[mv, 'caudal_lps'].sum() / 1000.0)
+    st.session_state['aleph_rurh_puntos'] = int(len(df_rurh_global))
         
 @st.cache_data(show_spinner=False, ttl=3600)
 def cargar_maestros_pecuarios():
@@ -251,11 +239,9 @@ dict_pecuarios = None
 df_bovinos, df_porcinos, df_aves = None, None, None
 
 # Solo cargamos las concesiones si realmente lo necesitamos para la telemetría global rápida
-df_concesiones_raw = cargar_concesiones()
+df_concesiones_raw = df_rurh_global if not df_rurh_global.empty else cargar_concesiones()
 if not df_concesiones_raw.empty:
-    st.session_state['aleph_concesiones_m3s'] = df_concesiones_raw['caudal_lps'].sum() / 1000.0
-    st.session_state['aleph_rurh_puntos'] = len(df_concesiones_raw)
-    st.sidebar.info(f"📍 Módulo RURH Activo: {len(df_concesiones_raw)} concesiones.")
+    st.sidebar.info(f"📍 RURH Maestro Activo: {len(df_concesiones_raw):,} concesiones.")
 
 # ==============================================================================
 # 🌍 1. SELECTOR ESPACIAL Y RECEPTOR DE CONTEXTO (SÍNTESIS UNIFICADA)
@@ -724,15 +710,14 @@ with st.spinner(f"Cruzando datos espacialmente con {nombre_seleccion}..."):
     # ---------------------------------------------------------
     if df_vertimientos is None: df_vertimientos = cargar_vertimientos()
     if df_vertimientos is not None and not df_vertimientos.empty:
-        cols_v = [c for c in df_vertimientos.columns if c in ['caudal_vert_lps', 'tipo_vertimiento', 'coordenada_x', 'coordenada_y', 'municipio_norm', 'car_norm', 'Territorio']]
-        df_v = aplicar_filtro_maestro(df_vertimientos[cols_v], nombre_seleccion, poligono_preparado, es_todo_antioquia)
+        cv = [c for c in df_vertimientos.columns if c in ['autoridad','expediente','estado','es_vigente','vigencia_fin','municipio','municipio_norm','fuente_receptora','tipo_vertimiento','caudal_vert_lps','qa_clase','qa_motivo','Altitud_m','coordenada_x','coordenada_y','car_norm','Territorio','lote_sync']]
+        df_v = aplicar_filtro_maestro(df_vertimientos[cv], nombre_seleccion, poligono_preparado, es_todo_antioquia)
     else: df_v = pd.DataFrame()
-
     if df_concesiones is None: df_concesiones = df_concesiones_raw if 'df_concesiones_raw' in locals() else cargar_concesiones()
     if df_concesiones is not None and not df_concesiones.empty:
-        cols_c = [c for c in df_concesiones.columns if c in ['caudal_lps', 'tipo_agua', 'Sector_Sihcli', 'coordenada_x', 'coordenada_y', 'uso_detalle', 'estado', 'Territorio', 'municipio_norm', 'car_norm']]
-        df_c = aplicar_filtro_maestro(df_concesiones[cols_c], nombre_seleccion, poligono_preparado, es_todo_antioquia)
-        if not df_c.empty: df_c['caudal_lps'] = pd.to_numeric(df_c['caudal_lps'], errors='coerce').fillna(0.5)
+        cc = [c for c in df_concesiones.columns if c in ['autoridad','expediente','estado','es_vigente','vigencia_fin','municipio','municipio_norm','fuente','tipo_agua','Sector_Sihcli','uso_detalle','caudal_lps','caudal_bruto_lps','qa_clase','qa_motivo','coordenada_x','coordenada_y','Territorio','car_norm','lote_sync']]
+        df_c = aplicar_filtro_maestro(df_concesiones[cc], nombre_seleccion, poligono_preparado, es_todo_antioquia)
+        if not df_c.empty: df_c['caudal_lps'] = pd.to_numeric(df_c['caudal_lps'], errors='coerce').fillna(0.0)
     else: df_c = pd.DataFrame()
 
     if not es_todo_antioquia:
@@ -945,23 +930,24 @@ with tab_demanda:
     q_efectivo_agr = q_necesario_agr / (1 - (perd_agr/100)) if perd_agr < 100 else q_necesario_agr
     q_efectivo_ind = q_necesario_ind / (1 - (perd_ind/100)) if perd_ind < 100 else q_necesario_ind
     
-    # Análisis Legal
-    q_sup, q_sub, q_legal_agr, q_legal_ind = 0.0, 0.0, 0.0, 0.0
+    # Análisis Legal (Matriz Maestra RURH/SIRH — solo vigentes consuntivos)
+    q_sup, q_sub, q_legal_agr, q_legal_ind, q_legal_sirh_gen, q_no_consuntivo_lps = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     df_usos_detalle = pd.DataFrame()
-    
     if 'df_c' in locals() and not df_c.empty:
-        df_filtro_c = df_c.copy()
-        df_dom = df_filtro_c[df_filtro_c['Sector_Sihcli'] == 'Doméstico']
-        q_sup = df_dom[df_dom['tipo_agua'] == 'Superficial']['caudal_lps'].sum()
-        q_sub = df_dom[df_dom['tipo_agua'] == 'Subterránea']['caudal_lps'].sum()
-        q_legal_agr = df_filtro_c[df_filtro_c['Sector_Sihcli'] == 'Agrícola/Pecuario']['caudal_lps'].sum()
-        q_legal_ind = df_filtro_c[df_filtro_c['Sector_Sihcli'] == 'Industrial']['caudal_lps'].sum()
-        
-        if 'uso_detalle' in df_filtro_c.columns:
-            df_usos_detalle = df_filtro_c.groupby(['uso_detalle', 'tipo_agua'])['caudal_lps'].sum().reset_index()
-            df_usos_detalle.rename(columns={'uso_detalle':'Uso Específico', 'tipo_agua':'Fuente', 'caudal_lps':'Caudal (L/s)'}, inplace=True)
-            df_usos_detalle = df_usos_detalle.sort_values(by='Caudal (L/s)', ascending=False)
-            
+        df_vig = df_c[df_c['es_vigente'] == True].copy() if 'es_vigente' in df_c.columns else df_c.copy()
+        df_dom = df_vig[df_vig['Sector_Sihcli'] == 'Doméstico']
+        q_sup = float(df_dom[df_dom['tipo_agua'] == 'Superficial']['caudal_lps'].sum())
+        q_sub = float(df_dom[df_dom['tipo_agua'] == 'Subterránea']['caudal_lps'].sum())
+        q_legal_agr = float(df_vig[df_vig['Sector_Sihcli'] == 'Agrícola/Pecuario']['caudal_lps'].sum())
+        q_legal_ind = float(df_vig[df_vig['Sector_Sihcli'] == 'Industrial']['caudal_lps'].sum())
+        q_legal_sirh_gen = float(df_vig[df_vig['Sector_Sihcli'] == 'Consuntivo General (SIRH)']['caudal_lps'].sum())
+        if 'qa_clase' in df_vig.columns and 'caudal_bruto_lps' in df_vig.columns:
+            q_no_consuntivo_lps = float(df_vig[df_vig['qa_clase'] == 'no_consuntivo']['caudal_bruto_lps'].sum())
+        if 'uso_detalle' in df_vig.columns:
+            gc = [c for c in ['autoridad', 'uso_detalle', 'tipo_agua', 'qa_clase'] if c in df_vig.columns]
+            df_usos_detalle = df_vig.groupby(gc)['caudal_lps'].sum().reset_index()
+            df_usos_detalle.rename(columns={'autoridad':'Autoridad','uso_detalle':'Uso Específico','tipo_agua':'Fuente','qa_clase':'QA/QC','caudal_lps':'Caudal Consuntivo (L/s)'}, inplace=True)
+            df_usos_detalle = df_usos_detalle.sort_values(by='Caudal Consuntivo (L/s)', ascending=False)
     q_concesionado_dom = q_sup + q_sub
 
     # 🚀 4. KPIs GLOBALES DE DEMANDA (OUTPUTS PROMINENTES)
@@ -1973,10 +1959,10 @@ with tab_mapa:
         from sqlalchemy import text
         from modules.db_manager import get_engine
         
-        tabla_obj = "concesiones_maestras_rurh_raw" if "Concesión" in var_mapa else "matriz_vertimientos_raw"
-        col_z = 'Caudal_Lps' if "Concesión" in var_mapa else 'caudal_vert_lps'
-        col_x = 'x_coord' 
-        col_y = 'y_coord'
+        tabla_obj = "public.vw_sihcli_rurh_concesiones" if "Concesión" in var_mapa else "public.vw_sihcli_rurh_vertimientos"
+        col_z = 'q_consuntivo_lps' if "Concesión" in var_mapa else 'q_vert_lps'
+        col_x = 'lon'
+        col_y = 'lat'
         
         # 1. Intentar leer desde PostgreSQL
         df_map = pd.DataFrame()
@@ -2072,7 +2058,7 @@ with tab_mapa:
                     ))
 
                 if mostrar_puntos:
-                    col_info = 'Sector_Sihcli' if 'Sector_Sihcli' in df_plot.columns else 'Uso_Agua' if 'Uso_Agua' in df_plot.columns else None
+                    col_info = 'uso_principal' if 'uso_principal' in df_plot.columns else ('tipo_vertimiento' if 'tipo_vertimiento' in df_plot.columns else None)
                     if not col_info: col_info = df_plot.columns[0] # Fallback
                     etiquetas = df_plot[col_info].fillna("Desconocido").astype(str) + "<br>Caudal: " + df_plot[col_z].round(2).astype(str) + " L/s"
                     fig_dens.add_trace(go.Scattermapbox(
@@ -2103,35 +2089,35 @@ with tab_mapa:
 # TAB 6: EXPLORADOR SIRENA Y VERTIMIENTOS
 # ------------------------------------------------------------------------------
 with tab_sirena:
-    st.header("📊 Explorador Ambiental Avanzado")
-    st.info(f"📍 **Contexto Global Activo:** Estás navegando la base de datos bajo la lupa de: **{nivel_sel_interno} - {nombre_seleccion}**.")
-    
-    # 🚀 LA VERDADERA CONEXIÓN: La tabla es un espejo EXACTO del mapa de concesiones
-    if 'df_c' in locals() and not df_c.empty:
-        df_exp = df_c.copy()
-        
-        c_exp1, c_exp2 = st.columns([2, 1.5])
-        with c_exp1:
+    st.header("📊 Explorador Ambiental Avanzado (Matrices Maestras SIRH / CAR)")
+    st.info(f"📍 **Contexto Global Activo:** **{nivel_sel_interno} - {nombre_seleccion}**.")
+    c1, c2 = st.columns([2, 1])
+    mat = c1.radio("Matriz:", ["💧 Concesiones RURH (Maestra)", "🚱 Vertimientos SIRH (Maestra)"], horizontal=True)
+    vig = c2.checkbox("✅ Solo vigentes", value=True)
+    if "Concesiones" in mat:
+        df_exp = df_c.copy() if ('df_c' in locals() and not df_c.empty) else pd.DataFrame()
+        cq = 'caudal_lps'
+        og = [c for c in ["autoridad","qa_clase","Sector_Sihcli","uso_detalle","tipo_agua","estado"] if c in df_exp.columns]
+    else:
+        df_exp = df_v.copy() if ('df_v' in locals() and not df_v.empty) else pd.DataFrame()
+        cq = 'caudal_vert_lps'
+        og = [c for c in ["autoridad","tipo_vertimiento","estado","qa_clase"] if c in df_exp.columns]
+    if not df_exp.empty and vig and 'es_vigente' in df_exp.columns:
+        df_exp = df_exp[df_exp['es_vigente'] == True].copy()
+    if not df_exp.empty:
+        e1, e2 = st.columns([2, 1.5])
+        with e1:
             st.subheader(f"Registros Encontrados: {len(df_exp):,}")
-            
-            if len(df_exp) > 1000:
-                st.caption("⚠️ **Protección activada:** Se muestran los primeros 1,000 registros para evitar colapsar el navegador.")
-                df_view_exp = df_exp.head(1000).astype(str)
-            else:
-                df_view_exp = df_exp.astype(str)
-                
-            st.dataframe(df_view_exp, width="stretch")
-            
-        with c_exp2:
-            if df_exp['caudal_lps'].sum() > 0:
-                agrupador = st.selectbox("Agrupar Concesiones por:", ["tipo_agua", "Sector_Sihcli", "uso_detalle", "estado"], index=0)
-                df_agg = df_exp.groupby(agrupador)['caudal_lps'].sum().reset_index()
-                import plotly.express as px
-                fig_exp = px.pie(df_agg[df_agg['caudal_lps']>0], values='caudal_lps', names=agrupador, hole=0.4, title=f"Total: {df_agg['caudal_lps'].sum():,.1f} L/s")
+            st.dataframe(df_exp.head(1000).astype(str), width="stretch", hide_index=True)
+        with e2:
+            if cq in df_exp.columns and df_exp[cq].sum() > 0 and og:
+                agr = st.selectbox("Agrupar caudal por:", og, index=0)
+                da = df_exp.groupby(agr)[cq].sum().reset_index()
+                fig_exp = px.pie(da[da[cq] > 0], values=cq, names=agr, hole=0.4, title=f"Total: {da[cq].sum():,.1f} L/s ({da[cq].sum()/1000.0:,.3f} m³/s)")
                 fig_exp.update_traces(textposition='inside', textinfo='value+label')
                 st.plotly_chart(fig_exp, width="stretch")
     else:
-        st.warning("⚠️ No hay registros espaciales o semánticos válidos en la zona seleccionada.")
+        st.warning("⚠️ No hay registros válidos en la zona seleccionada.")
 
 # ------------------------------------------------------------------------------
 # TAB 7: ANÁLISIS SECTORIAL DE EXTERNALIDADES (NIVEL AVANZADO)
