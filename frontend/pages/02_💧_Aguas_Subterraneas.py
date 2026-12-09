@@ -973,21 +973,36 @@ if gdf_zona is not None:
             st.markdown("<style>.leaflet-tooltip {white-space: normal !important; max-width: 300px;}</style>", unsafe_allow_html=True)
 
             # --- 1. CAPAS HIDROGEOLÓGICAS (VECTOR CON COLORES Y HOVER) ---
+            hidro_legend_items = []
             if hasattr(hydrogeo_utils, 'cargar_capas_gis_optimizadas'):
-                try: 
+                try:
                     layers = hydrogeo_utils.cargar_capas_gis_optimizadas(engine, [min_lon-pad, min_lat-pad, max_lon+pad, max_lat+pad])
                     
-                    if 'hidro' in layers:
+                    if 'hidro' in layers and layers['hidro'] is not None and not layers['hidro'].empty:
                         gdf_hidro = layers['hidro']
                         cols_tooltip = [c for c in gdf_hidro.columns if c.lower() not in ['geometry', 'geom', 'shape', 'id', 'objectid', 'index']][:4]
+                        col_hidro_lbl = cols_tooltip[0] if cols_tooltip else next((c for c in gdf_hidro.columns if c.lower() not in ['geometry', 'geom']), None)
                         
-                        # 🚀 FIX 1: Generador de colores únicos y traslúcidos basados en el nombre de la unidad
                         import hashlib
-                        def obtener_color_unico(feature):
-                            props = list(feature['properties'].values())
-                            val = str(props[0]) if props else "default"
-                            hash_obj = hashlib.md5(val.encode())
-                            return '#' + hash_obj.hexdigest()[:6]
+                        def _color_hidro_val(val_txt):
+                            return '#' + hashlib.md5(str(val_txt or 'default').encode()).hexdigest()[:6]
+
+                        def obtener_color_unico(feature, _col=col_hidro_lbl):
+                            props = feature.get('properties', {})
+                            if _col and _col in props:
+                                val = props.get(_col)
+                            else:
+                                vals = list(props.values())
+                                val = vals[0] if vals else 'default'
+                            return _color_hidro_val(val)
+
+                        if col_hidro_lbl and col_hidro_lbl in gdf_hidro.columns:
+                            seen_h = set()
+                            for v_raw in gdf_hidro[col_hidro_lbl].dropna().astype(str):
+                                v_clean = v_raw.strip()
+                                if v_clean and v_clean not in seen_h:
+                                    seen_h.add(v_clean)
+                                    hidro_legend_items.append((v_clean, _color_hidro_val(v_clean)))
 
                         folium.GeoJson(
                             gdf_hidro, 
@@ -996,11 +1011,11 @@ if gdf_zona is not None:
                                 'fillColor': obtener_color_unico(feature), 
                                 'color': '#2c3e50', 
                                 'weight': 1, 
-                                'fillOpacity': 0.5 # 👈 Traslucidez
+                                'fillOpacity': 0.5
                             },
                             tooltip=folium.GeoJsonTooltip(fields=cols_tooltip) if cols_tooltip else None
                         ).add_to(m)
-                except Exception as e: 
+                except Exception as e:
                     pass
 
             # --- 2. CAPA DE COBERTURAS (VECTORIAL CON HOVER INTERACTIVO) ---
@@ -1030,25 +1045,85 @@ if gdf_zona is not None:
                 except Exception as e:
                     st.warning(f"No se pudo cargar la capa de coberturas en el mapa: {e}")
 
-            # --- 3. LEYENDA FLOTANTE DE COBERTURAS (SINCRONIZADA CON LAND_COVER_COLORS) ---
+            # --- 3. LEYENDA CARTOGRÁFICA INTEGRAL Y DINÁMICA (FIJA Y COLAPSABLE) ---
             from branca.element import Template, MacroElement
-            leyenda_html = """
-            {% macro html(this, kwargs) %}
-            <div style="position: absolute; bottom: 30px; left: 30px; width: 195px; height: auto; 
-                background-color: white; z-index:999999; font-size:12px; border:2px solid grey; 
-                padding: 10px; border-radius: 5px; box-shadow: 2px 2px 5px rgba(0,0,0,0.3); pointer-events: auto;">
-                <b>Coberturas 2026</b><br>
-                <i style="background: #228B22; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Bosque<br>
-                <i style="background: #9ACD32; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Veg. Arbustiva<br>
-                <i style="background: #F4A460; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Pastos<br>
-                <i style="background: #006400; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Cultivos<br>
-                <i style="background: #A9A9A9; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Zonas Urbanas<br>
-                <i style="background: #8B4513; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Suelo Desnudo<br>
-                <i style="background: #0000FF; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Agua / Humedal<br>
-                <hr style="margin:5px 0;border:none;border-top:1px solid #cbd5e1;"><b>Pozos Subterráneos</b><br><i style="background:#0284c7;border-radius:50%;width:10px;height:10px;display:inline-block;margin-right:4px;"></i>Corant. <i style="background:#16a34a;border-radius:50%;width:10px;height:10px;display:inline-block;margin:0 4px;"></i>Corn.<br><i style="background:#9333ea;border-radius:50%;width:10px;height:10px;display:inline-block;margin-right:4px;"></i>AMVA <i style="background:#ea580c;border-radius:50%;width:10px;height:10px;display:inline-block;margin:0 4px;"></i>Urabá<br>
+            import html as _html
+
+            _COL_AUT_LEG = {
+                'AMVA': ('#9333ea', 'AMVA'),
+                'CORANTIOQUIA': ('#0284c7', 'Corantioquia'),
+                'CORPOURABA': ('#ea580c', 'Corpourabá'),
+                'CORNARE': ('#16a34a', 'Cornare'),
+                'ANLA': ('#dc2626', 'ANLA'),
+            }
+            _pozos_leg_rows = ""
+            if mostrar_pozos_ctx and gdf_pozos_map is not None and not gdf_pozos_map.empty and 'Autoridad' in gdf_pozos_map.columns:
+                _vc_aut = gdf_pozos_map['Autoridad'].astype(str).str.upper().str.strip().value_counts()
+                for _aut_k, _aut_n in _vc_aut.items():
+                    _c_hex, _c_lbl = _COL_AUT_LEG.get(_aut_k, ('#0f766e', _aut_k.title()))
+                    _pozos_leg_rows += (
+                        f"<div style='display:flex;align-items:center;gap:6px;margin:2px 0;'>"
+                        f"<span style='background:{_c_hex};border:1px solid #fff;box-shadow:0 0 0 1px #475569;border-radius:50%;width:10px;height:10px;display:inline-block;flex-shrink:0;'></span>"
+                        f"<span>{_html.escape(_c_lbl)} <b>({_aut_n:,})</b></span></div>"
+                    )
+            else:
+                _pozos_leg_rows = "<div style='color:#64748b;font-style:italic;'>Sin pozos activos en vista</div>"
+
+            _hidro_leg_rows = ""
+            if hidro_legend_items:
+                for _h_lbl, _h_col in hidro_legend_items[:8]:
+                    _short_h = _h_lbl if len(_h_lbl) <= 28 else _h_lbl[:26] + "…"
+                    _hidro_leg_rows += (
+                        f"<div style='display:flex;align-items:center;gap:6px;margin:2px 0;' title='{_html.escape(_h_lbl)}'>"
+                        f"<span style='background:{_h_col};border:1px solid #334155;width:12px;height:10px;display:inline-block;opacity:0.75;flex-shrink:0;'></span>"
+                        f"<span style='white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{_html.escape(_short_h)}</span></div>"
+                    )
+                if len(hidro_legend_items) > 8:
+                    _hidro_leg_rows += f"<div style='color:#64748b;font-size:10px;margin-top:2px;'>+{len(hidro_legend_items)-8} unidades más (ver hover)</div>"
+
+            _hidro_sec = (
+                f"<hr style='margin:6px 0;border:none;border-top:1px solid #cbd5e1;'>"
+                f"<div style='font-weight:700;color:#0f172a;margin-bottom:2px;'>Hidrogeología (unidades)</div>"
+                f"{_hidro_leg_rows}"
+            ) if _hidro_leg_rows else ""
+
+            _zona_esc = _html.escape(str(nombre_zona))
+            _n_est_leg = int(df_mapa_stats[['latitud', 'longitud']].dropna().shape[0]) if 'df_mapa_stats' in locals() and not df_mapa_stats.empty else 0
+
+            leyenda_body = f"""
+            <div style="position: fixed; bottom: 16px; left: 14px; width: 225px; max-height: 360px; overflow-y: auto;
+                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 9999; font-family: system-ui, -apple-system, sans-serif;
+                font-size: 11px; line-height: 1.35; color: #1e293b; border: 1.5px solid #94a3b8;
+                padding: 8px 10px; border-radius: 7px; box-shadow: 0 4px 12px rgba(15,23,42,0.22); pointer-events: auto;">
+                <details open>
+                    <summary style="cursor:pointer;font-weight:800;font-size:12px;color:#0f172a;outline:none;margin-bottom:4px;">🗺️ Leyenda Cartográfica</summary>
+                    <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+                        <span style="background:rgba(231,76,60,0.18);border:2px solid #c0392b;width:12px;height:10px;display:inline-block;flex-shrink:0;"></span>
+                        <span>Límite: <b>{_zona_esc}</b></span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+                        <span style="background:#2563eb;border-radius:50%;width:9px;height:9px;display:inline-block;flex-shrink:0;margin-left:1px;"></span>
+                        <span>Estaciones control <b>({_n_est_leg})</b></span>
+                    </div>
+                    <hr style="margin:6px 0;border:none;border-top:1px solid #cbd5e1;">
+                    <div style="font-weight:700;color:#0f172a;margin-bottom:2px;">🚰 Pozos Subterráneos</div>
+                    {_pozos_leg_rows}
+                    {_hidro_sec}
+                    <hr style="margin:6px 0;border:none;border-top:1px solid #cbd5e1;">
+                    <div style="font-weight:700;color:#0f172a;margin-bottom:2px;">🌿 Coberturas 2026</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:2px 6px;">
+                        <div><span style="background:#228B22;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Bosque</div>
+                        <div><span style="background:#9ACD32;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Arbustiva</div>
+                        <div><span style="background:#F4A460;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Pastos</div>
+                        <div><span style="background:#006400;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Cultivos</div>
+                        <div><span style="background:#A9A9A9;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Urbano</div>
+                        <div><span style="background:#8B4513;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>S. Desnudo</div>
+                        <div style="grid-column:span 2;"><span style="background:#0000FF;width:10px;height:10px;display:inline-block;margin-right:4px;vertical-align:middle;"></span>Agua / Humedal</div>
+                    </div>
+                </details>
             </div>
-            {% endmacro %}
             """
+            leyenda_html = "{% macro html(this, kwargs) %}" + leyenda_body + "{% endmacro %}"
             macro = MacroElement()
             macro._template = Template(leyenda_html)
             m.get_root().add_child(macro)
