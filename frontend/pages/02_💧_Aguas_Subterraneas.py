@@ -1091,8 +1091,8 @@ if gdf_zona is not None:
             _n_est_leg = int(df_mapa_stats[['latitud', 'longitud']].dropna().shape[0]) if 'df_mapa_stats' in locals() and not df_mapa_stats.empty else 0
 
             leyenda_body = f"""
-            <div style="position: fixed; bottom: 16px; left: 14px; width: 225px; max-height: 360px; overflow-y: auto;
-                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 9999; font-family: system-ui, -apple-system, sans-serif;
+            <div style="position: fixed; top: 12px; left: 54px; width: 230px; max-height: 420px; overflow-y: auto;
+                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 99999; font-family: system-ui, -apple-system, sans-serif;
                 font-size: 11px; line-height: 1.35; color: #1e293b; border: 1.5px solid #94a3b8;
                 padding: 8px 10px; border-radius: 7px; box-shadow: 0 4px 12px rgba(15,23,42,0.22); pointer-events: auto;">
                 <details open>
@@ -1123,10 +1123,7 @@ if gdf_zona is not None:
                 </details>
             </div>
             """
-            leyenda_html = "{% macro html(this, kwargs) %}" + leyenda_body + "{% endmacro %}"
-            macro = MacroElement()
-            macro._template = Template(leyenda_html)
-            m.get_root().add_child(macro)
+            m.get_root().html.add_child(folium.Element(leyenda_body))
             
             # Marcadores Estaciones
             fg = folium.FeatureGroup(name="Estaciones", show=True)
@@ -1260,8 +1257,8 @@ if gdf_zona is not None:
             ) if n_est >= 3 else ""
 
             _body = f"""
-            <div style="position: fixed; bottom: 16px; left: 14px; width: 215px; max-height: 300px; overflow-y: auto;
-                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 9999; font-family: system-ui, -apple-system, sans-serif;
+            <div style="position: fixed; top: 12px; left: 54px; width: 220px; max-height: 360px; overflow-y: auto;
+                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 99999; font-family: system-ui, -apple-system, sans-serif;
                 font-size: 11px; line-height: 1.35; color: #1e293b; border: 1.5px solid #94a3b8;
                 padding: 8px 10px; border-radius: 7px; box-shadow: 0 4px 12px rgba(15,23,42,0.22); pointer-events: auto;">
                 <details open>
@@ -1278,9 +1275,7 @@ if gdf_zona is not None:
                 </details>
             </div>
             """
-            _macro = MacroElement()
-            _macro._template = Template("{% macro html(this, kwargs) %}" + _body + "{% endmacro %}")
-            m_dest.get_root().add_child(_macro)
+            m_dest.get_root().html.add_child(folium.Element(_body))
 
         def _dibujar_pozos_en_mapa_recarga(m_dest, gdf_p):
             if gdf_p is None or gdf_p.empty:
