@@ -1106,8 +1106,91 @@ if gdf_zona is not None:
     # --- TAB 3: MAPA DE RECARGA (SUPERFICIE CONTINUA Y SEGURA) ---
     # =========================================================================
     with tab3:
-        if st.button("🔄 Renderizar / Actualizar Mapa de Recarga", key="btn_rec_uniq"): st.rerun()
+        cr1, cr2, cr3, cr4 = st.columns([1.2, 1.4, 1.0, 1.0])
+        with cr1:
+            if st.button("🔄 Renderizar / Actualizar Mapa de Recarga", key="btn_rec_uniq"): st.rerun()
+        with cr2:
+            mostrar_pozos_rec = st.checkbox("🚰 Red de Pozos (Subterráneas)", value=True, key="chk_pozos_recarga")
+        with cr3:
+            solo_vig_rec = st.checkbox("✅ Solo vigentes", value=True, key="chk_pozos_vig_recarga")
         st.markdown("##### 💧 Distribución Espacial de la Oferta Subterránea")
+
+        # Preparar red de pozos filtrada al territorio exacto para superponerla sobre la superficie de recarga
+        gdf_pozos_rec = gpd.GeoDataFrame()
+        if mostrar_pozos_rec:
+            try:
+                _gp_all = cargar_concesiones_subterraneas_unificadas()
+                if _gp_all is not None and not _gp_all.empty:
+                    _gp_all = _gp_all.copy()
+                    if solo_vig_rec and 'Es_Vigente' in _gp_all.columns:
+                        _gp_all = _gp_all[_gp_all['Es_Vigente'] == True]
+                    _lim_r = gdf_limite_original if (gdf_limite_original is not None and not gdf_limite_original.empty) else gdf_zona
+                    if _lim_r is not None and not _lim_r.empty and not _gp_all.empty:
+                        _lim_4326 = (_lim_r.set_crs(epsg=4326) if _lim_r.crs is None else _lim_r.to_crs(epsg=4326)).copy()
+                        if _gp_all.crs is None:
+                            _gp_all = _gp_all.set_crs(epsg=4326)
+                        elif _gp_all.crs.to_epsg() != 4326:
+                            _gp_all = _gp_all.to_crs(epsg=4326)
+                        try:
+                            gdf_pozos_rec = gpd.sjoin(_gp_all, _lim_4326[['geometry']], how='inner', predicate='within').drop(columns=['index_right'], errors='ignore')
+                        except Exception:
+                            _u = _lim_4326.unary_union
+                            gdf_pozos_rec = _gp_all[_gp_all.geometry.within(_u)].copy()
+                    else:
+                        gdf_pozos_rec = _gp_all
+            except Exception:
+                gdf_pozos_rec = gpd.GeoDataFrame()
+        with cr4:
+            if mostrar_pozos_rec:
+                _n_pr = len(gdf_pozos_rec)
+                _q_pr = float(gdf_pozos_rec['Caudal_Lps'].sum()) if (_n_pr > 0 and 'Caudal_Lps' in gdf_pozos_rec.columns) else 0.0
+                st.metric("Pozos en zona", f"{_n_pr:,}", f"{_q_pr:,.1f} L/s")
+
+        def _dibujar_pozos_en_mapa_recarga(m_dest, gdf_p):
+            if gdf_p is None or gdf_p.empty:
+                return
+            from folium.plugins import MarkerCluster
+            fg_p = folium.FeatureGroup(name=f"🚰 Red de Pozos Subterráneos ({len(gdf_p):,})", show=True)
+            cont_p = MarkerCluster(name="Pozos (Agrupados)").add_to(fg_p) if len(gdf_p) > 80 else fg_p
+            col_aut_map = {
+                'AMVA': '#9333ea',
+                'CORPOURABA': '#ea580c',
+                'CORANTIOQUIA': '#0284c7',
+                'CORNARE': '#16a34a',
+            }
+            for _, rw in gdf_p.iterrows():
+                try:
+                    la = float(rw['lat']) if ('lat' in rw and pd.notna(rw['lat'])) else float(rw.geometry.y)
+                    lo = float(rw['lon']) if ('lon' in rw and pd.notna(rw['lon'])) else float(rw.geometry.x)
+                except Exception:
+                    continue
+                aut = str(rw.get('Autoridad', 'CAR')).upper().strip()
+                c_hex = col_aut_map.get(aut, '#0f766e')
+                q_v = float(rw.get('Caudal_Lps', 0) or 0)
+                rad = min(9.0, max(4.0, 4.0 + (q_v ** 0.35))) if q_v > 0 else 4.0
+                pop_html = (
+                    f"<div style='font-family:sans-serif;font-size:12px;min-width:190px;'>"
+                    f"<b>🚰 Captación Subterránea</b><br>"
+                    f"<b>Autoridad:</b> {aut}<br>"
+                    f"<b>Expediente:</b> {rw.get('Expediente', 'N/D')}<br>"
+                    f"<b>Caudal:</b> {q_v:,.2f} L/s<br>"
+                    f"<b>Uso:</b> {rw.get('Uso_Agua', 'N/D')}<br>"
+                    f"<b>Fuente:</b> {rw.get('Fuente', 'N/D')}<br>"
+                    f"<b>Municipio:</b> {rw.get('Municipio', 'N/D')}<br>"
+                    f"<b>Estado:</b> {rw.get('Estado', 'N/D')}</div>"
+                )
+                folium.CircleMarker(
+                    location=[la, lo],
+                    radius=rad,
+                    color="#ffffff",
+                    weight=1.2,
+                    fill=True,
+                    fill_color=c_hex,
+                    fill_opacity=0.90,
+                    popup=folium.Popup(pop_html, max_width=280),
+                    tooltip=f"{aut} · {rw.get('Fuente', 'Pozo')} ({q_v:,.2f} L/s)"
+                ).add_to(cont_p)
+            fg_p.add_to(m_dest)
         
         if 'df_mapa_stats' not in locals() or df_mapa_stats.empty or 'recarga_calc' not in df_mapa_stats.columns:
             st.warning("⚠️ No hay datos suficientes para generar el mapa. Verifica las estaciones.")
@@ -1136,6 +1219,9 @@ if gdf_zona is not None:
                         ).add_to(m_recarga_fallback)
 
                     
+                    if mostrar_pozos_rec and not gdf_pozos_rec.empty:
+                        _dibujar_pozos_en_mapa_recarga(m_recarga_fallback, gdf_pozos_rec)
+                    folium.LayerControl().add_to(m_recarga_fallback)
                     html_fb = m_recarga_fallback._repr_html_()
                     if hasattr(st, "iframe"):
                         st.iframe(html_fb, height=550)
@@ -1206,12 +1292,18 @@ if gdf_zona is not None:
                             name="Superficie de Recarga Continua"
                         ).add_to(m_recarga)
 
-                        # Estaciones
+                        # Estaciones (capa controlable)
+                        fg_est_rec = folium.FeatureGroup(name=f"🔴 Estaciones de Control ({len(df_valid)})", show=True)
                         for idx, row in df_valid.iterrows():
                             folium.CircleMarker(
                                 location=[row['latitud'], row['longitud']], radius=5, color="black", weight=1, fill=True, fill_color="#e74c3c", fill_opacity=1,
                                 popup=f"<b>Estación:</b> {row['nombre']}<br><b>Recarga:</b> {row['recarga_calc']:.1f} mm/año"
-                            ).add_to(m_recarga)
+                            ).add_to(fg_est_rec)
+                        fg_est_rec.add_to(m_recarga)
+
+                        # Red de Pozos Subterráneos sobre la superficie de recarga
+                        if mostrar_pozos_rec and not gdf_pozos_rec.empty:
+                            _dibujar_pozos_en_mapa_recarga(m_recarga, gdf_pozos_rec)
 
                         folium.LayerControl().add_to(m_recarga)
 
@@ -1277,8 +1369,13 @@ if gdf_zona is not None:
             st.markdown("### 🏆 Top 15: Ranking de Explotación Subterránea")
             if not gdf_gov.empty:
                 from plotly.subplots import make_subplots
-                dfr = gdf_gov.groupby('Municipio')['Caudal_Lps'].sum().reset_index()
-                dfr = dfr[(dfr['Caudal_Lps'] > 0) & (~dfr['Municipio'].isin(['No Registrado', 'Sin Información', '']))].sort_values('Caudal_Lps', ascending=False)
+                import unicodedata as _ud
+                _g_t15 = gdf_gov.copy()
+                _g_t15['_mpio_clean'] = _g_t15['Municipio'].astype(str).apply(
+                    lambda s: ''.join(c for c in _ud.normalize('NFKD', s) if not _ud.combining(c)).strip().upper()
+                )
+                dfr = _g_t15.groupby('_mpio_clean')['Caudal_Lps'].sum().reset_index().rename(columns={'_mpio_clean': 'Municipio'})
+                dfr = dfr[(dfr['Caudal_Lps'] > 0) & (~dfr['Municipio'].isin(['NO REGISTRADO', 'SIN INFORMACION', 'N/D', 'NONE', 'NAN', '']))].sort_values('Caudal_Lps', ascending=False)
                 if len(dfr) > 0:
                     t15, b15 = dfr.head(15).sort_values('Caudal_Lps', ascending=True), dfr.tail(15).sort_values('Caudal_Lps', ascending=False)
                     fig = make_subplots(rows=1, cols=2, subplot_titles=("🔴 Top 15: Mayor Extracción", "🟢 Top 15: Menor Extracción"))
