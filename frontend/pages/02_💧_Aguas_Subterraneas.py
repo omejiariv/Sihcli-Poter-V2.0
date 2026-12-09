@@ -431,14 +431,9 @@ if gdf_zona is not None:
         buff = 0.05
         
         # Consulta usando columnas corregidas (latitud/longitud)
-        q_geo = text(f"""
-            SELECT id_estacion, nombre, latitud, longitud, altitud, municipio 
-            FROM estaciones 
-            WHERE longitud BETWEEN {minx-buff} AND {maxx+buff} 
-            AND latitud BETWEEN {miny-buff} AND {maxy+buff}
-        """)
+        q_geo = text("SELECT id_estacion, nombre, latitud, longitud, altitud, municipio FROM estaciones WHERE longitud BETWEEN :x1 AND :x2 AND latitud BETWEEN :y1 AND :y2")
         with engine.connect() as conn:
-            df_puntos = pd.read_sql(q_geo, conn)
+            df_puntos = pd.read_sql(q_geo, conn, params={"x1": float(minx-buff), "x2": float(maxx+buff), "y1": float(miny-buff), "y2": float(maxy+buff)})
         
         if not df_puntos.empty:
             ids_estaciones = df_puntos['id_estacion'].astype(str).tolist()
@@ -535,7 +530,14 @@ if gdf_zona is not None:
                         serie_t = df_hm[col_th].astype(str).apply(
                             lambda x: _limpiar_ascii(re.split(r'\s*-\s*\([\d\-]+\)', str(x))[0].replace("- NSS -", "").replace("- NSS", ""))
                         )
-                        match_h = df_hm[serie_t == nom_limpio]
+                        cand = df_hm[serie_t == nom_limpio]
+                        col_jh = next((c for c in cand.columns if c.lower() in ["jerarquia", "nivel"]), None)
+                        if not cand.empty and col_jh and len(cand) > 1:
+                            pat_j = "MUNICIP" if es_municipio else ("DEPARTAMENT" if es_departamento else ("REGION|SUBREG" if es_region else ("CAR|AUTORIDAD" if es_car else "")))
+                            if pat_j:
+                                sub_c = cand[cand[col_jh].astype(str).str.upper().str.contains(pat_j, na=False)]
+                                if not sub_c.empty: cand = sub_c
+                        match_h = cand
                     # Prioridad 3: Búsqueda en LLAVE_UNIVERSAL
                     if match_h.empty and col_kh and nom_limpio:
                         match_h = df_hm[df_hm[col_kh].astype(str).apply(_limpiar_ascii).str.contains(nom_limpio, na=False)]
@@ -609,7 +611,8 @@ if gdf_zona is not None:
             # Caudales Extremos y Medios (Fórmula Física Unificada: Oferta Total = Escorrentía Superficial + Recarga Base)
             segundos_anio = 31536000.0
             q_base_m3s = (rec_med * area_km2 * 1000.0) / segundos_anio
-            q_medio_m3s = (q_med_aleph * factor_lluvia) if q_med_aleph > 0 else (((esc_med + rec_med) * area_km2 * 1000.0) / segundos_anio)
+            q_fisico_m3s = ((esc_med + rec_med) * area_km2 * 1000.0) / segundos_anio
+            q_medio_m3s = (q_med_aleph * factor_lluvia) if (q_med_aleph > 0 and (q_med_aleph * factor_lluvia) >= q_base_m3s) else q_fisico_m3s
             
             q_min_50a, q_eco = 0.0, 0.0
             if q_min_aleph > 0:
@@ -709,6 +712,95 @@ if gdf_zona is not None:
     # ==============================================================================
     # 3. PESTAÑAS DE ANÁLISIS
     # ==============================================================================
+    @st.cache_data(show_spinner=False, ttl=3600)
+    def cargar_concesiones_subterraneas_unificadas():
+        import unicodedata, requests, io
+        _ns = lambda t: "" if pd.isna(t) else unicodedata.normalize('NFKD', str(t).lower().strip()).encode('ascii', 'ignore').decode('utf-8')
+        frames = []
+        try:
+            q_sub = text('SELECT autoridad, expediente, estado, es_vigente, usuario, municipio, fuente, uso_principal, q_lps, q_consuntivo_lps, lon, lat, "Territorio", lote_sync FROM public.vw_sihcli_rurh_concesiones WHERE LOWER(COALESCE(tipo_recurso, \'\')) LIKE \'%subterr%\'')
+            with engine.connect() as conn:
+                df_s = pd.read_sql(q_sub, conn)
+            if not df_s.empty:
+                df_s['lon'] = pd.to_numeric(df_s['lon'], errors='coerce')
+                df_s['lat'] = pd.to_numeric(df_s['lat'], errors='coerce')
+                df_s = df_s.dropna(subset=['lon', 'lat'])
+                df_s['Caudal_Lps'] = pd.to_numeric(df_s['q_consuntivo_lps'], errors='coerce').fillna(pd.to_numeric(df_s['q_lps'], errors='coerce').fillna(0.0))
+                df_s['Autoridad'] = df_s['autoridad'].fillna('CORANTIOQUIA').astype(str).str.upper()
+                df_s['Municipio'] = df_s['municipio'].fillna('No Registrado').astype(str)
+                df_s['Uso_Agua'] = df_s['uso_principal'].fillna('No especificado').astype(str)
+                df_s['Fuente'] = df_s['fuente'].fillna('Acuífero / Pozo').astype(str)
+                df_s['Expediente'] = df_s['expediente'].fillna('').astype(str)
+                df_s['Estado'] = df_s['estado'].fillna('Vigente').astype(str)
+                df_s['Es_Vigente'] = df_s['es_vigente'].fillna(True).astype(bool)
+                df_s['Usuario'] = df_s['usuario'].fillna('Titular RURH').astype(str)
+                df_s['Origen'] = 'RURH Maestro SQL (' + df_s['lote_sync'].fillna('SIRH/CAR').astype(str) + ')'
+                frames.append(gpd.GeoDataFrame(df_s[['Autoridad','Expediente','Estado','Es_Vigente','Usuario','Municipio','Fuente','Uso_Agua','Caudal_Lps','Territorio','Origen','lon','lat']], geometry=gpd.points_from_xy(df_s['lon'], df_s['lat']), crs="EPSG:4326"))
+        except Exception:
+            pass
+        try:
+            r = requests.get("https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/sihcli_maestros/Metabolismo_Hidrico_Antioquia_Maestro.geojson", timeout=30)
+            if r.status_code == 200:
+                gm = gpd.read_file(io.BytesIO(r.content))
+                if not gm.empty and 'Tipo_Fuente' in gm.columns:
+                    gh = gm[gm['Tipo_Fuente'].astype(str).apply(_ns).str.contains('subterr', na=False)].copy()
+                    if not gh.empty:
+                        gh = gh.set_crs(epsg=4326) if gh.crs is None else gh.to_crs(epsg=4326)
+                        gh['lon'] = gh.geometry.centroid.x
+                        gh['lat'] = gh.geometry.centroid.y
+                        gh = gh[gh['lon'].between(-77.5, -73.5) & gh['lat'].between(5.0, 9.2)].copy()
+                        gh['Autoridad'] = gh.get('Autoridad', 'CAR').fillna('CAR').astype(str).str.upper()
+                        col_ex = next((c for c in gh.columns if 'exped' in c.lower()), None)
+                        gh['Expediente'] = gh[col_ex].fillna('').astype(str) if col_ex else ''
+                        if frames:
+                            exps_sql = set(frames[0]['Expediente'].str.upper().str.strip()) - {''}
+                            gh = gh[~gh['Expediente'].str.upper().str.strip().isin(exps_sql)]
+                            gh = gh[~gh['Autoridad'].str.contains('CORANTIOQUIA', na=False)]
+                        gh['Caudal_Lps'] = pd.to_numeric(gh.get('Caudal_Lps', 0.0), errors='coerce').fillna(0.0)
+                        gh['Municipio'] = gh.get('Municipio', 'No Registrado').fillna('No Registrado').astype(str)
+                        gh['Uso_Agua'] = gh.get('Uso_Agua', gh.get('Uso', 'No especificado')).fillna('No especificado').astype(str)
+                        gh['Fuente'] = gh.get('Fuente', 'Acuífero / Pozo').fillna('Acuífero / Pozo').astype(str)
+                        gh['Estado'] = gh.get('Estado', 'Activo').fillna('Activo').astype(str)
+                        gh['Es_Vigente'] = ~gh['Estado'].str.lower().str.contains('archiv|vencid', na=False)
+                        gh['Usuario'] = gh.get('Usuario', 'Titular Histórico').fillna('Titular Histórico').astype(str)
+                        gh['Territorio'] = ''
+                        gh['Origen'] = 'Complemento Subterráneo CAR'
+                        frames.append(gh[['Autoridad','Expediente','Estado','Es_Vigente','Usuario','Municipio','Fuente','Uso_Agua','Caudal_Lps','Territorio','Origen','lon','lat','geometry']])
+        except Exception:
+            pass
+        if not frames:
+            return gpd.GeoDataFrame(crs="EPSG:4326")
+        gall = gpd.GeoDataFrame(pd.concat(frames, ignore_index=True), geometry='geometry', crs="EPSG:4326")
+        gall['municipio_norm'] = gall['Municipio'].apply(_ns)
+        return gall
+
+    def filtrar_concesiones_subt_zona(gall, glim, zona_txt, nivel_txt):
+        import unicodedata
+        if gall is None or gall.empty: return gpd.GeoDataFrame(crs="EPSG:4326")
+        _ns = lambda t: unicodedata.normalize('NFKD', str(t or '').lower().strip()).encode('ascii', 'ignore').decode('utf-8')
+        niv_u = str(nivel_txt or '').upper()
+        z_norm = _ns(str(zona_txt).replace("CAR:", "").split(" - (")[0])
+        if "DEPARTAMENT" in niv_u or "NACION" in niv_u or z_norm == "antioquia": return gall.copy()
+        if "CAR" in niv_u or "AUTORIDAD" in niv_u:
+            m = gall['Autoridad'].astype(str).apply(_ns).str.contains(z_norm, na=False)
+            if m.any(): return gall[m].copy()
+        if glim is not None and not glim.empty:
+            try:
+                gp = glim.to_crs(epsg=4326).copy()
+                gp['geometry'] = gp.geometry.make_valid().buffer(0)
+                sub = gpd.sjoin(gall, gp[['geometry']], how='inner', predicate='intersects')
+                sub = sub[~sub.index.duplicated(keep='first')].drop(columns=['index_right'], errors='ignore')
+                if not sub.empty: return sub
+            except Exception:
+                pass
+        if "MUNICIP" in niv_u:
+            m = gall['municipio_norm'] == z_norm
+            if m.any(): return gall[m].copy()
+        return gpd.GeoDataFrame(columns=gall.columns, geometry='geometry', crs="EPSG:4326")
+
+    gdf_subt_global = cargar_concesiones_subterraneas_unificadas()
+    gdf_subt_locales = filtrar_concesiones_subt_zona(gdf_subt_global, gdf_limite_original if (gdf_limite_original is not None and not gdf_limite_original.empty) else gdf_zona, nombre_zona, nivel_jerarquico)
+
     tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 Serie Completa", "🗺️ Mapa Contexto", "💧 Mapa Recarga", "⚖️ Gobernanza", "📥 Descargas"])
 
     # --- GUÍA TÉCNICA ENRIQUECIDA ---
@@ -822,7 +914,19 @@ if gdf_zona is not None:
     # --- TAB 2: MAPA DE CONTEXTO ---
     # =========================================================================
     with tab2:
-        if st.button("🔄 Recargar Mapa Contexto", key="btn_ctx_uniq"): st.rerun()
+        c_ctx1, c_ctx2, c_ctx3, c_ctx4 = st.columns([1.1, 1.4, 1.2, 1.1])
+        with c_ctx1:
+            if st.button("🔄 Recargar Mapa Contexto", key="btn_ctx_uniq"): st.rerun()
+        with c_ctx2:
+            mostrar_pozos_ctx = st.checkbox("💧 Concesiones Subterráneas (Pozos)", value=True, key="chk_pozos_ctx")
+        with c_ctx3:
+            solo_vig_ctx = st.checkbox("✅ Solo vigentes", value=True, key="chk_vig_ctx")
+        gdf_pozos_map = gdf_subt_locales.copy()
+        if solo_vig_ctx and not gdf_pozos_map.empty and 'Es_Vigente' in gdf_pozos_map.columns:
+            gdf_pozos_map = gdf_pozos_map[gdf_pozos_map['Es_Vigente'] == True].copy()
+        with c_ctx4:
+            q_subt_ctx = float(gdf_pozos_map['Caudal_Lps'].sum()) if not gdf_pozos_map.empty else 0.0
+            st.metric("Pozos en zona", f"{len(gdf_pozos_map):,}", f"{q_subt_ctx:,.1f} L/s")
         
         try:
             pad = 0.02
@@ -940,6 +1044,7 @@ if gdf_zona is not None:
                 <i style="background: #A9A9A9; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Zonas Urbanas<br>
                 <i style="background: #8B4513; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Suelo Desnudo<br>
                 <i style="background: #0000FF; width: 14px; height: 14px; float: left; margin-right: 6px; opacity: 0.85;"></i> Agua / Humedal<br>
+                <hr style="margin:5px 0;border:none;border-top:1px solid #cbd5e1;"><b>Pozos Subterráneos</b><br><i style="background:#0284c7;border-radius:50%;width:10px;height:10px;display:inline-block;margin-right:4px;"></i>Corant. <i style="background:#16a34a;border-radius:50%;width:10px;height:10px;display:inline-block;margin:0 4px;"></i>Corn.<br><i style="background:#9333ea;border-radius:50%;width:10px;height:10px;display:inline-block;margin-right:4px;"></i>AMVA <i style="background:#ea580c;border-radius:50%;width:10px;height:10px;display:inline-block;margin:0 4px;"></i>Urabá<br>
             </div>
             {% endmacro %}
             """
@@ -967,6 +1072,19 @@ if gdf_zona is not None:
                     ).add_to(fg)
             
             fg.add_to(m)
+            if mostrar_pozos_ctx and gdf_pozos_map is not None and not gdf_pozos_map.empty:
+                fg_p = folium.FeatureGroup(name=f"💧 Concesiones Subterráneas ({len(gdf_pozos_map):,})", show=True)
+                dest_p = plugins.MarkerCluster(name="Pozos").add_to(fg_p) if len(gdf_pozos_map) > 150 else fg_p
+                COL_A = {'CORANTIOQUIA':'#0284c7','CORNARE':'#16a34a','CORPOURABA':'#ea580c','AMVA':'#9333ea','ANLA':'#dc2626'}
+                for _, rp in gdf_pozos_map.iterrows():
+                    la, lo = rp.get('lat'), rp.get('lon')
+                    if pd.notnull(la) and pd.notnull(lo):
+                        qp = float(rp.get('Caudal_Lps', 0.0) or 0.0)
+                        ap = str(rp.get('Autoridad', 'CAR')).upper()
+                        rad = float(np.clip(4.5 + np.log1p(max(0.0, qp)) * 2.2, 5.0, 14.0))
+                        pop = f"<div style='font-size:12px;'><b>💧 Concesión Subterránea</b><br><b>Autoridad:</b> {ap}<br><b>Exp:</b> {rp.get('Expediente') or 'S/D'}<br><b>Caudal:</b> {qp:,.2f} L/s<br><b>Uso:</b> {rp.get('Uso_Agua','')}<br><b>Fuente:</b> {rp.get('Fuente','')}<br><b>Mpio:</b> {rp.get('Municipio','')}<br><b>Estado:</b> {rp.get('Estado','')}<br><small>{rp.get('Origen','')}</small></div>"
+                        folium.CircleMarker([float(la), float(lo)], radius=rad, color='#fff', weight=1.2, fill=True, fill_color=COL_A.get(ap, '#0f766e'), fill_opacity=0.88, tooltip=f"💧 {ap} · {qp:,.2f} L/s ({rp.get('Uso_Agua','')})", popup=folium.Popup(pop, max_width=270)).add_to(dest_p)
+                fg_p.add_to(m)
             folium.LayerControl().add_to(m)
             
             # 🚀 ADD: Botón de Pantalla Completa (Fullscreen)
@@ -1127,314 +1245,53 @@ if gdf_zona is not None:
     with tab4:
         st.markdown("---")
         st.markdown(f"### ⚖️ Administración Sostenible: Oferta vs Demanda Subterránea: {nombre_zona}")
-        st.markdown("Este motor compara la recarga natural con la extracción. Utiliza **Imputación Heurística** para corregir vacíos de información en las bases de datos ambientales (caudales en cero y pozos sin coordenadas).")
-
+        st.markdown("Compara la recarga natural del acuífero con las concesiones subterráneas vigentes (PostGIS RURH + Complemento CAR).")
         if gdf_zona is not None and not gdf_zona.empty:
-            
-            # ---------------------------------------------------------------------
-            # 1. CONEXIÓN A LA BASE MAESTRA EN SUPABASE (VÍA URL PÚBLICA)
-            # ---------------------------------------------------------------------
-            @st.cache_data(show_spinner=False, ttl=3600)
-            def cargar_concesiones_maestras():
-                import geopandas as gpd
-                from supabase import create_client
-                import pandas as pd
-                
-                url_sb = None
-                key_sb = None
-                if "SUPABASE_URL" in st.secrets:
-                    url_sb = st.secrets["SUPABASE_URL"]
-                    key_sb = st.secrets["SUPABASE_KEY"]
-                elif "supabase" in st.secrets:
-                    url_sb = st.secrets["supabase"].get("url") or st.secrets["supabase"].get("SUPABASE_URL")
-                    key_sb = st.secrets["supabase"].get("key") or st.secrets["supabase"].get("SUPABASE_KEY")
-                elif "iri" in st.secrets and "SUPABASE_URL" in st.secrets["iri"]:
-                    url_sb = st.secrets["iri"]["SUPABASE_URL"]
-                    key_sb = st.secrets["iri"]["SUPABASE_KEY"]
-                elif "connections" in st.secrets and "supabase" in st.secrets["connections"]:
-                    url_sb = st.secrets["connections"]["supabase"]["SUPABASE_URL"]
-                    key_sb = st.secrets["connections"]["supabase"]["SUPABASE_KEY"]
-                    
-                if not url_sb or not key_sb:
-                    st.error("❌ Faltan credenciales de Supabase en secrets.")
-                    return gpd.GeoDataFrame()
-                    
-                try:
-                    cliente = create_client(url_sb, key_sb)
-                    bucket = "sihcli_maestros"
-                    rutas_posibles = [
-                        "Puntos_de_interes/Metabolismo_Hidrico_Antioquia_Maestro.geojson",
-                        "Metabolismo_Hidrico_Antioquia_Maestro.geojson"
-                    ]
-                    
-                    gdf_maestro = gpd.GeoDataFrame()
-                    for ruta in rutas_posibles:
-                        try:
-                            url_publica = cliente.storage.from_(bucket).get_public_url(ruta)
-                            gdf_maestro = gpd.read_file(url_publica)
-                            if not gdf_maestro.empty: break
-                        except Exception:
-                            continue
-                    
-                    if gdf_maestro.empty: return gpd.GeoDataFrame()
-                        
-                    gdf_subt = gdf_maestro[gdf_maestro['Tipo_Fuente'] == 'Subterranea'].copy()
-                    
-                    if not gdf_subt.empty and gdf_subt.crs != "EPSG:3116":
-                        gdf_subt = gdf_subt.to_crs(epsg=3116)
-                        
-                    return gdf_subt
-                    
-                except Exception as e:
-                    st.error(f"❌ Error crítico procesando la base: {e}")
-                    return gpd.GeoDataFrame()
-
-            # ---------------------------------------------------------------------
-            # 2. CONECTOR: ADN DEL TERRITORIO (REGIONES Y CORPORACIONES)
-            # ---------------------------------------------------------------------
-            @st.cache_data(show_spinner=False, ttl=86400)
-            def cargar_territorio_maestro(_rev=3):
-                import pandas as pd
-                import streamlit as st
-                from supabase import create_client
-                import io
-                import unicodedata
-                
-                url_sb = None
-                key_sb = None
-                if "SUPABASE_URL" in st.secrets:
-                    url_sb = st.secrets["SUPABASE_URL"]
-                    key_sb = st.secrets["SUPABASE_KEY"]
-                elif "supabase" in st.secrets:
-                    url_sb = st.secrets["supabase"].get("url") or st.secrets["supabase"].get("SUPABASE_URL")
-                    key_sb = st.secrets["supabase"].get("key") or st.secrets["supabase"].get("SUPABASE_KEY")
-                elif "iri" in st.secrets and "SUPABASE_URL" in st.secrets["iri"]:
-                    url_sb = st.secrets["iri"]["SUPABASE_URL"]
-                    key_sb = st.secrets["iri"]["SUPABASE_KEY"]
-                elif "connections" in st.secrets and "supabase" in st.secrets["connections"]:
-                    url_sb = st.secrets["connections"]["supabase"]["SUPABASE_URL"]
-                    key_sb = st.secrets["connections"]["supabase"]["SUPABASE_KEY"]
-                    
-                if not url_sb or not key_sb: return pd.DataFrame()
-                    
-                try:
-                    cliente = create_client(url_sb, key_sb)
-                    res = cliente.storage.from_("sihcli_maestros").download("territorio_maestro.xlsx")
-                    df_territorio = pd.read_excel(io.BytesIO(res))
-                    
-                    def normalizar(texto):
-                        if pd.isna(texto): return ""
-                        return unicodedata.normalize('NFKD', str(texto).lower().strip()).encode('ascii', 'ignore').decode('utf-8')
-                        
-                    df_territorio.columns = df_territorio.columns.str.lower().str.strip()
-                    
-                    if 'municipio' in df_territorio.columns:
-                        df_territorio['municipio_norm'] = df_territorio['municipio'].apply(normalizar)
-                    if 'region' in df_territorio.columns:
-                        df_territorio['region'] = df_territorio['region'].astype(str).str.title()
-                    if 'car' in df_territorio.columns:
-                        df_territorio['car'] = df_territorio['car'].astype(str).str.upper()
-                        
-                    return df_territorio
-                    
-                except Exception as e:
-                    return pd.DataFrame()
-                    
-            # ---------------------------------------------------------------------
-            # 3. DESCARGA Y CRUCE INTELIGENTE
-            # ---------------------------------------------------------------------
-            with st.spinner("📥 Descargando Metabolismo Hídrico y ADN del Territorio desde Supabase..."):
-                gdf_concesiones = cargar_concesiones_maestras()
-                df_territorio = cargar_territorio_maestro()
-                
-                if not gdf_concesiones.empty and not df_territorio.empty:
-                    import unicodedata
-                    def normalizar(texto):
-                        if pd.isna(texto): return ""
-                        return unicodedata.normalize('NFKD', str(texto).lower().strip()).encode('ascii', 'ignore').decode('utf-8')
-                    
-                    gdf_concesiones['municipio_norm'] = gdf_concesiones['Municipio'].apply(normalizar)
-                    df_terr_limpio = df_territorio[['municipio_norm', 'region', 'car']].drop_duplicates(subset=['municipio_norm'])
-                    gdf_concesiones = gdf_concesiones.merge(df_terr_limpio, on='municipio_norm', how='left')
-                    
-                    gdf_concesiones['Region'] = gdf_concesiones['region'].fillna('Desconocida')
-                    mask_aut = gdf_concesiones['Autoridad'].isin(['Otra Corporacion', 'No Registrado']) | gdf_concesiones['Autoridad'].isna()
-                    gdf_concesiones.loc[mask_aut, 'Autoridad'] = gdf_concesiones.loc[mask_aut, 'car']
-
-                if gdf_concesiones.empty:
-                    st.error("⚠️ La base maestra cargó vacía. Verifica que el archivo Metabolismo_Hidrico esté en Supabase.")
-                else:
-                    st.success(f"✅ Enlace establecido: {len(gdf_concesiones):,.0f} pozos globales en memoria y enriquecidos con su Región.")
-
-            # ---------------------------------------------------------------------
-            # 4. BALANCE HÍDRICO (TABULAR PARA REGIONES, ESPACIAL PARA MUNICIPIOS)
-            # ---------------------------------------------------------------------
-            if not gdf_concesiones.empty:
-                import unicodedata
-                import pandas as pd
-                
-                nombre_zona_as = str(nombre_zona)
-                nivel_sel = str(nivel_jerarquico)
-                
-                def normalizar(texto):
-                    if pd.isna(texto): return ""
-                    return unicodedata.normalize('NFKD', str(texto).lower().strip()).encode('ascii', 'ignore').decode('utf-8')
-
-                concesiones_locales = gpd.GeoDataFrame()
-                
-                # 1. Normalizar Municipio en la base maestra
-                gdf_concesiones['municipio_norm'] = gdf_concesiones['Municipio'].apply(normalizar)
-                
-                # 2. Inyectar ADN (Región y CAR) desde el territorio_maestro
-                if 'df_territorio' in locals() and not df_territorio.empty:
-                    df_terr_limpio = df_territorio.drop_duplicates(subset=['municipio_norm'])
-                    mapa_region = dict(zip(df_terr_limpio['municipio_norm'], df_terr_limpio['region'].astype(str).str.title()))
-                    mapa_car = dict(zip(df_terr_limpio['municipio_norm'], df_terr_limpio['car'].astype(str).str.upper()))
-                    
-                    gdf_concesiones['Region'] = gdf_concesiones['municipio_norm'].map(mapa_region).fillna('Desconocida')
-                    gdf_concesiones['Autoridad'] = gdf_concesiones['municipio_norm'].map(mapa_car).fillna(gdf_concesiones['Autoridad'])
-
-                # =================================================================
-                # ESTRATEGIA A: 100% TABULAR (Cero Geometría, Cero Congelamiento)
-                # =================================================================
-                if nivel_sel in ["Regional", "Jurisdicción Ambiental (CAR)", "Departamental", "Nacional (Colombia)"]:
-                    
-                    zona_normalizada = normalizar(nombre_zona_as)
-                    termino_busqueda = zona_normalizada.replace("region", "").replace("car", "").replace(":", "").strip()
-                    
-                    if nivel_sel == "Regional":
-                        concesiones_locales = gdf_concesiones[gdf_concesiones['Region'].apply(normalizar).str.contains(termino_busqueda, na=False)].copy()
-                    elif nivel_sel == "Jurisdicción Ambiental (CAR)":
-                        concesiones_locales = gdf_concesiones[gdf_concesiones['Autoridad'].apply(normalizar).str.contains(termino_busqueda, na=False)].copy()
-                    else:
-                        concesiones_locales = gdf_concesiones.copy()
-                        
-                    # ELIMINAMOS EL RESCATE ESPACIAL AQUÍ PARA SALVAR LA MEMORIA.
-
-                # =================================================================
-                # ESTRATEGIA B: ESPACIAL PURA (Solo para Municipios)
-                # =================================================================
-                else:
-                    gdf_corte_estricto = gdf_limite_original if (gdf_limite_original is not None and not gdf_limite_original.empty) else gdf_zona
-                    if gdf_corte_estricto is not None and not gdf_corte_estricto.empty:
-                        gdf_zona_3116 = gdf_corte_estricto.to_crs(epsg=3116).copy()
-                        gdf_zona_3116['geometry'] = gdf_zona_3116.geometry.make_valid()
-                        
-                        try: 
-                            concesiones_locales = gpd.sjoin(gdf_concesiones, gdf_zona_3116, how='inner', predicate='intersects')
-                            concesiones_locales = concesiones_locales[~concesiones_locales.index.duplicated(keep='first')]
-                        except Exception as e:
-                            st.error(f"Error espacial: {e}")
-
-                # -------------------------------------------------------------
-                # Totales Finales del Balance
-                # -------------------------------------------------------------
-                caudal_total_demandado_lps = concesiones_locales['Caudal_Lps'].sum() if not concesiones_locales.empty else 0.0
-                total_captaciones = len(concesiones_locales)
-                
-                # Oferta (Recarga del modelo)
-                volumen_recarga_m3_ano = st.session_state.get('recarga_total_m3', 0.0)
-                if volumen_recarga_m3_ano == 0.0 and gdf_zona is not None and not gdf_zona.empty:
-                    area_m2 = gdf_zona.to_crs(epsg=3116).area.sum()
-                    volumen_recarga_m3_ano = area_m2 * 0.25
-                    
-                caudal_oferta_lps = (volumen_recarga_m3_ano * 1000) / 31536000
-                ipa_porcentaje = (caudal_total_demandado_lps / caudal_oferta_lps) * 100 if caudal_oferta_lps > 0 else 0
-                
-                # ---------------------------------------------------------------------
-                # 5. EL DASHBOARD DE GOBERNANZA
-                # ---------------------------------------------------------------------
-                st.caption(f"ℹ️ **Telemetría Inteligente:** {len(gdf_concesiones):,.0f} pozos georreferenciados en la base global.")
-                st.markdown(f"#### 📊 Balance Acuífero en: {nombre_zona}")
-                
-                c_bal1, c_bal2, c_bal3, c_bal4 = st.columns(4)
-                c_bal1.metric("💧 Oferta (Recarga Natural)", f"{caudal_oferta_lps:,.1f} L/s")
-                
-                c_bal2.metric(
-                    "🚰 Demanda (Concesiones)", 
-                    f"{caudal_total_demandado_lps:,.1f} L/s", 
-                    f"-{total_captaciones} captaciones totales", delta_color="inverse"
-                )
-                
-                if ipa_porcentaje < 10: color_ipa, estado_ipa = "🟢", "Subexplotado"
-                elif ipa_porcentaje < 40: color_ipa, estado_ipa = "🟡", "Alerta Temprana"
-                else: color_ipa, estado_ipa = "🔴", "Sobreexplotado"
-                    
-                c_bal3.metric("⚖️ Índice de Presión (IPA)", f"{ipa_porcentaje:,.1f} %", f"{color_ipa} {estado_ipa}", delta_color="off")
-                c_bal4.metric("🌊 Margen de Seguridad", f"{(caudal_oferta_lps - caudal_total_demandado_lps):,.1f} L/s", "Caudal ecológico")
-                
-                # ==============================================================================
-                # 🏆 RANKING MUNICIPAL DE DEMANDA (L/s)
-                # ==============================================================================
-                st.markdown("---")
-                st.markdown("### 🏆 Top 15: Ranking de Explotación Subterránea")
-                st.caption("Municipios con mayor y menor volumen de concesiones otorgadas (L/s) en la base de datos.")
-                
-                if not gdf_concesiones.empty:
-                    import plotly.graph_objects as go
-                    from plotly.subplots import make_subplots
-                    
-                    # 1. Agrupar sumando solo el caudal
-                    df_ranking = gdf_concesiones.groupby('Municipio')['Caudal_Lps'].sum().reset_index()
-                        
-                    # 2. Filtrar ceros y "No Registrados"
-                    df_ranking = df_ranking[(df_ranking['Caudal_Lps'] > 0) & (~df_ranking['Municipio'].isin(['No Registrado', 'Sin Información']))]
-                    df_ranking = df_ranking.sort_values('Caudal_Lps', ascending=False)
-                    
-                    if len(df_ranking) > 0:
-                        # Separar los Top 15 (Mayor y Menor)
-                        top_15 = df_ranking.head(15).sort_values('Caudal_Lps', ascending=True) 
-                        bottom_15 = df_ranking.tail(15).sort_values('Caudal_Lps', ascending=False) 
-                        
-                        fig = make_subplots(rows=1, cols=2, subplot_titles=("🔴 Top 15: Mayor Extracción", "🟢 Top 15: Menor Extracción"))
-                        
-                        # Barras Rojas (Los que más extraen)
-                        fig.add_trace(go.Bar(
-                            x=top_15['Caudal_Lps'], y=top_15['Municipio'], orientation='h',
-                            marker=dict(color='#ef4444'), text=top_15['Caudal_Lps'].apply(lambda x: f"{x:,.1f} L/s"), textposition='inside',
-                            insidetextanchor='end', hovertemplate="<b>%{y}</b><br>Demanda: %{x:.1f} L/s<extra></extra>"
-                        ), row=1, col=1)
-                        
-                        # Barras Verdes (Los que menos extraen)
-                        fig.add_trace(go.Bar(
-                            x=bottom_15['Caudal_Lps'], y=bottom_15['Municipio'], orientation='h',
-                            marker=dict(color='#10b981'), text=bottom_15['Caudal_Lps'].apply(lambda x: f"{x:,.1f} L/s"), textposition='inside',
-                            insidetextanchor='start', hovertemplate="<b>%{y}</b><br>Demanda: %{x:.1f} L/s<extra></extra>"
-                        ), row=1, col=2)
-                        
-                        fig.update_layout(height=600, showlegend=False, template="plotly_white", margin=dict(l=0, r=0, t=40, b=0))
-                        fig.update_xaxes(title_text="Caudal Concesionado (L/s)")
-                        
-                        st.plotly_chart(fig, width="stretch")
-                    else:
-                        st.info("No hay datos suficientes para generar el ranking.")
-                
-                st.markdown(f"### 📥 Exportar Inventario Subterráneo - {nombre_zona}")
-                
-                if not concesiones_locales.empty:
-                    cols_to_drop = ['geometry', 'municipio_norm', 'region', 'car', 'index_right']
-                    cols_to_drop = [c for c in cols_to_drop if c in concesiones_locales.columns]
-                    df_descarga = pd.DataFrame(concesiones_locales.drop(columns=cols_to_drop, errors='ignore'))
-                    
-                    # 🚀 BLINDAJE ESPACIAL: Extrae coordenadas solo si el punto existe y es válido
-                    centroides = concesiones_locales.geometry.centroid
-                    df_descarga['Longitud_X'] = centroides.apply(lambda p: p.x if p and not p.is_empty else 0.0)
-                    df_descarga['Latitud_Y'] = centroides.apply(lambda p: p.y if p and not p.is_empty else 0.0)
-                    
-                    csv_data = df_descarga.to_csv(index=False, sep=';').encode('utf-8')
-                    
-                    st.download_button(
-                        label=f"💾 Descargar Base de Datos de {nombre_zona_as.title()} (CSV)",
-                        data=csv_data,
-                        file_name=f"Inventario_Pozos_{nombre_zona_as}.csv",
-                        mime="text/csv",
-                        width="stretch"
-                    )
-                else:
-                    st.warning("No hay datos subterráneos disponibles para descargar en esta selección.")
-
+            c_g1, c_g2 = st.columns([2, 1])
+            c_g1.success(f"✅ Enlace unificado activo: **{len(gdf_subt_global):,}** captaciones subterráneas en Antioquia (PostGIS RURH + Complemento CAR).")
+            solo_vig_gov = c_g2.checkbox("✅ Solo concesiones vigentes", value=True, key="chk_vig_gov")
+            gdf_gov = gdf_subt_global[gdf_subt_global['Es_Vigente'] == True].copy() if (solo_vig_gov and 'Es_Vigente' in gdf_subt_global.columns) else gdf_subt_global.copy()
+            concesiones_locales = gdf_subt_locales[gdf_subt_locales['Es_Vigente'] == True].copy() if (solo_vig_gov and 'Es_Vigente' in gdf_subt_locales.columns) else gdf_subt_locales.copy()
+            nombre_zona_as = str(nombre_zona)
+            q_dem_lps = float(concesiones_locales['Caudal_Lps'].sum()) if not concesiones_locales.empty else 0.0
+            n_cap = len(concesiones_locales)
+            vol_rec = st.session_state.get('recarga_total_m3', 0.0)
+            if vol_rec == 0.0:
+                g_ar = gdf_limite_original if (gdf_limite_original is not None and not gdf_limite_original.empty) else gdf_zona
+                vol_rec = g_ar.to_crs(epsg=3116).area.sum() * 0.25
+            q_of_lps = (vol_rec * 1000.0) / 31536000.0
+            ipa = (q_dem_lps / q_of_lps) * 100.0 if q_of_lps > 0 else 0.0
+            st.markdown(f"#### 📊 Balance Acuífero en: {nombre_zona}")
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("💧 Oferta (Recarga Natural)", f"{q_of_lps:,.1f} L/s")
+            b2.metric("🚰 Demanda Subterránea", f"{q_dem_lps:,.1f} L/s", f"{n_cap:,} captaciones", delta_color="inverse")
+            col_i, est_i = ("🟢", "Subexplotado") if ipa < 10 else (("🟡", "Alerta Temprana") if ipa < 40 else ("🔴", "Sobreexplotado"))
+            b3.metric("⚖️ Índice de Presión (IPA)", f"{ipa:,.1f} %", f"{col_i} {est_i}", delta_color="off")
+            b4.metric("🌊 Margen de Seguridad", f"{(q_of_lps - q_dem_lps):,.1f} L/s", "Aporte a caudal base")
+            if not concesiones_locales.empty:
+                with st.expander(f"📋 Detalle de Captaciones Subterráneas en {nombre_zona} ({n_cap:,})", expanded=False):
+                    cs = [c for c in ['Autoridad','Expediente','Municipio','Fuente','Uso_Agua','Caudal_Lps','Estado','Territorio','Origen'] if c in concesiones_locales.columns]
+                    st.dataframe(concesiones_locales[cs].sort_values('Caudal_Lps', ascending=False).head(500), width="stretch", hide_index=True)
+            st.markdown("---")
+            st.markdown("### 🏆 Top 15: Ranking de Explotación Subterránea")
+            if not gdf_gov.empty:
+                from plotly.subplots import make_subplots
+                dfr = gdf_gov.groupby('Municipio')['Caudal_Lps'].sum().reset_index()
+                dfr = dfr[(dfr['Caudal_Lps'] > 0) & (~dfr['Municipio'].isin(['No Registrado', 'Sin Información', '']))].sort_values('Caudal_Lps', ascending=False)
+                if len(dfr) > 0:
+                    t15, b15 = dfr.head(15).sort_values('Caudal_Lps', ascending=True), dfr.tail(15).sort_values('Caudal_Lps', ascending=False)
+                    fig = make_subplots(rows=1, cols=2, subplot_titles=("🔴 Top 15: Mayor Extracción", "🟢 Top 15: Menor Extracción"))
+                    fig.add_trace(go.Bar(x=t15['Caudal_Lps'], y=t15['Municipio'], orientation='h', marker=dict(color='#ef4444'), text=t15['Caudal_Lps'].apply(lambda x: f"{x:,.1f} L/s"), textposition='inside', insidetextanchor='end'), row=1, col=1)
+                    fig.add_trace(go.Bar(x=b15['Caudal_Lps'], y=b15['Municipio'], orientation='h', marker=dict(color='#10b981'), text=b15['Caudal_Lps'].apply(lambda x: f"{x:,.1f} L/s"), textposition='inside', insidetextanchor='start'), row=1, col=2)
+                    fig.update_layout(height=600, showlegend=False, template="plotly_white", margin=dict(l=0, r=0, t=40, b=0))
+                    fig.update_xaxes(title_text="Caudal Concesionado (L/s)")
+                    st.plotly_chart(fig, width="stretch")
+            st.markdown(f"### 📥 Exportar Inventario Subterráneo - {nombre_zona}")
+            if not concesiones_locales.empty:
+                dfd = pd.DataFrame(concesiones_locales.drop(columns=['geometry', 'municipio_norm'], errors='ignore')).rename(columns={'lon': 'Longitud_WGS84', 'lat': 'Latitud_WGS84'})
+                st.download_button(label=f"💾 Descargar Inventario Subterráneo de {nombre_zona_as.title()} (CSV)", data=dfd.to_csv(index=False, sep=';').encode('utf-8-sig'), file_name=f"Inventario_Pozos_{nombre_zona_as}.csv", mime="text/csv", width="stretch")
             else:
-                st.info("No se encontraron registros de extracción para esta zona.")
+                st.warning("No hay captaciones subterráneas registradas dentro de esta selección.")
         else:
             st.info("👈 Selecciona un municipio o cuenca en el panel lateral para calcular el balance hídrico subterráneo.")
 
