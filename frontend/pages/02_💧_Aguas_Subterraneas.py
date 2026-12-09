@@ -289,10 +289,10 @@ buffer_km = st.sidebar.slider(
 # 🌍 EXPANSIÓN GEOMÉTRICA DE LA ZONA DE BÚSQUEDA
 gdf_limite_original = None
 if gdf_zona is not None and not gdf_zona.empty:
-    gdf_limite_original = gdf_zona.copy()
-    
     # Fijar el sistema de coordenadas base antes de cualquier transformación
-    gdf_zona.set_crs(epsg=4326, inplace=True, allow_override=True)
+    if gdf_zona.crs is None:
+        gdf_zona.set_crs(epsg=4326, inplace=True)
+    gdf_limite_original = gdf_zona.copy()
 
     if buffer_km > 0:
         gdf_zona_proj = gdf_zona.to_crs(epsg=3116)
@@ -712,8 +712,8 @@ if gdf_zona is not None:
     # ==============================================================================
     # 3. PESTAÑAS DE ANÁLISIS
     # ==============================================================================
-    @st.cache_data(show_spinner=False, ttl=3600)
-    def cargar_concesiones_subterraneas_unificadas():
+    @st.cache_data(show_spinner=False, ttl=900)
+    def cargar_concesiones_subterraneas_unificadas(_rev=2):
         import unicodedata, requests, io
         _ns = lambda t: "" if pd.isna(t) else unicodedata.normalize('NFKD', str(t).lower().strip()).encode('ascii', 'ignore').decode('utf-8')
         frames = []
@@ -732,7 +732,7 @@ if gdf_zona is not None:
                 df_s['Fuente'] = df_s['fuente'].fillna('Acuífero / Pozo').astype(str)
                 df_s['Expediente'] = df_s['expediente'].fillna('').astype(str)
                 df_s['Estado'] = df_s['estado'].fillna('Vigente').astype(str)
-                df_s['Es_Vigente'] = df_s['es_vigente'].fillna(True).astype(bool)
+                df_s['Es_Vigente'] = df_s['es_vigente'].fillna(True).astype(bool) & (~df_s['Estado'].str.lower().str.contains('archiv|vencid|inactiv|abandon|sellad', na=False))
                 df_s['Usuario'] = df_s['usuario'].fillna('Titular RURH').astype(str)
                 df_s['Origen'] = 'RURH Maestro SQL (' + df_s['lote_sync'].fillna('SIRH/CAR').astype(str) + ')'
                 frames.append(gpd.GeoDataFrame(df_s[['Autoridad','Expediente','Estado','Es_Vigente','Usuario','Municipio','Fuente','Uso_Agua','Caudal_Lps','Territorio','Origen','lon','lat']], geometry=gpd.points_from_xy(df_s['lon'], df_s['lat']), crs="EPSG:4326"))
@@ -755,7 +755,8 @@ if gdf_zona is not None:
                         if frames:
                             exps_sql = set(frames[0]['Expediente'].str.upper().str.strip()) - {''}
                             gh = gh[~gh['Expediente'].str.upper().str.strip().isin(exps_sql)]
-                            gh = gh[~gh['Autoridad'].str.contains('CORANTIOQUIA', na=False)]
+                            auts_sql = set(frames[0]['Autoridad'].str.upper().str.strip().unique())
+                            gh = gh[~gh['Autoridad'].str.upper().str.strip().isin(auts_sql)]
                         gh['Caudal_Lps'] = pd.to_numeric(gh.get('Caudal_Lps', 0.0), errors='coerce').fillna(0.0)
                         gh['Municipio'] = gh.get('Municipio', 'No Registrado').fillna('No Registrado').astype(str)
                         gh['Uso_Agua'] = gh.get('Uso_Agua', gh.get('Uso', 'No especificado')).fillna('No especificado').astype(str)
@@ -786,7 +787,7 @@ if gdf_zona is not None:
             if m.any(): return gall[m].copy()
         if glim is not None and not glim.empty:
             try:
-                gp = glim.to_crs(epsg=4326).copy()
+                gp = (glim.set_crs(epsg=4326) if glim.crs is None else glim.to_crs(epsg=4326)).copy()
                 gp['geometry'] = gp.geometry.make_valid().buffer(0)
                 sub = gpd.sjoin(gall, gp[['geometry']], how='inner', predicate='intersects')
                 sub = sub[~sub.index.duplicated(keep='first')].drop(columns=['index_right'], errors='ignore')
