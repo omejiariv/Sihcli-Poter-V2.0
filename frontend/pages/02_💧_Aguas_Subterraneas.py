@@ -1221,6 +1221,67 @@ if gdf_zona is not None:
                 _q_pr = float(gdf_pozos_rec['Caudal_Lps'].sum()) if (_n_pr > 0 and 'Caudal_Lps' in gdf_pozos_rec.columns) else 0.0
                 st.metric("Pozos en zona", f"{_n_pr:,}", f"{_q_pr:,.1f} L/s")
 
+
+        def _agregar_leyenda_pozos_recarga(m_dest, gdf_p, n_est=0):
+            from branca.element import Template, MacroElement
+            import html as _html
+            _COL_AUT_REC = {
+                'AMVA': ('#9333ea', 'AMVA'),
+                'CORANTIOQUIA': ('#0284c7', 'Corantioquia'),
+                'CORPOURABA': ('#ea580c', 'Corpourabá'),
+                'CORNARE': ('#16a34a', 'Cornare'),
+                'ANLA': ('#dc2626', 'ANLA'),
+            }
+            _rows_html = ""
+            if mostrar_pozos_rec and gdf_p is not None and not gdf_p.empty and 'Autoridad' in gdf_p.columns:
+                _vc = gdf_p['Autoridad'].astype(str).str.upper().str.strip().value_counts()
+                for _ak, _an in _vc.items():
+                    _chex, _clbl = _COL_AUT_REC.get(_ak, ('#0f766e', _ak.title()))
+                    _rows_html += (
+                        f"<div style='display:flex;align-items:center;gap:6px;margin:2px 0;'>"
+                        f"<span style='background:{_chex};border:1px solid #fff;box-shadow:0 0 0 1px #475569;border-radius:50%;width:10px;height:10px;display:inline-block;flex-shrink:0;'></span>"
+                        f"<span>{_html.escape(_clbl)} <b>({_an:,})</b></span></div>"
+                    )
+            else:
+                _rows_html = "<div style='color:#64748b;font-style:italic;'>Sin pozos activos en vista</div>"
+
+            _est_row = (
+                f"<div style='display:flex;align-items:center;gap:6px;margin:3px 0;'>"
+                f"<span style='background:#e74c3c;border:1px solid #000;border-radius:50%;width:9px;height:9px;display:inline-block;flex-shrink:0;margin-left:1px;'></span>"
+                f"<span>Estaciones control <b>({int(n_est)})</b></span></div>"
+            ) if n_est > 0 else ""
+
+            _zona_e = _html.escape(str(nombre_zona))
+            _rec_grad = (
+                "<hr style='margin:6px 0;border:none;border-top:1px solid #cbd5e1;'>"
+                "<div style='font-weight:700;color:#0f172a;margin-bottom:2px;'>💧 Recarga Potencial</div>"
+                "<div style='height:8px;border-radius:3px;background:linear-gradient(90deg,#ffffcc,#a1dab4,#41b6c4,#2c7fb8,#253494);border:1px solid #94a3b8;margin:3px 0;'></div>"
+                "<div style='display:flex;justify-content:space-between;font-size:10px;color:#475569;'><span>Baja</span><span>Media</span><span>Alta</span></div>"
+            ) if n_est >= 3 else ""
+
+            _body = f"""
+            <div style="position: fixed; bottom: 16px; left: 14px; width: 215px; max-height: 300px; overflow-y: auto;
+                background: rgba(255,255,255,0.94); backdrop-filter: blur(4px); z-index: 9999; font-family: system-ui, -apple-system, sans-serif;
+                font-size: 11px; line-height: 1.35; color: #1e293b; border: 1.5px solid #94a3b8;
+                padding: 8px 10px; border-radius: 7px; box-shadow: 0 4px 12px rgba(15,23,42,0.22); pointer-events: auto;">
+                <details open>
+                    <summary style="cursor:pointer;font-weight:800;font-size:12px;color:#0f172a;outline:none;margin-bottom:4px;">🗺️ Leyenda · Oferta y Pozos</summary>
+                    <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+                        <span style="background:transparent;border:2px dashed #2c3e50;width:12px;height:10px;display:inline-block;flex-shrink:0;"></span>
+                        <span>Límite: <b>{_zona_e}</b></span>
+                    </div>
+                    {_est_row}
+                    <hr style="margin:6px 0;border:none;border-top:1px solid #cbd5e1;">
+                    <div style="font-weight:700;color:#0f172a;margin-bottom:2px;">🚰 Pozos Subterráneos</div>
+                    {_rows_html}
+                    {_rec_grad}
+                </details>
+            </div>
+            """
+            _macro = MacroElement()
+            _macro._template = Template("{% macro html(this, kwargs) %}" + _body + "{% endmacro %}")
+            m_dest.get_root().add_child(_macro)
+
         def _dibujar_pozos_en_mapa_recarga(m_dest, gdf_p):
             if gdf_p is None or gdf_p.empty:
                 return
@@ -1296,6 +1357,7 @@ if gdf_zona is not None:
                     
                     if mostrar_pozos_rec and not gdf_pozos_rec.empty:
                         _dibujar_pozos_en_mapa_recarga(m_recarga_fallback, gdf_pozos_rec)
+                    _agregar_leyenda_pozos_recarga(m_recarga_fallback, gdf_pozos_rec, n_est=len(df_valid))
                     folium.LayerControl().add_to(m_recarga_fallback)
                     html_fb = m_recarga_fallback._repr_html_()
                     if hasattr(st, "iframe"):
@@ -1380,6 +1442,7 @@ if gdf_zona is not None:
                         if mostrar_pozos_rec and not gdf_pozos_rec.empty:
                             _dibujar_pozos_en_mapa_recarga(m_recarga, gdf_pozos_rec)
 
+                        _agregar_leyenda_pozos_recarga(m_recarga, gdf_pozos_rec, n_est=len(df_valid))
                         folium.LayerControl().add_to(m_recarga)
 
                         # 🚀 ADD: Leyenda Dinámica (Colormap) para la Recarga
