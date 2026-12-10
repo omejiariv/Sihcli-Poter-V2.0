@@ -97,7 +97,8 @@ coords_embalses = {
 st.title("💧 Dinámicas de Evaporación en Cuerpos de Agua Libre")
 st.markdown("Plataforma interactiva para el análisis hidrológico, evaluación de impactos climáticos, restricciones operativas y simulación termodinámica en la red de embalses de Antioquia.")
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "🔥 Presentación EPM: Gestión del Calor",
     "📚 Marco Operativo y Climático", 
     "🛡️ Tecnologías de Mitigación", 
     "📊 Base de Datos Maestra",
@@ -106,6 +107,351 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "🗺️ Explorador Satelital",
     "🚨 Caso Estudio: Piedras Blancas"
 ])
+
+# -----------------------------------------
+# PESTAÑA EJECUTIVA EPM: GESTIÓN DEL CALOR EN LA SEGURIDAD HÍDRICA (10 MIN)
+# -----------------------------------------
+with tab_epm:
+    def _penman_libre_exacto(alt, lat_deg, dia, tmax, tmin, rh, u2, rs_mj, albedo=0.08):
+        # Penman / Shuttleworth (1993) para lámina de agua libre con Rnl exacto en Kelvin
+        lat_r = pyeto.deg2rad(lat_deg)
+        t_med = (tmax + tmin) / 2.0
+        p_atm = pyeto.atm_pressure(alt)
+        gam = pyeto.psy_const(p_atm)
+        delt = pyeto.delta_svp(t_med)
+        es_x = pyeto.svp_from_t(tmax)
+        es_n = pyeto.svp_from_t(tmin)
+        es_v = (es_x + es_n) / 2.0
+        ea_v = pyeto.avp_from_rhmean(es_n, es_x, rh)
+        vpd_v = max(0.0, es_v - ea_v)
+        rns_v = pyeto.net_in_sol_rad(rs_mj, albedo=albedo)
+        sdec = pyeto.sol_dec(dia)
+        sha_v = pyeto.sunset_hour_angle(lat_r, sdec)
+        ird_v = pyeto.inv_rel_dist_earth_sun(dia)
+        ra_v = pyeto.et_rad(lat_r, sdec, sha_v, ird_v)
+        rso_v = pyeto.cs_rad(alt, ra_v)
+        rnl_v = pyeto.net_out_lw_rad(tmin + 273.16, tmax + 273.16, rs_mj, rso_v, ea_v)
+        rn_v = rns_v - rnl_v
+        t_rad = (0.408 * delt * rn_v) / (delt + gam)
+        ea_aer = 2.626 * (1.0 + 0.536 * u2) * vpd_v
+        t_aer = (gam * ea_aer) / (delt + gam)
+        return max(0.0, t_rad + t_aer), max(0.0, t_rad), max(0.0, t_aer)
+
+    _URL_LOGOS_EPM = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/imagenes"
+    _ce1, _ce2 = st.columns([1.4, 1.6])
+    with _ce1:
+        st.markdown(f'''
+        <div style="display: inline-flex; align-items: center; gap: 16px; background: rgba(255,255,255,0.96); padding: 8px 18px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.12); border: 1px solid #e2e8f0;">
+            <img src="{_URL_LOGOS_EPM}/CuencaVerdeLogo_V1.JPG" alt="CuencaVerde" style="height: 40px; width: auto; object-fit: contain;">
+            <div style="height: 24px; width: 1px; background-color: #cbd5e1;"></div>
+            <img src="{_URL_LOGOS_EPM}/logo_epm.png" alt="EPM" style="height: 34px; width: auto; object-fit: contain;">
+            <div style="height: 24px; width: 1px; background-color: #cbd5e1;"></div>
+            <img src="{_URL_LOGOS_EPM}/logo_distritoMedellin.png" alt="Alcaldía de Medellín" style="height: 40px; width: auto; object-fit: contain;">
+        </div>
+        ''', unsafe_allow_html=True)
+    with _ce2:
+        st.markdown('''
+        <div style="text-align: right; padding-top: 12px;">
+            <span class="badge-exec">🔥 PRESENTACIÓN EJECUTIVA EPM • SEGURIDAD HÍDRICA Y GESTIÓN DEL CALOR • DICIEMBRE 2026</span>
+        </div>
+        ''', unsafe_allow_html=True)
+
+    st.markdown('''
+    <div class="exec-card border-amber" style="margin-top: 10px;">
+        <h4 style="font-size: 1.25rem; margin-bottom: 6px;">☀️ La Seguridad Hídrica hoy no es solo almacenar lluvia: es <u>Gestionar el Calor</u></h4>
+        <p style="font-size: 0.96rem;">
+            Durante décadas gestionamos el agua como un reto de almacenamiento. En un clima más cálido, el enemigo silencioso es la <b>sed atmosférica</b> (radiación solar + viento + déficit de presión de vapor):
+            de cada <b>100 litros de lluvia</b> que caen en nuestras cuencas, el calor se lleva entre <b>55 y 60 litros</b> antes de que lleguen al río, y en los embalses a cielo abierto puede evaporar <b>más del 100 % de la lluvia directa</b> durante El Niño.
+        </p>
+    </div>
+    ''', unsafe_allow_html=True)
+
+    _p1, _p2, _p3, _p4 = st.columns([1.25, 1.15, 1.35, 1.15])
+    with _p1:
+        _esc_epm = st.selectbox(
+            "🌦️ Escenario Hidroclimático:",
+            ["🔥 El Niño (Estiaje Crítico)", "🌤️ Año Normal (Línea Base)", "🌋 El Niño Severo + CC 2050"],
+            index=0,
+            key="epm_esc"
+        )
+    with _p2:
+        _cob_epm = st.slider("🛡️ Cobertura Espejo Embalse (%):", 10, 80, 40, 5, key="epm_cob")
+    with _p3:
+        _tec_epm = st.selectbox(
+            "⚙️ Tecnología de Blindaje:",
+            [
+                "⭐ Piloto Híbrido (FPV + HexaCovers · 75%)",
+                "⬡ Módulos Hexagonales / Esferas (85%)",
+                "☀️ 100% Solares Flotantes FPV (60%)"
+            ],
+            index=0,
+            key="epm_tec"
+        )
+    with _p4:
+        _sbn_epm = st.slider(
+            "🌲 Restauración SbN en Cuenca (%):", 0, 40, 25, 5, key="epm_sbn",
+            help="Efecto de cobertura boscosa, restauración riparia y sombreo térmico sobre la infiltración y recarga subterránea."
+        )
+
+    if "Híbrido" in _tec_epm:
+        _ef_local, _capex_ha_usd, _frac_fpv = 0.75, 0.356, 0.50
+    elif "Hexagonales" in _tec_epm:
+        _ef_local, _capex_ha_usd, _frac_fpv = 0.85, 0.190, 0.00
+    else:
+        _ef_local, _capex_ha_usd, _frac_fpv = 0.60, 0.562, 1.00
+    _red_global_epm = (_cob_epm / 100.0) * _ef_local
+
+    if "Severo" in _esc_epm:
+        _dt_x, _dt_n, _drh, _du, _drs, _f_lluvia, _precio_kwh_epm = 3.5, 1.5, -14.0, 0.6, 3.2, 0.62, 950.0
+    elif "El Niño" in _esc_epm:
+        _dt_x, _dt_n, _drh, _du, _drs, _f_lluvia, _precio_kwh_epm = 2.0, 0.5, -10.0, 0.4, 2.5, 0.70, 850.0
+    else:
+        _dt_x, _dt_n, _drh, _du, _drs, _f_lluvia, _precio_kwh_epm = 0.0, 0.0, 0.0, 0.0, 0.0, 1.00, 380.0
+
+    _CATALOGO_EPM = [
+        ("Piedras Blancas",    2350, 6.29,   20.0,    0.50, 1950, 19.5, 10.5, 80, 2.0, 16.0, "Acueducto", "🔴 AISLADO (sin red)", 0.00, 0.00, "Acueducto exclusivo"),
+        ("La Fe",              2155, 6.10,  145.0,   11.10, 2100, 21.0, 11.5, 78, 2.0, 16.5, "Acueducto", "🟢 Interconectado",    0.00, 0.00, "Acueducto Sur/Centro"),
+        ("Riogrande II",       2270, 6.52, 1100.0,  138.80, 2050, 20.5, 11.0, 78, 2.2, 17.0, "Mixto",     "🟢 Interconectado",    2.15, 3.48, "Tasajera + Porce II + III"),
+        ("Guatapé (El Peñol)", 1887, 6.24, 6340.0, 1071.00, 2600, 22.5, 13.0, 76, 2.4, 17.5, "Energía",   "⚡ SIN Antioquia",     1.85, 3.65, "Guatapé + Playas + San Carlos"),
+        ("Hidroituango",        420, 7.13, 3800.0, 1400.00, 2200, 31.5, 21.0, 72, 3.2, 19.5, "Energía",   "⚡ SIN Nacional",      0.42, 0.42, "Casa Máquinas Ituango"),
+    ]
+
+    _rows_epm = []
+    for _nom, _alt, _lat, _area, _volu, _pb, _tx, _tn, _rh, _u2, _rs, _uso, _red, _fcd, _fcc, _cad in _CATALOGO_EPM:
+        _ed, _tr, _ta = _penman_libre_exacto(
+            _alt, _lat, 45, _tx + _dt_x, _tn + _dt_n, max(35.0, _rh + _drh), _u2 + _du, _rs + _drs
+        )
+        _e_anual = _ed * 365.0
+        _p_esc = _pb * _f_lluvia
+        _pct_evap_sin = (_e_anual / _p_esc) * 100.0
+        _pct_evap_con = _pct_evap_sin * (1.0 - _red_global_epm)
+        _pct_lluvia_salvada = _pct_evap_sin - _pct_evap_con
+        _v_evap_anual_m3 = _e_anual * _area * 10.0
+        _v_evap_90d_m3 = _ed * 90.0 * _area * 10.0
+        _pct_volu_90d = (_v_evap_90d_m3 / (_volu * 1e6)) * 100.0 if _volu > 0 else 0.0
+        _v_salv_anual_m3 = _v_evap_anual_m3 * _red_global_epm
+        _v_salv_90d_m3 = _v_evap_90d_m3 * _red_global_epm
+        _f_ener = 0.65 if _uso == "Mixto" else (1.0 if _uso == "Energía" else 0.0)
+        _gwh_dir = (_v_salv_anual_m3 * _f_ener * _fcd) / 1e6
+        _gwh_casc = (_v_salv_anual_m3 * _f_ener * _fcc) / 1e6
+        _area_cub_ha = _area * (_cob_epm / 100.0)
+        _mwp_fpv = _area_cub_ha * _frac_fpv * 0.85
+        _gwh_fpv = _mwp_fpv * 1.45 * 1.10
+        _capex_musd = _area_cub_ha * _capex_ha_usd
+        _rows_epm.append({
+            "Embalse": _nom, "Area_ha": _area, "VolUtil_Mm3": _volu, "Red": _red, "Uso": _uso,
+            "E_mm_d": _ed, "E_mm_a": _e_anual, "P_mm_a": _p_esc,
+            "Pct_Evap_Sin": _pct_evap_sin, "Pct_Evap_Con": _pct_evap_con,
+            "Pct_Lluvia_Salvada": _pct_lluvia_salvada,
+            "V_Evap_Anual_Mm3": _v_evap_anual_m3 / 1e6, "V_Salv_Anual_m3": _v_salv_anual_m3,
+            "V_Evap_90d_m3": _v_evap_90d_m3, "V_Salv_90d_m3": _v_salv_90d_m3,
+            "Pct_VolUtil_90d": _pct_volu_90d,
+            "GWh_Dir": _gwh_dir, "GWh_Casc": _gwh_casc, "GWh_FPV": _gwh_fpv,
+            "MWp_FPV": _mwp_fpv, "CAPEX_MUSD": _capex_musd, "Cadena": _cad,
+            "FC_Dir": _fcd, "FC_Casc": _fcc
+        })
+    _df_epm = pd.DataFrame(_rows_epm)
+    _pb = _df_epm[_df_epm["Embalse"] == "Piedras Blancas"].iloc[0]
+
+    # FRENTE 1 (BALANCE DE LLUVIA): ¿DÓNDE VAN CADA 100 LITROS QUE CAEN?
+    st.markdown("### 🌧️ Frente 1 (Balance de Lluvia): ¿Dónde van cada 100 litros que caen?")
+
+    _etr_base_pct = 58.0 if "El Niño" in _esc_epm else 52.0
+    _rec_base_pct = 9.5 if "El Niño" in _esc_epm else 12.5
+    _esc_base_pct = 100.0 - _etr_base_pct - _rec_base_pct
+
+    _delta_rec_sbn = round((_sbn_epm / 40.0) * 8.5, 1)
+    _etr_con_pct = max(35.0, _etr_base_pct - (_delta_rec_sbn * 0.55))
+    _pct_rescate_espejo_pb = _pb["Pct_Lluvia_Salvada"]
+    _delta_evap_emb_cuenca = round(_red_global_epm * 11.5, 1)
+    _esc_con_pct = max(5.0, 100.0 - _etr_con_pct - _rec_base_pct - _delta_rec_sbn - _delta_evap_emb_cuenca)
+    _total_lluvia_rescatada_cuenca = _delta_rec_sbn + _delta_evap_emb_cuenca
+
+    _m1, _m2, _m3, _m4 = st.columns(4)
+    _m1.metric(
+        "☀️ Evap. Sin Control (Piedras Blancas)",
+        f"{_pb['Pct_Evap_Sin']:,.0f} % de la lluvia",
+        f"{_pb['E_mm_a']:,.0f} mm/a vs {_pb['P_mm_a']:,.0f} mm/a de lluvia",
+        delta_color="inverse"
+    )
+    _m2.metric(
+        "🛡️ Rescatado en Espejo (Anti-Evap.)",
+        f"+{_pct_rescate_espejo_pb:,.1f} % de la lluvia",
+        f"{_pb['V_Salv_Anual_m3']:,.0f} m³/año salvados en PB",
+        delta_color="normal"
+    )
+    _m3.metric(
+        "🌲 Ganado en Cuenca (Infiltración SbN)",
+        f"+{_delta_rec_sbn:,.1f} % de la lluvia",
+        f"Recarga sube de {_rec_base_pct:.1f}% → {_rec_base_pct + _delta_rec_sbn:.1f}%",
+        delta_color="normal"
+    )
+    _m4.metric(
+        "🎯 Agua Neta Rescatada (Evap + Recarga)",
+        f"+{_total_lluvia_rescatada_cuenca:,.1f} % de P cuenca",
+        "Doble reloj: Embalse (semanas) + Cuenca (años)",
+        delta_color="normal"
+    )
+
+    _g1, _g2 = st.columns([1.05, 1.25])
+    with _g1:
+        _fig_100 = go.Figure()
+        _cats_100 = ["1. SIN Gestión del Calor<br>(Cuenca cálida + Vaso abierto)", "2. CON Gestión del Calor<br>(SbN + Blindaje Embalse)"]
+        _fig_100.add_trace(go.Bar(
+            y=_cats_100, x=[_etr_base_pct, _etr_con_pct], name="Evapotranspiración (Calor)", orientation="h",
+            marker_color="#ef4444", text=[f"{_etr_base_pct:.1f}%", f"{_etr_con_pct:.1f}%"], textposition="inside"
+        ))
+        _fig_100.add_trace(go.Bar(
+            y=_cats_100, x=[_esc_base_pct, _esc_con_pct], name="Escorrentía superficial", orientation="h",
+            marker_color="#94a3b8", text=[f"{_esc_base_pct:.1f}%", f"{_esc_con_pct:.1f}%"], textposition="inside"
+        ))
+        _fig_100.add_trace(go.Bar(
+            y=_cats_100, x=[_rec_base_pct, _rec_base_pct], name="Recarga natural base", orientation="h",
+            marker_color="#0284c7", text=[f"{_rec_base_pct:.1f}%", f"{_rec_base_pct:.1f}%"], textposition="inside"
+        ))
+        _fig_100.add_trace(go.Bar(
+            y=_cats_100, x=[0.0, _delta_rec_sbn], name="🌲 +Recarga salvada (Infiltración SbN)", orientation="h",
+            marker_color="#10b981", text=["", f"+{_delta_rec_sbn:.1f}%"], textposition="inside"
+        ))
+        _fig_100.add_trace(go.Bar(
+            y=_cats_100, x=[0.0, _delta_evap_emb_cuenca], name="🛡️ +Agua salvada en Embalse (Anti-Evap.)", orientation="h",
+            marker_color="#f59e0b", text=["", f"+{_delta_evap_emb_cuenca:.1f}%"], textposition="inside"
+        ))
+        _fig_100.update_layout(
+            barmode="stack", height=320,
+            title="Destino de cada 100 L de lluvia: Calor vs. Agua Utilizable",
+            xaxis=dict(title="% de la Precipitación Total", range=[0, 100]),
+            margin=dict(t=45, b=35, l=10, r=10),
+            legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10))
+        )
+        st.plotly_chart(_fig_100, width="stretch")
+
+    with _g2:
+        _fig_esp = go.Figure()
+        _fig_esp.add_trace(go.Bar(
+            x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Sin"],
+            name="Sin control (% de lluvia directa evaporada)",
+            marker_color="#ef4444",
+            text=_df_epm["Pct_Evap_Sin"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
+        ))
+        _fig_esp.add_trace(go.Bar(
+            x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Con"],
+            name=f"Con blindaje {_cob_epm}% ({_red_global_epm*100:.0f}% menos evap.)",
+            marker_color="#10b981",
+            text=_df_epm["Pct_Evap_Con"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
+        ))
+        _fig_esp.add_hline(
+            y=100, line_dash="dash", line_color="#f59e0b", line_width=2,
+            annotation_text="100% = La atmósfera roba TODA la lluvia directa del espejo",
+            annotation_position="top left"
+        )
+        _fig_esp.update_layout(
+            barmode="group", height=320,
+            title="Espejo de Embalses EPM: Evaporación vs. Lluvia Directa (%)",
+            yaxis=dict(title="% de la lluvia directa sobre el espejo", range=[0, max(210, float(_df_epm["Pct_Evap_Sin"].max()) * 1.18)]),
+            margin=dict(t=45, b=35, l=10, r=10),
+            legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10))
+        )
+        st.plotly_chart(_fig_esp, width="stretch")
+
+    st.markdown("---")
+
+    # FRENTE 2A: RIESGO EXISTENCIAL — PIEDRAS BLANCAS (ISLA HIDRÁULICA)
+    st.markdown("### 🚨 Frente 2A (Gestión del Riesgo Existencial): ¿Por qué empezar por Piedras Blancas?")
+
+    _trm_epm = 4200.0
+    _capex_pb_mcop = _pb["CAPEX_MUSD"] * _trm_epm
+    _suds_pb_anual = _pb["V_Salv_Anual_m3"] / 1200.0
+    _costo_suds_pb_mcop = _suds_pb_anual * 4342.0
+    _ventaja_pb_x = (_costo_suds_pb_mcop / _capex_pb_mcop) if _capex_pb_mcop > 0 else 0.0
+    _hab_15d_pb = _pb["V_Salv_90d_m3"] / (0.100 * 15.0)
+
+    _r_izq, _r_der = st.columns([1.2, 1.1])
+    with _r_izq:
+        st.markdown(f'''
+        <div class="exec-card border-rose">
+            <h4>🏝️ Piedras Blancas es una <u>Isla Hidráulica</u>: NO está conectado a la red metropolitana</h4>
+            <p>
+                Mientras <b>Riogrande II (138,8 Mm³)</b> y <b>La Fe (11,1 Mm³)</b> operan con respaldo de red interconectada,
+                <b>Piedras Blancas (0,50 Mm³ en 20 ha)</b> abastece de forma autónoma y expone una morfología tipo <i>"bandeja"</i> (<b>0,025 Mm³/ha</b>).<br><br>
+                • En <b>90 días de {_esc_epm}</b>, el sol y el viento evaporan <b>{_pb['V_Evap_90d_m3']:,.0f} m³</b> —el <b>{_pb['Pct_VolUtil_90d']:.1f} % de TODO su volumen útil</b>.<br>
+                • Aquí el blindaje no es un simple ahorro: es un <b>seguro contra una crisis existencial</b> (racionamiento + floración de cianobacterias en PTAP).
+            </p>
+        </div>
+        ''', unsafe_allow_html=True)
+    with _r_der:
+        st.markdown(f'''
+        <div class="exec-card border-emerald">
+            <h4>💰 Costo-Eficiencia Extrema (Sin comprar 1 m² de tierra ni tocar el Parque Arví)</h4>
+            <p>
+                • <b>Inversión piloto ({_cob_epm}% = {20*_cob_epm/100:.0f} ha):</b> ~<b>${_pb['CAPEX_MUSD']:,.2f}M USD</b> (~<b>${_capex_pb_mcop:,.0f}M COP</b>).<br>
+                • <b>Agua protegida/año:</b> <b>{_pb['V_Salv_Anual_m3']:,.0f} m³/año</b> (equivale a <b>{_suds_pb_anual:,.0f} tanques SUDS</b> tipo Villa Niza de 1.200 m³ cada año).<br>
+                • <b>Ventaja de capital vs. obra civil SUDS:</b> <b>{_ventaja_pb_x:,.1f}x más costo-eficiente</b> por m³ de reserva.<br>
+                • <b>Reserva social en estiaje (90 d):</b> salva <b>{_pb['V_Salv_90d_m3']:,.0f} m³</b> (15 días de agua para <b>{_hab_15d_pb:,.0f} habitantes</b>).
+            </p>
+        </div>
+        ''', unsafe_allow_html=True)
+
+    st.markdown("---")
+
+    # FRENTE 2B: DIVIDENDO ENERGÉTICO EPM (CASCADA HIDROELÉCTRICA + FPV)
+    st.markdown("### ⚡ Frente 2B (Dividendo Energético EPM): Agua salvada que turbina en cascada + Energía Solar Flotante")
+
+    _df_ener = _df_epm[_df_epm["FC_Dir"] > 0].copy()
+    _sel_ener = st.radio(
+        "Seleccionar alcance del portafolio de generación EPM:",
+        ["⚡ Portafolio Consolidado (Riogrande II + Guatapé + Hidroituango)", "Riogrande II", "Guatapé (El Peñol)", "Hidroituango"],
+        horizontal=True,
+        key="epm_sel_ener"
+    )
+    _sub_e = _df_ener if "Portafolio" in _sel_ener else _df_ener[_df_ener["Embalse"] == _sel_ener]
+
+    _tot_v_salv_mm3 = float(_sub_e["V_Salv_Anual_m3"].sum()) / 1e6
+    _tot_gwh_dir = float(_sub_e["GWh_Dir"].sum())
+    _tot_gwh_casc = float(_sub_e["GWh_Casc"].sum())
+    _tot_gwh_fpv = float(_sub_e["GWh_FPV"].sum())
+    _tot_gwh_nexo = _tot_gwh_casc + _tot_gwh_fpv
+    _ing_hidro_musd = (_tot_gwh_casc * 1e6 * _precio_kwh_epm) / (_trm_epm * 1e6)
+    _ing_nexo_musd = (_tot_gwh_nexo * 1e6 * _precio_kwh_epm) / (_trm_epm * 1e6)
+    _capex_e_musd = float(_sub_e["CAPEX_MUSD"].sum())
+    _payback_e = (_capex_e_musd / _ing_nexo_musd) if _ing_nexo_musd > 0 else 0.0
+    _hogares_e = (_tot_gwh_nexo * 1e6) / (160.0 * 12.0)
+
+    _k1, _k2, _k3, _k4, _k5 = st.columns(5)
+    _k1.metric("💧 Agua Salvada/Año", f"{_tot_v_salv_mm3:,.2f} Mm³", f"Cobertura {_cob_epm}%")
+    _k2.metric("🌊 Hidro Extra (Cascada)", f"{_tot_gwh_casc:,.1f} GWh/a", f"Directa: {_tot_gwh_dir:,.1f} GWh/a")
+    _k3.metric("☀️ Solar Flotante (FPV)", f"{_tot_gwh_fpv:,.1f} GWh/a", "+10% enfriamiento agua" if _tot_gwh_fpv > 0 else "Activa Híbrido/FPV")
+    _k4.metric("💵 Valor Generado/Año", f"${_ing_nexo_musd:,.1f}M USD", f"Hidro sola: ${_ing_hidro_musd:,.1f}M USD")
+    _k5.metric("⏱️ Payback Energético", f"{_payback_e:,.1f} años" if _payback_e > 0 else "N/A", f"≈ {_hogares_e:,.0f} hogares/año")
+
+    _fig_casc = go.Figure()
+    _fig_casc.add_trace(go.Bar(
+        x=_df_ener["Embalse"], y=_df_ener["GWh_Dir"], name="Hidro Extra (Salto Directo)",
+        marker_color="#38bdf8", text=_df_ener["GWh_Dir"].apply(lambda v: f"{v:.1f} GWh"), textposition="outside"
+    ))
+    _fig_casc.add_trace(go.Bar(
+        x=_df_ener["Embalse"], y=_df_ener["GWh_Casc"], name="Hidro Extra en Cascada EPM (agua turbina 2–3 veces)",
+        marker_color="#0284c7", text=_df_ener["GWh_Casc"].apply(lambda v: f"{v:.1f} GWh"), textposition="outside"
+    ))
+    _fig_casc.update_layout(
+        barmode="group", height=290,
+        title=f"Dividendo Hidroeléctrico por Agua Salvada (Cobertura {_cob_epm}% · {_esc_epm} · Precio ${_precio_kwh_epm:,.0f} COP/kWh)",
+        yaxis_title="Energía Recuperada (GWh / año)",
+        margin=dict(t=45, b=20, l=10, r=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+    )
+    st.plotly_chart(_fig_casc, width="stretch")
+
+    # CIERRE DE DECISIÓN (60 SEGUNDOS FINALES)
+    st.markdown("### 🚀 Propuesta de Decisión Inmediata (Diciembre 2026 – 1T 2027)")
+    _d1, _d2, _d3 = st.columns(3)
+    with _d1:
+        st.markdown('''<div class="exec-card border-sky"><h4>1. Piloto Laboratorio Vivo</h4><p>Aprobar blindaje híbrido (4–8 ha) en <b>Piedras Blancas</b>: protege el punto más vulnerable y aislado del sistema en el estiaje 2027.</p></div>''', unsafe_allow_html=True)
+    with _d2:
+        st.markdown('''<div class="exec-card border-emerald"><h4>2. Calibración Agua–Energía</h4><p>Medir en casa reducción evaporativa, control algal en PTAP y ganancia fotovoltaica (+10%) con incentivos <b>Leyes 1715 / 2099</b>.</p></div>''', unsafe_allow_html=True)
+    with _d3:
+        st.markdown('''<div class="exec-card border-purple"><h4>3. Escalamiento Estratégico</h4><p>Escalar el modelo validado a <b>La Fe</b>, <b>Riogrande II</b> (cascada Porce) y <b>Guatapé</b>, integrando SbN en cuencas + sellado en vasos.</p></div>''', unsafe_allow_html=True)
+
 
 # -----------------------------------------
 # PESTAÑA 1: Marco Conceptual y Operativo
@@ -485,13 +831,13 @@ with tab4:
         ra_val = pyeto.et_rad(lat_rad, sol_dec_val, sha_val, ird_val)
         rso_val = pyeto.cs_rad(alt, ra_val)
         
-        rnl_val = pyeto.net_out_lw_rad(tmin, tmax, rad_sol, rso_val, ea_val)
+        rnl_val = pyeto.net_out_lw_rad(tmin + 273.16, tmax + 273.16, rad_sol, rso_val, ea_val)
         rn_val = rns_val - rnl_val
 
         term_rad = (0.408 * delta_svp * rn_val) / (delta_svp + gamma_const)
         E_a_val = 2.626 * (1 + 0.536 * viento) * vpd_val
         term_aero = (gamma_const * E_a_val) / (delta_svp + gamma_const)
-        evap_total_dia = term_rad + term_aero
+        evap_total_dia = max(0.0, term_rad + term_aero)
         
         return evap_total_dia, term_rad, term_aero, vpd_val, rn_val, P_atm
 
@@ -603,17 +949,34 @@ with tab4:
                 help="Capacidad volumétrica total (Útil + Muerto) del embalse. Este es el ancla matemática del Polinomio CAV."
             )
             
-        with st.expander("🌤️ Clima Diario (Línea Base)", expanded=False):
-            # 🚀 FIX: Calcular dinámicamente el día juliano actual
+        with st.expander("🌤️ Clima Diario (Línea Base calibrada por altitud)", expanded=False):
             import datetime
             dia_actual = datetime.datetime.now().timetuple().tm_yday
-            
+            CLIMA_EMBALSES = {
+                "Piedras Blancas":       (19.5, 10.5, 80.0, 2.0, 16.0),
+                "La Fe":                 (21.0, 11.5, 78.0, 2.0, 16.5),
+                "Riogrande II":          (20.5, 11.0, 78.0, 2.2, 17.0),
+                "Guatapé (El Peñol)":    (22.5, 13.0, 76.0, 2.4, 17.5),
+                "Hidroituango":          (31.5, 21.0, 72.0, 3.2, 19.5),
+                "Porce II":              (27.5, 18.0, 74.0, 2.6, 18.5),
+                "Porce III":             (29.5, 19.5, 73.0, 3.0, 19.0),
+                "Playas":                (25.5, 16.0, 78.0, 2.2, 17.5),
+                "Jaguas":                (25.0, 15.5, 78.0, 2.2, 17.5),
+                "San Carlos":            (26.5, 17.0, 76.0, 2.4, 18.0),
+                "San Carlos (Punchiná)": (26.5, 17.0, 76.0, 2.4, 18.0),
+            }
+            if embalse_sel in CLIMA_EMBALSES:
+                _tx_def, _tn_def, _rh_def, _u2_def, _rs_def = CLIMA_EMBALSES[embalse_sel]
+            else:
+                _tm_est = max(10.0, min(30.0, 29.0 - 0.006 * float(altitud)))
+                _tx_def, _tn_def, _rh_def, _u2_def, _rs_def = round(_tm_est + 4.5, 1), round(_tm_est - 4.5, 1), 76.0, 2.2, 17.5
+
             dia_ano = st.slider("Día del año", 1, 365, int(dia_actual))
-            t_max = st.slider("Temp. Máxima (°C)", 15.0, 45.0, 26.0)
-            t_min = st.slider("Temp. Mínima (°C)", 5.0, 30.0, 16.0)
-            rh_media = st.slider("Humedad Relativa (%)", 30.0, 100.0, 75.0)
-            viento_2m = st.slider("Viento a 2m (m/s)", 0.0, 10.0, 2.0)
-            rs = st.slider("Radiación Solar (MJ/m²/día)", 5.0, 30.0, 18.0)
+            t_max = st.slider("Temp. Máxima (°C)", 12.0, 45.0, float(_tx_def), key=f"tmax_{embalse_sel}")
+            t_min = st.slider("Temp. Mínima (°C)", 2.0, 30.0, float(_tn_def), key=f"tmin_{embalse_sel}")
+            rh_media = st.slider("Humedad Relativa (%)", 30.0, 100.0, float(_rh_def), key=f"rh_{embalse_sel}")
+            viento_2m = st.slider("Viento a 2m (m/s)", 0.0, 10.0, float(_u2_def), key=f"u2_{embalse_sel}")
+            rs = st.slider("Radiación Solar (MJ/m²/día)", 5.0, 30.0, float(_rs_def), key=f"rs_{embalse_sel}")
             
         with st.expander("🔬 Laboratorio de Escenarios", expanded=False):
             # 🚀 FIX: Inclusión de Escenarios Compuestos (ENSO + CC)
@@ -695,12 +1058,26 @@ with tab4:
                 pct_uso_agua = 0
             pct_uso_energia = 100 - pct_uso_agua
 
+            FC_CASCADA_EPM = {
+                "Riogrande II": 3.48,
+                "Guatapé (El Peñol)": 3.65,
+                "Playas": 1.80,
+                "Porce II": 1.33,
+            }
+            usar_cascada = st.checkbox(
+                "🌊 Incluir Generación en Cascada EPM",
+                value=True,
+                key=f"casc_{embalse_sel}",
+                disabled=(embalse_sel not in FC_CASCADA_EPM),
+                help="En sistemas en serie (Riogrande II -> Tasajera+Porce II/III o Guatapé -> Playas+San Carlos), cada m³ salvado turbina varias centrales aguas abajo."
+            )
+            fc_sug_val = FC_CASCADA_EPM.get(embalse_sel, fc_def) if usar_cascada else fc_def
             fc_energia = st.number_input(
                 "⚡ Factor de Conversión (kWh/m³)",
-                min_value=0.0, max_value=5.0, value=float(fc_def), step=0.05,
-                key=f"fc_{embalse_sel}",
+                min_value=0.0, max_value=5.0, value=float(fc_sug_val), step=0.05,
+                key=f"fc_{embalse_sel}_{int(usar_cascada)}",
                 disabled=(tipo_uso_embalse == "Acueducto"),
-                help="Energía producida por cada m³ turbinado (depende del salto neto y eficiencia de la central)."
+                help="Energía producida por cada m³ turbinado (salto directo o acumulado en cascada)."
             )
 
             # Sugerencia automática de precio en bolsa según escenario climático
@@ -981,8 +1358,8 @@ with tab4:
     vol_salvado_escala = vol_salvado_dia * dias_escala
     tanques_suds_salvados = vol_salvado_escala / vol_tanque_suds_m3
     
-    # Costo equivalente si se construyera en tanques subterráneos SUDS el volumen salvado en el estiaje (o evaporado)
-    vol_ref_comparacion = agua_salvada_acumulada if agua_salvada_acumulada > 0 else evap_vol_escala
+    # FIX FORENSE: comparar siempre sobre el mismo horizonte temporal (volumen salvado en escala_temporal)
+    vol_ref_comparacion = vol_salvado_escala if vol_salvado_escala > 0 else (evap_vol_escala * 0.30)
     tanques_ref_fin = vol_ref_comparacion / vol_tanque_suds_m3
     costo_equiv_suds_mcop = tanques_ref_fin * costo_tanque_suds_mcop
     capex_proy_mcop = capex_neto * trm_ref if capex_neto > 0 else (area_dinamica_ha * 0.40 * 0.150 * trm_ref)
@@ -1084,9 +1461,13 @@ with tab4:
     lucro_cesante_total_mcop = ventas_evitadas_agua_mcop + ventas_evitadas_ener_mcop
     lucro_cesante_total_musd = lucro_cesante_total_mcop / trm_ref
 
-    # 4. Ingresos recuperados gracias a la mitigación seleccionada
+    # 4. Ingresos recuperados gracias a la mitigación seleccionada (+ generación solar FPV si aplica)
+    energia_fpv_mwh = 0.0
+    if "solar" in str(mitigacion).lower() or "fpv" in str(mitigacion).lower():
+        mwp_sim = area_cubierta_fija_ha * 0.85
+        energia_fpv_mwh = (mwp_sim * 1450.0 * 1.10) * (dias_escala / 365.0)
     ingresos_recup_agua_mcop = (vol_salv_agua * tarifa_agua_cop) / 1e6
-    ingresos_recup_ener_mcop = (energia_salvada_mwh * 1000.0 * precio_energia_cop) / 1e6
+    ingresos_recup_ener_mcop = ((energia_salvada_mwh + energia_fpv_mwh) * 1000.0 * precio_energia_cop) / 1e6
     ingresos_recup_total_mcop = ingresos_recup_agua_mcop + ingresos_recup_ener_mcop
 
     # Payback financiero directo (anualizado)
@@ -1421,37 +1802,38 @@ with tab5:
                                 cota_max = float(fila_tech.get('Altura Promedio Cota Máx (msnm)', 1))
                                 cota_min = float(fila_tech.get('Nivel Mínimo Operación / Regla Segura (msnm)', 0))
                                 
-                                # Polinomio CAV V(z) = alfa * z^3
-                                coef_alfa_xm = v_max_m3 / (cota_max**3) if cota_max > 0 else 0
-                                vol_regla_segura = coef_alfa_xm * (cota_min**3)
-                                
-                                # Extracción inteligente de la Cota de Captación desde el texto del Excel
+                                # Polinomio CAV calibrado al fondo local: V(h) = Vmax * (h / h_max)^3
+                                area_max_xm_m2 = float(fila_tech.get('Área Máxima (ha)', 100.0)) * 10_000.0
+                                h_max_xm = 3.0 * (v_max_m3 / area_max_xm_m2) if area_max_xm_m2 > 0 else 30.0
+                                cota_fondo_xm = cota_max - h_max_xm
+                                def _vol_cav_xm(z_cota):
+                                    h_loc = max(0.0, float(z_cota) - cota_fondo_xm)
+                                    return v_max_m3 * ((h_loc / h_max_xm) ** 3) if h_max_xm > 0 else 0.0
+
+                                vol_regla_segura = _vol_cav_xm(cota_min) if cota_min > 0 else (v_max_m3 * 0.15)
+
                                 cota_cap, vol_captacion = None, None
                                 raw_cap = str(fila_tech.get('Altura / Cota de Captación (msnm o Niveles)', ''))
                                 match_cap = re.search(r'\d+(\.\d+)?', raw_cap)
                                 if match_cap:
                                     val_num = float(match_cap.group())
-                                    if val_num > 200: # Ignorar si son solo metros de profundidad
+                                    if val_num > 200:
                                         cota_cap = val_num
-                                        vol_captacion = coef_alfa_xm * (cota_cap**3)
+                                        vol_captacion = _vol_cav_xm(cota_cap)
 
-                                # Sincronizar curva XM (Energía) a Volumen Total (m³)
-                                vol_actual_total = coef_alfa_xm * (cota_actual**3)
-                                vol_actual_util = vol_actual_total - vol_regla_segura
+                                vol_actual_total = _vol_cav_xm(cota_actual)
+                                vol_actual_util = max(0.0, vol_actual_total - vol_regla_segura)
                                 ultimo_vol_xm = float(df_filtrado[col_value].iloc[-1])
-                                
-                                # Factor de conversión para unificar las unidades
+
                                 if ultimo_vol_xm > 0 and vol_actual_util > 0:
                                     factor = vol_actual_util / ultimo_vol_xm
                                 else:
                                     v_util_m3 = float(fila_tech.get('Volumen Útil (Mm³)', 10)) * 1_000_000
                                     max_xm = float(df_filtrado[col_value].max())
                                     factor = (v_util_m3 / max_xm) if max_xm > 0 else 1.0
-                                
+
                                 df_filtrado['Vol_Total_m3'] = vol_regla_segura + (df_filtrado[col_value] * factor)
-                                
-                                # Calcular la Cota inversa a partir del Volumen (CAV)
-                                df_filtrado['Cota_m'] = (df_filtrado['Vol_Total_m3'] / coef_alfa_xm) ** (1/3) if coef_alfa_xm > 0 else 0
+                                df_filtrado['Cota_m'] = cota_fondo_xm + h_max_xm * ((df_filtrado['Vol_Total_m3'].clip(lower=0.0) / v_max_m3) ** (1.0 / 3.0)) if v_max_m3 > 0 else cota_fondo_xm
                                 
                                 # Renderizar Gráfico con Doble Eje (Subplots)
                                 from plotly.subplots import make_subplots
@@ -1824,14 +2206,14 @@ with tab7:
     with col_espacio:
         st.markdown("""
         <div style="text-align: right; padding-top: 14px;">
-            <span class="badge-exec">🛡️ ALIANZA POR LA SEGURIDAD HÍDRICA • DOCUMENTO DE DECISIÓN EJECUTIVA (OCTUBRE 2026)</span>
+            <span class="badge-exec">🛡️ ALIANZA POR LA SEGURIDAD HÍDRICA • DOCUMENTO DE DECISIÓN EJECUTIVA (DICIEMBRE 2026)</span>
         </div>
         """, unsafe_allow_html=True)
 
     # Encabezado Ejecutivo
     st.title("🚨 Blindaje Evaporativo del Embalse Piedras Blancas ante El Niño (2026–2027)")
     st.markdown("""
-    **Proyecto Piloto de Adaptación Hidroclimática Inmediata:** Estrategia proactiva para cosechar las lluvias remanentes de **octubre y noviembre de 2026** y sellar la lámina de agua mediante tecnologías flotantes, mitigando el riesgo de desabastecimiento y eutrofización en **diciembre de 2026 y el 1T de 2027 (Ene–Mar)**.
+    **Proyecto Piloto de Gestión del Riesgo Existencial:** A diferencia de **La Fe** y **Riogrande II**, el embalse de **Piedras Blancas** **no está conectado a la red metropolitana de respaldo**. Sellar su lámina de agua con tecnologías flotantes desde **diciembre de 2026 y el 1T 2027** protege su volumen útil frente al estiaje seco, evita la eutrofización algal en PTAP y valida el escalamiento para todo el sistema EPM.
     """)
 
     # Métricas
@@ -1840,7 +2222,7 @@ with tab7:
     c2.metric("📦 Volumen Reserva", "0.50 Mm³ (500,000 m³)", "Acueducto EPM", delta_color="inverse")
     c3.metric("🌊 Espejo de Agua", "~20.0 ha", "Ratio: 0.025 Mm³/ha ('Bandeja')")
     c4.metric("⛰️ Altitud y Zona Vida", "2,350 msnm", "bmh-MB (~76.5 kPa)")
-    c5.metric("⏳ Ventana de Acción", "Oct - Nov 2026", "Recarga + Sellado")
+    c5.metric("⏳ Ventana de Acción", "Dic 2026 - 1T 2027", "Blindaje Estiaje")
     st.markdown("---")
 
     # Sub-Pestañas internas del Piloto
@@ -1949,14 +2331,14 @@ with tab7:
         st.success("🏛️ **Alineación:** Cumple las metas del Pacto por la Seguridad Hídrica Territorial y los ODS 6 y 7.")
 
     with sub_ruta:
-        st.subheader("🚀 Ruta Crítica de Acción: Octubre 2026 – 1T 2027")
-        st.error("⚠️ **Decisión HOY (Oct 2026):** Aprovechar las lluvias remanentes para llenar el vaso e instalar simultáneamente la cobertura para que actúe como 'tapa hermética' desde diciembre.")
+        st.subheader("🚀 Ruta Crítica de Acción: Diciembre 2026 – 1T 2027")
+        st.error("⚠️ **Decisión HOY (Dic 2026):** Activar el piloto de sellado evaporativo en Piedras Blancas para proteger el volumen útil durante el pico seco del **1T 2027 (Ene–Mar)** y calibrar el escalamiento al sistema interconectado EPM.")
         r1, r2, r3, r4 = st.columns(4)
         with r1:
-            st.markdown("""<div class="exec-card border-sky"><h4>OCTUBRE 2026</h4><p><b>Cosecha</b><br>• Orden de compra directa.<br><b style="color:#38bdf8;">Hito: Orden 31 Oct.</b></p></div>""", unsafe_allow_html=True)
+            st.markdown("""<div class="exec-card border-sky"><h4>DICIEMBRE 2026</h4><p><b>Decisión y Diseño</b><br>• Aprobación piloto EPM–CV.<br><b style="color:#38bdf8;">Hito: Alcance y compra.</b></p></div>""", unsafe_allow_html=True)
         with r2:
-            st.markdown("""<div class="exec-card border-emerald"><h4>NOVIEMBRE 2026</h4><p><b>Sellado</b><br>• Vaciado módulos y booms.<br><b style="color:#10b981;">Hito: 4 ha selladas.</b></p></div>""", unsafe_allow_html=True)
+            st.markdown("""<div class="exec-card border-emerald"><h4>ENERO 2027</h4><p><b>Sellado Express</b><br>• Despliegue módulos y booms.<br><b style="color:#10b981;">Hito: 4 ha protegidas.</b></p></div>""", unsafe_allow_html=True)
         with r3:
-            st.markdown("""<div class="exec-card border-amber"><h4>DICIEMBRE 2026</h4><p><b>Defensa</b><br>• Montaje islas solares.<br><b style="color:#f59e0b;">Hito: Mitigación pico.</b></p></div>""", unsafe_allow_html=True)
+            st.markdown("""<div class="exec-card border-amber"><h4>FEBRERO 2027</h4><p><b>Defensa Híbrida</b><br>• Montaje isla solar FPV.<br><b style="color:#f59e0b;">Hito: Mitigación pico.</b></p></div>""", unsafe_allow_html=True)
         with r4:
-            st.markdown("""<div class="exec-card border-purple"><h4>ENE - MAR 2027</h4><p><b>Superación El Niño</b><br>• Agua sin floración algal.<br><b style="color:#a855f7;">Hito: Modelo validado.</b></p></div>""", unsafe_allow_html=True)            
+            st.markdown("""<div class="exec-card border-purple"><h4>MAR - JUN 2027</h4><p><b>Escalamiento EPM</b><br>• Balance PTAP y energía.<br><b style="color:#a855f7;">Hito: Escala La Fe / RGII.</b></p></div>""", unsafe_allow_html=True)            
