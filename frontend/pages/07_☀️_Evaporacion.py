@@ -164,7 +164,7 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab_guia = st.tabs([
     "🔥 Presentación EPM: Gestión del Calor",
     "📚 Marco Operativo y Climático", 
     "🛡️ Tecnologías de Mitigación", 
