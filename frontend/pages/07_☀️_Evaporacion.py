@@ -1,25 +1,48 @@
 import streamlit as st
 import pyeto
 import plotly.graph_objects as go
+import plotly.express as px
 import pandas as pd
+import numpy as np
 import os
 import sys
 
 # -----------------------------------------
-# Configuración e Integración al Aleph
+# Configuración de Página y Modo Independiente (?modo=solo)
 # -----------------------------------------
-st.set_page_config(page_title="Evaporación de Embalses", page_icon="💧", layout="wide")
+st.set_page_config(
+    page_title="Evaporación de Embalses",
+    page_icon="💧",
+    layout="wide",
+    initial_sidebar_state="collapsed"  # Arranca limpio; el usuario abre el panel si usa el Simulador
+)
 
-try:
-    from modules import selectors
-    from modules.utils import encender_gemelo_digital
-except ImportError:
-    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-    from modules import selectors
-    from modules.utils import encender_gemelo_digital
+# Detecta si se abrió con ?modo=solo (se mantiene activo al interactuar con sliders y pestañas)
+MODO_SOLO = str(st.query_params.get("modo", "")).lower().strip() == "solo"
 
-selectors.renderizar_menu_navegacion("Evaporación")
-encender_gemelo_digital()
+# True: oculta el selector de páginas SIEMPRE en Evaporación (incluso sin ?modo=solo)
+# False: muestra tu menú de páginas solo en acceso normal y lo oculta al compartir ?modo=solo
+OCULTAR_MENU_SIEMPRE = True
+
+# En esta página se retiran 👁️ El Aleph (Selector Universal) y encender_gemelo_digital()
+if MODO_SOLO or OCULTAR_MENU_SIEMPRE:
+    st.markdown("""
+    <style>
+        /* Oculta el selector nativo de páginas sin quitar el botón para abrir/cerrar el sidebar */
+        [data-testid="stSidebarNav"],
+        [data-testid="stSidebarNavSeparator"] {
+            display: none !important;
+        }
+    </style>
+    """, unsafe_allow_html=True)
+else:
+    try:
+        from modules import selectors
+    except ImportError:
+        sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+        from modules import selectors
+
+    selectors.renderizar_menu_navegacion("Evaporación")
 
 # -----------------------------------------
 # Estilos CSS Ejecutivos (Piloto Piedras Blancas)
