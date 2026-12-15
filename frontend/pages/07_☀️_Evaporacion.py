@@ -608,16 +608,36 @@ with tab2:
 
     with tab_fin:
         col_info, col_galeria = st.columns([1.6, 1.4])
-        
         def obtener_galeria(prefijos):
-            ruta_base = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data', 'Fotos'))
-            imgs = []
-            if os.path.exists(ruta_base):
-                for f in os.listdir(ruta_base):
-                    if any(p.lower() in f.lower() for p in prefijos):
-                        imgs.append(os.path.join(ruta_base, f))
-            return sorted(imgs)
-            
+            url_base = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/imagenes"
+            catalogo_fotos = [
+                "Esferas_flotantes1.jfif",
+                "Esferas_flotantes2.jfif",
+                "Esferas_flotantes3.jfif",
+                "Esferas_flotantes4.jfif",
+                "Esferas_flotantes5.jfif",
+                "Esferas_flotantes6.jfif",
+                "Floating_Solar_Island_in_India.jpg",
+                "Hexa-Cover_Paneles.jpg",
+                "Hexa-Cover_Paneles1.jfif",
+                "Hexa-Cover_Paneles2.jfif",
+                "Hexa-Cover_Paneles3.jfif",
+                "mantas_flotantes.jfif",
+                "mantas_flotantes1.jfif",
+                "Paneles_solares_flotantes.png",
+                "Paneles_solares_flotantes1.jfif",
+                "Paneles_solares_flotantes2.jfif",
+                "Paneles_solares_flotantes3.jfif",
+                "Paneles_solares_flotantes4.jfif",
+                "Paneles_solares_flotantes5.jfif",
+            ]
+            imgs = [
+                f"{url_base}/{f}"
+                for f in catalogo_fotos
+                if any(p.lower() in f.lower() for p in prefijos)
+            ]
+            return sorted(imgs, key=str.lower)
+
         with col_info:
             # --- CÁLCULOS DINÁMICOS BASADOS EN EL ÁREA SELECCIONADA ---
             area_cubierta_m2 = area_eval_ha * 10000 * 0.40 # 40% de cobertura
@@ -693,13 +713,18 @@ with tab2:
             
             if galeria:
                 if len(galeria) > 1:
-                    idx = st.slider("Desliza para ver más fotografías:", 1, len(galeria), 1) - 1
-                    # 🔥 FIX APLICADO: use_container_width en lugar de use_column_width
+                    idx = st.slider(
+                        "Desliza para ver más fotografías:",
+                        1,
+                        len(galeria),
+                        1,
+                        key=f"slider_gal_{tech_eval}"
+                    ) - 1
                     st.image(galeria[idx], width="stretch", caption=f"Fotografía {idx+1} de {len(galeria)}")
                 else:
                     st.image(galeria[0], width="stretch", caption="Fotografía de referencia")
             else:
-                st.info("💡 Agrega imágenes con los prefijos correctos en tu carpeta 'frontend/data/Fotos/' para verlas aquí.")
+                st.info("💡 No hay fotografías disponibles para esta tecnología en el repositorio de Supabase.")
             
             st.markdown("---")
             
@@ -2079,22 +2104,34 @@ with tab5:
             pass
         return resumen
 
-    pulso_xm = obtener_pulso_sinergox_xm()
-    sx1, sx2, sx3 = st.columns(3)
-    if pulso_xm.get("disponible") and pulso_xm.get("reserva_sin_gwh") is not None:
-        sx1.metric("⚡ Reserva Útil Agregada (XM)", f"{pulso_xm['reserva_sin_gwh']:,.1f} GWh", f"Corte: {pulso_xm.get('fecha_corte', 'Reciente')}")
-        if pulso_xm.get("aporte_sin_gwh_dia") is not None:
-            sx2.metric("🌊 Aportes Energéticos Diarios", f"{pulso_xm['aporte_sin_gwh_dia']:,.2f} GWh/día", "Sistema SIN")
+    cargar_pulso_xm = st.toggle(
+        "⚡ Consultar Pulso Regional en vivo (Sinergox / XM)",
+        value=False,
+        key="toggle_pulso_xm",
+        help="Actívalo cuando desees consultar las reservas y aportes del SIN en vivo sin afectar el tiempo de carga inicial."
+    )
+
+    if cargar_pulso_xm:
+        with st.spinner("Consultando pulso regional en servidores XM..."):
+            pulso_xm = obtener_pulso_sinergox_xm()
+
+        sx1, sx2, sx3 = st.columns(3)
+        if pulso_xm.get("disponible") and pulso_xm.get("reserva_sin_gwh") is not None:
+            sx1.metric("⚡ Reserva Útil Agregada (XM)", f"{pulso_xm['reserva_sin_gwh']:,.1f} GWh", f"Corte: {pulso_xm.get('fecha_corte', 'Reciente')}")
+            if pulso_xm.get("aporte_sin_gwh_dia") is not None:
+                sx2.metric("🌊 Aportes Energéticos Diarios", f"{pulso_xm['aporte_sin_gwh_dia']:,.2f} GWh/día", "Sistema SIN")
+            else:
+                sx2.metric("🌊 Aportes Energéticos", "Consultar Sinergox", "AportesEner")
+            sx3.metric("🏭 Embalses Antioquia Monitoreados", f"{len(pulso_xm.get('embalses_ant', []))}", "Catálogo XM")
+            if pulso_xm.get("embalses_ant"):
+                with st.expander("📋 Detalle Energético por Embalse de Antioquia (XM)", expanded=False):
+                    st.dataframe(pd.DataFrame(pulso_xm["embalses_ant"]), width="stretch", hide_index=True)
         else:
-            sx2.metric("🌊 Aportes Energéticos", "Consultar Sinergox", "AportesEner")
-        sx3.metric("🏭 Embalses Antioquia Monitoreados", f"{len(pulso_xm.get('embalses_ant', []))}", "Catálogo XM")
-        if pulso_xm.get("embalses_ant"):
-            with st.expander("📋 Detalle Energético por Embalse de Antioquia (XM)", expanded=False):
-                st.dataframe(pd.DataFrame(pulso_xm["embalses_ant"]), width="stretch", hide_index=True)
+            sx1.info("💡 No fue posible obtener respuesta inmediata de XM. Puedes usar el botón superior o consultar `sinergox.xm.com.co`.")
+            sx2.caption("Regiones Sinergox: Antioquia, Oriente, Caldas, Centro y Valle.")
+            sx3.caption("Complementa el balance de evaporación en lámina libre con la reserva energética.")
     else:
-        sx1.info("💡 Conecta con el botón superior o consulta el portal Sinergox (`sinergox.xm.com.co`) para ver el estado diario de reservas y aportes del SIN.")
-        sx2.caption("Regiones Sinergox: Antioquia, Oriente, Caldas, Centro y Valle.")
-        sx3.caption("Complementa el balance de evaporación en lámina libre con la reserva energética.")                    
+        st.info("💡 Activa el interruptor superior para consultar en vivo las reservas y aportes del SIN (Sinergox / XM).")            
 
 # -----------------------------------------
 # PESTAÑA 6: Explorador Satelital
