@@ -28,10 +28,28 @@ OCULTAR_MENU_SIEMPRE = True
 if MODO_SOLO or OCULTAR_MENU_SIEMPRE:
     st.markdown("""
     <style>
-        /* Oculta el selector nativo de páginas sin quitar el botón para abrir/cerrar el sidebar */
+        /* Oculta selector nativo de páginas */
         [data-testid="stSidebarNav"],
         [data-testid="stSidebarNavSeparator"] {
             display: none !important;
+        }
+
+        /* Oculta Deploy, Share, GitHub, menú de 3 puntos (⋮), franja superior y footer */
+        [data-testid="stToolbar"],
+        [data-testid="stToolbarActions"],
+        [data-testid="stDeployButton"],
+        .stAppDeployButton,
+        #MainMenu,
+        [data-testid="stMainMenu"],
+        [data-testid="stDecoration"],
+        footer {
+            display: none !important;
+            visibility: hidden !important;
+        }
+
+        /* Mantiene transparente el header para NO perder el botón de abrir/cerrar el sidebar */
+        [data-testid="stHeader"] {
+            background: rgba(0, 0, 0, 0) !important;
         }
     </style>
     """, unsafe_allow_html=True)
