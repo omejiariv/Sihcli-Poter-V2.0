@@ -156,6 +156,14 @@ st.markdown("""
 """, unsafe_allow_html=True)
 st.markdown("Plataforma interactiva para el análisis hidrológico, evaluación de impactos climáticos, restricciones operativas y simulación termodinámica en la red de embalses de Antioquia.")
 
+st.markdown("""
+<div style="display: inline-block; margin-top: -6px; margin-bottom: 12px; padding: 5px 12px;
+            background: rgba(2, 132, 199, 0.08); border-left: 3px solid #0284c7;
+            border-radius: 6px; font-size: 0.86rem; color: #334155;">
+    💡 <b>¿Primera vez aquí?</b> Revisa la pestaña <b>📖 Guía de Uso</b> (al final de la barra superior) para recorrer paso a paso cada módulo y el panel lateral (<code>&gt;&gt;</code>).
+</div>
+""", unsafe_allow_html=True)
+
 tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "🔥 Presentación EPM: Gestión del Calor",
     "📚 Marco Operativo y Climático", 
@@ -164,7 +172,8 @@ tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "🧮 Simulador Interactivo",
     "📡 Telemetría XM",
     "🗺️ Explorador Satelital",
-    "🚨 Caso Estudio: Piedras Blancas"
+    "🚨 Caso Estudio: Piedras Blancas",
+    "📖 Guía de Uso"
 ])
 
 # -----------------------------------------
@@ -2438,6 +2447,519 @@ with tab7:
             st.markdown("""<div class="exec-card border-amber"><h4>FEBRERO 2027</h4><p><b>Defensa Híbrida</b><br>• Montaje isla solar FPV.<br><b style="color:#f59e0b;">Hito: Mitigación pico.</b></p></div>""", unsafe_allow_html=True)
         with r4:
             st.markdown("""<div class="exec-card border-purple"><h4>MAR - JUN 2027</h4><p><b>Escalamiento EPM</b><br>• Balance PTAP y energía.<br><b style="color:#a855f7;">Hito: Escala La Fe / RGII.</b></p></div>""", unsafe_allow_html=True)
+
+# -----------------------------------------
+# PESTAÑA 8: Guía Didáctica de Uso e Interpretación
+# -----------------------------------------
+with tab_guia:
+    st.header("📖 Guía Interactiva de Uso e Interpretación")
+    @st.cache_data(ttl=86400, show_spinner=False)
+    def _generar_pdf_guia(texto_md: str) -> bytes:
+        """Genera un PDF multipágina con encabezado (logo CuencaVerde) y pie 'omejia, CV-2026'."""
+        import io
+        import re
+        import textwrap
+        import urllib.request
+
+        def _limpiar(txt: str) -> str:
+            reemplazos = {
+                "—": "-", "–": "-", "→": "->", "·": "-", "×": "x",
+                "≥": ">=", "≤": "<=", "∝": "~", "\u00a0": " "
+            }
+            for k, v in reemplazos.items():
+                txt = txt.replace(k, v)
+            txt = re.sub(r"\*\*(.*?)\*\*", r"\1", txt)
+            return txt.encode("cp1252", errors="ignore").decode("cp1252")
+
+        def _esc_pdf(txt: str) -> str:
+            return txt.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+        # Descargar y normalizar el logo de CuencaVerde a JPEG baseline RGB para PDF (/DCTDecode)
+        url_logo_cv = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/imagenes/CuencaVerdeLogo_V1.JPG"
+        logo_jpg, logo_px_w, logo_px_h = None, 0, 0
+        try:
+            from PIL import Image
+            req = urllib.request.Request(url_logo_cv, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                raw_logo = resp.read()
+            im = Image.open(io.BytesIO(raw_logo)).convert("RGB")
+            logo_px_w, logo_px_h = im.size
+            b_jpg = io.BytesIO()
+            im.save(b_jpg, format="JPEG", quality=92, optimize=False, progressive=False)
+            logo_jpg = b_jpg.getvalue()
+        except Exception:
+            logo_jpg = None
+
+        bloques = []
+        for raw in texto_md.strip().splitlines():
+            linea = raw.strip()
+            if not linea:
+                bloques.append(("SP", 0, None, "", 0, 4, 0))
+            elif linea == "---":
+                bloques.append(("HR", 0, None, "", 0, 5, 5))
+            elif linea.startswith("# "):
+                bloques.append(("F2", 14.0, "0.06 0.19 0.38", _limpiar(linea[2:]), 0, 4, 5))
+            elif linea.startswith("## "):
+                bloques.append(("F2", 11.2, "0.01 0.45 0.68", _limpiar(linea[3:]), 0, 9, 4))
+            elif linea.startswith("- "):
+                ind = 22 if raw.startswith("  ") else 10
+                bloques.append(("F1", 9.3, "0.12 0.16 0.22", "• " + _limpiar(linea[2:]), ind, 1, 2))
+            elif re.match(r"^\d+\.\s+", linea):
+                bloques.append(("F1", 9.3, "0.12 0.16 0.22", _limpiar(linea), 10, 1, 2))
+            else:
+                fuente = "F2" if raw.strip().startswith("**") and raw.strip().endswith("**") else "F1"
+                bloques.append((fuente, 9.3, "0.18 0.22 0.28", _limpiar(linea), 0, 1, 2))
+
+        # Tamaño Carta (612 x 792 pt) reservando franja superior para encabezado con logo
+        W, H = 612, 792
+        M_IZQ, M_DER, M_INF = 50, 50, 56
+        Y_INICIO_CONTENIDO = H - 102
+        paginas, comandos = [], []
+        y = Y_INICIO_CONTENIDO
+
+        def _nueva_pagina():
+            nonlocal comandos, y
+            if comandos:
+                paginas.append("\n".join(comandos))
+            comandos = []
+            y = Y_INICIO_CONTENIDO
+
+        for tipo, size, color, texto, indent, esp_pre, esp_post in bloques:
+            if tipo == "SP":
+                y -= esp_pre
+                continue
+            if tipo == "HR":
+                y -= esp_pre
+                if y < M_INF + 25:
+                    _nueva_pagina()
+                comandos.append(f"0.80 0.84 0.89 RG 0.6 w {M_IZQ} {y:.1f} m {W - M_DER} {y:.1f} l S")
+                y -= esp_post
+                continue
+
+            if tipo == "F2" and size >= 11.0 and y < M_INF + 65:
+                _nueva_pagina()
+
+            y -= esp_pre
+            factor_ancho = 0.58 if tipo == "F2" else 0.54
+            ancho_chars = max(35, int((W - M_IZQ - M_DER - indent) / (size * factor_ancho)))
+            envueltas = textwrap.wrap(texto, width=ancho_chars) or [""]
+            interlineado = size * 1.38
+
+            for i, seg in enumerate(envueltas):
+                if y - interlineado < M_INF:
+                    _nueva_pagina()
+                x_pos = M_IZQ + indent + (8 if i > 0 and texto.startswith("• ") else 0)
+                comandos.append(
+                    f"BT /{tipo} {size} Tf {color} rg 1 0 0 1 {x_pos:.1f} {y:.1f} Tm ({_esc_pdf(seg)}) Tj ET"
+                )
+                y -= interlineado
+            y -= esp_post
+
+        if comandos:
+            paginas.append("\n".join(comandos))
+
+        # Encabezado institucional con logo de CuencaVerde (se repite limpio en todas las páginas)
+        encabezado_cmds = []
+        if logo_jpg and logo_px_w > 0 and logo_px_h > 0:
+            logo_h_pt = 32.0
+            logo_w_pt = min(135.0, logo_h_pt * (logo_px_w / logo_px_h))
+            logo_h_pt = logo_w_pt * (logo_px_h / logo_px_w)
+            logo_y = H - 32.0 - logo_h_pt
+            encabezado_cmds.append(f"q {logo_w_pt:.1f} 0 0 {logo_h_pt:.1f} {M_IZQ:.1f} {logo_y:.1f} cm /Im1 Do Q")
+            txt_x = M_IZQ + logo_w_pt + 14.0
+        else:
+            txt_x = M_IZQ
+
+        encabezado_cmds.append(
+            f"BT /F2 9.5 Tf 0.06 0.19 0.38 rg 1 0 0 1 {txt_x:.1f} {H - 46:.1f} Tm ({_esc_pdf(_limpiar('CORPORACIÓN CUENCAVERDE'))}) Tj ET"
+        )
+        encabezado_cmds.append(
+            f"BT /F1 8.2 Tf 0.35 0.42 0.50 rg 1 0 0 1 {txt_x:.1f} {H - 58:.1f} Tm ({_esc_pdf(_limpiar('Dinámicas de Evaporación en Cuerpos de Agua Libre · Guía de Uso'))}) Tj ET"
+        )
+        encabezado_cmds.append(f"0.01 0.52 0.78 RG 1.1 w {M_IZQ} {H - 76:.1f} m {W - M_DER} {H - 76:.1f} l S")
+        encabezado_str = "\n".join(encabezado_cmds) + "\n"
+
+        # Pie de página con 'omejia, CV-2026' a la izquierda y paginación a la derecha
+        total_pags = len(paginas)
+        streams_finales = []
+        for idx, cuerpo in enumerate(paginas, 1):
+            pie_izq = _limpiar("omejia, CV-2026")
+            pie_der = _limpiar(f"Página {idx} de {total_pags}")
+            linea_pie = (
+                f"\n0.82 0.85 0.90 RG 0.6 w {M_IZQ} 38 m {W - M_DER} 38 l S\n"
+                f"BT /F2 8.2 Tf 0.35 0.42 0.50 rg 1 0 0 1 {M_IZQ} 24 Tm ({_esc_pdf(pie_izq)}) Tj ET\n"
+                f"BT /F1 8.2 Tf 0.42 0.47 0.55 rg 1 0 0 1 {W - M_DER - 52} 24 Tm ({_esc_pdf(pie_der)}) Tj ET"
+            )
+            streams_finales.append((encabezado_str + cuerpo + linea_pie).encode("cp1252"))
+
+        # Ensamblaje de objetos PDF 1.4
+        has_img = logo_jpg is not None
+        base_page_obj = 6 if has_img else 5
+
+        objetos = []
+        kids_refs = " ".join(f"{base_page_obj + 2 * i} 0 R" for i in range(total_pags))
+        objetos.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        objetos.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids_refs}] /Count {total_pags} >>\nendobj\n".encode("ascii"))
+        objetos.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+        objetos.append(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+        if has_img:
+            objetos.append(
+                f"5 0 obj\n<< /Type /XObject /Subtype /Image /Width {logo_px_w} /Height {logo_px_h} "
+                f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(logo_jpg)} >>\nstream\n".encode("ascii")
+                + logo_jpg
+                + b"\nendstream\nendobj\n"
+            )
+
+        res_xobj = " /XObject << /Im1 5 0 R >>" if has_img else ""
+        for i, strm in enumerate(streams_finales):
+            p_id = base_page_obj + 2 * i
+            c_id = p_id + 1
+            objetos.append(
+                f"{p_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {W} {H}] "
+                f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >>{res_xobj} >> /Contents {c_id} 0 R >>\nendobj\n".encode("ascii")
+            )
+            objetos.append(
+                f"{c_id} 0 obj\n<< /Length {len(strm)} >>\nstream\n".encode("ascii")
+                + strm
+                + b"\nendstream\nendobj\n"
+            )
+
+        buf = io.BytesIO()
+        buf.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets = [0]
+        for obj in objetos:
+            offsets.append(buf.tell())
+            buf.write(obj)
+
+        xref_pos = buf.tell()
+        buf.write(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+        buf.write(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+
+        buf.write(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+        return buf.getvalue()
+
+    GUIA_MARKDOWN = """# Guía de Uso: Dinámicas de Evaporación en Cuerpos de Agua Libre
+**Plataforma interactiva de análisis hidrológico, climático y termodinámico para los embalses de Antioquia**
+Corporación CuencaVerde · omejia, CV-2026
+
+---
+
+## 1. Dos Modos de Trabajo
+- **Modo Ejecutivo (panel lateral cerrado):** las pestañas Presentación EPM, Marco Operativo, Tecnologías, Base de Datos, Explorador Satelital y Caso Estudio: Piedras Blancas operan con controles internos propios.
+- **Modo Laboratorio (panel lateral abierto):** haz clic en el botón >> en la esquina superior izquierda para desplegar el Sidebar y controlar en tiempo real el Simulador Interactivo y el embalse consultado en Telemetría XM.
+
+---
+
+## 2. Recorrido Pestaña por Pestaña
+1. **Presentación EPM: Gestión del Calor:** síntesis ejecutiva de 10 minutos. Ajusta Escenario Hidroclimático, % Cobertura, Tecnología, % Restauración SbN y portafolio energético para ver el balance de cada 100 L de lluvia, el riesgo de isla hidráulica en Piedras Blancas y el dividendo hidroeléctrico en cascada + solar flotante (FPV).
+2. **Marco Operativo y Climático:** fundamentos físicos (evaporación en lámina libre vs. transpiración vegetal), efecto Venturi en cañones andinos, fluctuación del espejo de agua, reglas seguras de operación (niveles mínimos) y captación selectiva por compuertas.
+3. **Tecnologías de Mitigación:** evaluación financiera (CAPEX, OPEX, beneficios Leyes 1715/2099 y ROI) para Solares Flotantes (FPV), Módulos Hexagonales, Esferas de Sombra y Mantas Físicas, con galería fotográfica y documentales.
+4. **Base de Datos Maestra:** inventario batimétrico oficial de Antioquia, comparativa dinámica por variable, gráfica fija de Eficiencia Morfológica (Volumen/Área) y descarga en CSV.
+5. **Simulador Interactivo:** motor termodinámico Penman-Monteith acoplado a curvas CAV dinámicas y balance diario de agotamiento (Día Cero), contraste financiero frente a tanques SUDS, lucro cesante (agua y energía) y radiografía regional.
+6. **Telemetría XM:** descarga en vivo (últimos 180 días) de la curva real de volumen y cota operativa para embalses hidroeléctricos del SIN, más interruptor bajo demanda para el pulso regional Sinergox/XM.
+7. **Explorador Satelital:** mapa satelital Esri interactivo del anillo de embalses de Antioquia, con fichas emergentes, pantalla completa y opción para superponer capas GeoJSON (Antioquia y Predios Ejecutados).
+8. **Caso Estudio: Piedras Blancas:** documento ejecutivo de decisión para el piloto de blindaje evaporativo (diagnóstico territorial, física a 2.350 msnm, co-beneficios PTAP/Arví y hoja de ruta crítica).
+
+---
+
+## 3. Tutorial Paso a Paso del Panel Lateral (Sidebar)
+Abre el panel con el botón >> en la esquina superior izquierda (y ciérralo con <<):
+- **Paso 1 - Geometría y Batimetría (CAV):** selecciona un embalse oficial (o Personalizado) para precargar cota máxima, latitud, área, volumen, nivel mínimo operativo y caudales. La Cota Actual arranca al 90% de la capacidad y se autoajusta dentro de los límites seguros.
+- **Paso 2 - Clima Diario:** línea base calibrada automáticamente por piso térmico (Temp. Máx/Mín, Humedad Relativa, Viento a 2 m, Radiación Solar y Día del año). Ajusta cualquier slider para pruebas de sensibilidad.
+- **Paso 3 - Laboratorio de Escenarios:** aplica perturbaciones climáticas (hasta El Niño Severo + CC 2050), estado de calidad del agua (albedo) e intervención tecnológica con % de cobertura.
+- **Paso 4 - Demanda Hídrica Poblacional:** configura población, consumo per cápita, escala temporal (Día, Semana, Mes, Año), horizonte de estiaje (días) y caudal afluente (sincronizado automáticamente al escenario climático).
+- **Paso 5 - Nexo Energía y Ventas Evitadas:** define el uso principal (Acueducto, Energía o Mixto), activa Generación en Cascada EPM (Riogrande II, Guatapé, Playas, Porce II) y ajusta precio de energía (COP/kWh) y tarifa de agua potable (COP/m³).
+
+---
+
+## 4. Cómo Interpretar los Resultados Clave
+- **Evaporación vs. Lluvia Directa (>100%):** la atmósfera extrae más agua del espejo que toda la lluvia que cae sobre él; el embalse depende 100% de sus afluentes.
+- **Ratio Morfológico (Mm³/ha):** valores altos (ej. Riogrande II: 0,126) indican morfología tipo 'vaso' (menor pérdida relativa); valores bajos (ej. Piedras Blancas: 0,025) indican forma de 'bandeja' (alta vulnerabilidad).
+- **Motor Radiativo vs. Aerodinámico:** muestra qué porcentaje de la evaporación proviene del sol/albedo y cuál del viento y déficit de presión de vapor (VPD).
+- **Curva de Agotamiento No Lineal y Día Cero:** modela día a día el vaciado del Volumen Útil (encima de la Regla Segura) contrayendo el área del espejo (A ~ h²). 'Estable' indica que los aportes cubren las salidas.
+- **Tanques SUDS y Ventaja vs. SUDS:** compara el agua evaporada o protegida frente al megatanque SUDS Villa Niza (1.200 m³ por ~$4.342M COP) para medir la costo-eficiencia de capital por m³.
+- **Lucro Cesante e Ingresos Recuperados:** cuantifica ventas evitadas de agua/energía y el retorno generado por el agua salvada + generación solar FPV (+10% por enfriamiento del agua).
+- **Fórmulas de referencia:**
+  - Volumen Evaporado (m³/día) = E (mm/día) x Área (ha) x 10
+  - Batimetría CAV local: V(h) = V_max * (h / h_max)³  |  A(h) = A_max * (h / h_max)²
+- **Nota sobre Telemetría XM:** los embalses exclusivos de acueducto (La Fe y Piedras Blancas) no reportan a XM por no generar energía para el SIN.
+
+---
+
+## 5. Tres Ejercicios Guiados Recomendados
+1. **Reunión Ejecutiva (5 min):** con el Sidebar cerrado, abre Presentación EPM, selecciona El Niño (Estiaje Crítico), 40% de cobertura y Piloto Híbrido; recorre Frente 1, Frente 2A y cierra en Caso Estudio: Piedras Blancas.
+2. **Estrés y Día Cero (Piedras Blancas):** abre el Sidebar, ve a Simulador Interactivo, elige Piedras Blancas, activa El Niño Severo + CC 2050 con Mallas de Sombreo al 40% y compara las curvas de Día Cero y la Ventaja vs. SUDS.
+3. **Dividendo Energético + XM:** en el Sidebar elige Riogrande II o Guatapé (El Peñol), activa Solares Flotantes FPV al 30-40% bajo El Niño, alterna Generación en Cascada EPM y valida la curva real de 180 días en Telemetría XM.
+"""
+
+    _dl1, _dl2, _dl_sp = st.columns([1.1, 1.1, 1.8])
+    with _dl1:
+        st.download_button(
+            label="📄 Descargar Guía (PDF)",
+            data=_generar_pdf_guia(GUIA_MARKDOWN),
+            file_name="Guia_Uso_Evaporacion_Embalses_Antioquia.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True
+        )
+    with _dl2:
+        st.download_button(
+            label="📝 Descargar Guía (Markdown)",
+            data=GUIA_MARKDOWN.encode("utf-8"),
+            file_name="Guia_Uso_Evaporacion_Embalses_Antioquia.md",
+            mime="text/markdown",
+            use_container_width=True
+        )
+    st.markdown("""
+    <div class="exec-card border-sky">
+        <h4>🧭 Cómo está organizada esta plataforma (Dos Modos de Trabajo)</h4>
+        <p>
+            Esta aplicación integra en un solo espacio la <b>narrativa ejecutiva</b> y el <b>laboratorio termodinámico</b> de los embalses de Antioquia:<br>
+            • <b>Modo Ejecutivo (sin abrir el panel lateral):</b> las pestañas <b>Presentación EPM</b>, <b>Marco Operativo</b>, <b>Tecnologías</b>, <b>Base de Datos</b>, <b>Explorador Satelital</b> y <b>Caso Piedras Blancas</b> tienen sus propios controles internos.<br>
+            • <b>Modo Laboratorio (con el panel lateral abierto):</b> el botón <b><code>&gt;&gt;</code></b> en la esquina superior izquierda despliega el <b>Sidebar</b>, que controla en tiempo real el <b>🧮 Simulador Interactivo</b> y el embalse consultado en <b>📡 Telemetría XM</b>.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    g_tabs, g_sidebar, g_interp, g_casos = st.tabs([
+        "🗺️ 1. Recorrido Pestaña por Pestaña",
+        "🎛️ 2. Paso a Paso del Sidebar",
+        "🧠 3. Cómo Interpretar los Resultados",
+        "🧪 4. Ejercicios Guiados"
+    ])
+
+    # ---------------------------------------------------------
+    # SUB-PESTAÑA 1: RECORRIDO PESTAÑA POR PESTAÑA
+    # ---------------------------------------------------------
+    with g_tabs:
+        st.subheader("🗺️ Mapa Completo de las 8 Pestañas Analíticas")
+        st.caption("Recorre cada pestaña de izquierda a derecha según el nivel de profundidad que necesites: desde la síntesis gerencial hasta la simulación física y satelital.")
+
+        _gc1, _gc2 = st.columns(2)
+        with _gc1:
+            st.markdown("""
+            <div class="exec-card border-amber">
+                <h4>1. 🔥 Presentación EPM: Gestión del Calor</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Síntesis ejecutiva de 10 minutos para toma de decisiones.<br>
+                    <b>Qué hacer aquí:</b> Ajusta los 4 controles superiores (<i>Escenario Hidroclimático</i>, <i>% Cobertura</i>, <i>Tecnología</i> y <i>% Restauración SbN</i>) y el selector de portafolio energético.<br>
+                    <b>Qué entrega:</b> Balance de cada 100 litros de lluvia, riesgo de isla hidráulica en Piedras Blancas y dividendo hidroeléctrico en cascada + solar flotante (FPV).
+                </p>
+            </div>
+            <div class="exec-card border-emerald">
+                <h4>3. 🛡️ Tecnologías de Mitigación</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Comparar viabilidad técnica, costos (CAPEX/OPEX) y retorno (ROI) de cada barrera anti-evaporación.<br>
+                    <b>Qué hacer aquí:</b> Ingresa el <i>Área del embalse (ha)</i>, elige una tecnología y revisa las pestañas internas (<i>Modelo Financiero</i> y <i>Síntesis Comparativa</i>), la galería fotográfica y los documentales.
+                </p>
+            </div>
+            <div class="exec-card border-purple">
+                <h4>5. 🧮 Simulador Interactivo</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Es el motor científico central (Penman-Monteith + Curvas CAV + Balance Diario).<br>
+                    <b>Qué hacer aquí:</b> Abre el <b>panel lateral (<code>&gt;&gt;</code>)</b> y configura los 5 bloques paso a paso.<br>
+                    <b>Qué entrega:</b> Pérdida diaria/anual, contraste financiero frente a tanques SUDS, lucro cesante (agua y energía), proyección del <b>Día Cero</b> y radiografía comparativa regional.
+                </p>
+            </div>
+            <div class="exec-card border-sky">
+                <h4>7. 🗺️ Explorador Satelital</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Ubicar espacialmente el anillo de embalses sobre imagen satelital Esri y consultar su ficha rápida.<br>
+                    <b>Qué hacer aquí:</b> Haz clic en cualquier marcador azul para abrir su ventana emergente, usa el botón de pantalla completa o activa la casilla superior para superponer capas GeoJSON (<i>Antioquia</i> y <i>Predios Ejecutados</i>).
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with _gc2:
+            st.markdown("""
+            <div class="exec-card border-sky">
+                <h4>2. 📚 Marco Operativo y Climático</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Dar contexto físico y operativo antes de entrar a las cifras.<br>
+                    <b>Qué contiene:</b> Diferencia entre evaporación en lámina libre y transpiración vegetal, efecto de cañones andinos (viento/Venturi), fluctuación del espejo de agua, reglas seguras de operación (niveles mínimos) y captación selectiva por compuertas.
+                </p>
+            </div>
+            <div class="exec-card border-amber">
+                <h4>4. 📊 Base de Datos Maestra</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Explorar y descargar los parámetros oficiales batimétricos de los embalses de Antioquia.<br>
+                    <b>Qué hacer aquí:</b> Elige cualquier variable en <i>Seleccionar Métrica a Comparar</i>, ordénala de mayor a menor, inspecciona la gráfica fija de <b>Eficiencia Morfológica (Volumen / Área)</b> y descarga el CSV oficial.
+                </p>
+            </div>
+            <div class="exec-card border-emerald">
+                <h4>6. 📡 Telemetría XM</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Contrastar el modelo teórico con datos reales del Sistema Interconectado Nacional (XM).<br>
+                    <b>Qué hacer aquí:</b> Selecciona un embalse hidroeléctrico en el <b>Sidebar</b> y pulsa <i>Conectar con Servidores XM</i> para ver la curva real de 180 días (Volumen y Cota). Usa el interruptor inferior para ver el pulso agregado del SIN.
+                </p>
+            </div>
+            <div class="exec-card border-rose">
+                <h4>8. 🚨 Caso Estudio: Piedras Blancas</h4>
+                <p>
+                    <b>¿Para qué sirve?</b> Documento ejecutivo enfocado en el piloto de blindaje evaporativo del embalse más vulnerable y aislado.<br>
+                    <b>Qué contiene:</b> 4 sub-pestañas: diagnóstico territorial, física Penman-Monteith a 2.350 msnm, co-beneficios (calidad PTAP, Parque Arví, +10% solar) y hoja de ruta crítica.
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
+
+    # ---------------------------------------------------------
+    # SUB-PESTAÑA 2: PASO A PASO DEL SIDEBAR
+    # ---------------------------------------------------------
+    with g_sidebar:
+        st.subheader("🎛️ Tutorial Paso a Paso del Panel Lateral (Sidebar)")
+        st.info(
+            "👉 **Cómo abrir y cerrar el Sidebar:** haz clic en la flecha **`>>`** en la esquina superior izquierda de la pantalla para desplegar los 5 paneles de control, y en **`<<`** para volver a ocultar el panel y ver los gráficos a pantalla completa. "
+            "Los cambios que hagas aquí actualizan instantáneamente **🧮 Simulador Interactivo** y el embalse activo en **📡 Telemetría XM**."
+        )
+
+        with st.expander("Paso 1 · ⚙️ Geometría y Batimetría (CAV)", expanded=True):
+            st.markdown("""
+            Define la "forma física" del embalse que vas a modelar:
+            1. **🌊 Seleccionar Embalse:** elige uno de los embalses oficiales de Antioquia para precargar automáticamente su cota máxima, latitud, área, volumen, nivel mínimo operativo y caudales; o elige **`Personalizado`** para simular un reservorio nuevo.
+            2. **📡 Cota Actual:** arranca automáticamente al **90 % de la capacidad** para modelar un escenario realista de inicio de estiaje. Si escribes un valor fuera de los límites seguros, el sistema lo **autoajusta** entre la *Regla Segura* (mínimo) y la *Cota Máxima*.
+            3. **Cota Máxima, Latitud, Área Máxima y Volumen Máximo Total:** son las anclas matemáticas del polinomio batimétrico **CAV** (Cota–Área–Volumen). Solo modifícalos si deseas hacer análisis de sensibilidad o simular un embalse hipotético.
+            """)
+
+        with st.expander("Paso 2 · 🌤️ Clima Diario (Línea Base calibrada por altitud)", expanded=True):
+            st.markdown("""
+            Define la atmósfera base antes de aplicar anomalías climáticas:
+            * **Calibración automática:** al cambiar de embalse, el sistema ajusta automáticamente *Temperatura Máxima/Mínima*, *Humedad Relativa*, *Viento a 2 m* y *Radiación Solar* según su piso térmico (por ejemplo, ~19,5 °C en Piedras Blancas vs. ~31,5 °C en Hidroituango).
+            * **Día del año (1–365):** ajusta la declinación solar y la radiación extraterrestre.
+            * **Experimentación libre:** puedes mover manualmente cualquiera de los sliders (ej. subir el **Viento a 2 m** para simular efecto de cañón o bajar la **Humedad Relativa** en días muy secos) y ver en vivo cómo cambia la evaporación en `mm/día`.
+            """)
+
+        with st.expander("Paso 3 · 🔬 Laboratorio de Escenarios", expanded=True):
+            st.markdown("""
+            Aplica perturbaciones climáticas, cambios de calidad del agua e intervenciones tecnológicas sobre la línea base:
+            1. **🌦️ Escenario Climático:** aplica modificadores automáticos sobre temperatura, humedad y radiación (desde *Línea Base* hasta escenarios extremos compuestos como **🌋 El Niño Severo + CC 2050**). Además, sincroniza automáticamente el caudal afluente en el Paso 4.
+            2. **🧪 Estado de Calidad:** ajusta el **albedo** del espejo de agua: *Óptima (0.08)* absorbe el 92 % de la energía solar; *Alta Turbidez (0.10)* y *Eutrofización/Algas (0.12)* reflejan ligeramente más radiación, pero degradan la potabilidad.
+            3. **🛡️ Intervención Tecnológica + Área de Cobertura (%):** elige la barrera (*Bolas de Sombra*, *Solares Flotantes FPV*, *Mallas/Hexágonos* o *Monocapas*) y el porcentaje del espejo a cubrir (0–100 %). El simulador calcula automáticamente la reducción efectiva, el **CAPEX estimado** y el **Payback**.
+            """)
+
+        with st.expander("Paso 4 · 👥 Demanda Hídrica Poblacional", expanded=True):
+            st.markdown("""
+            Traduce los metros cúbicos evaporados a tensión social y tiempo hasta el agotamiento:
+            1. **Población a Abastecer (Hab) y Consumo Per Cápita (L/hab-día):** determinan la demanda humana diaria que compite con la evaporación.
+            2. **Escala Temporal de Análisis (`Día`, `Semana`, `Mes`, `Año`):** escala todos los KPIs de volumen, tanques SUDS, lucro cesante y peso de la evaporación frente a la demanda.
+            3. **⏳ Horizonte de Crisis (Días de Estiaje Severo):** define cuántos días dura la sequía evaluada (por defecto **90 días**) para calcular el agua salvada acumulada y la curva de vaciado.
+            4. **Afluentes Naturales + Manantiales (L/s):** se autoasigna leyendo el caudal medio, mínimo o máximo del embalse según el escenario del Paso 3, pero puedes sobrescribirlo (por ejemplo, poner `0 L/s` para probar una sequía absoluta sin aportes).
+            """)
+
+        with st.expander("Paso 5 · ⚡💰 Nexo Energía y Ventas Evitadas", expanded=True):
+            st.markdown("""
+            Valora económicamente cada metro cúbico perdido o rescatado según la vocación del embalse:
+            1. **🏷️ Uso Principal (`Acueducto`, `Energía` o `Mixto`):** se asigna automáticamente por embalse (ej. *Piedras Blancas* = Acueducto; *Guatapé* = Energía; *Riogrande II* = Mixto 35 % agua / 65 % energía).
+            2. **🌊 Incluir Generación en Cascada EPM:** cuando está activo en sistemas en serie (*Riogrande II*, *Guatapé*, *Playas*, *Porce II*), cada m³ salvado se contabiliza turbinando en todas las centrales aguas abajo (ej. hasta **3,48 kWh/m³** en Riogrande II y **3,65 kWh/m³** en Guatapé).
+            3. **💵 Precio Energía (COP/kWh) y 🚰 Tarifa Agua Potable (COP/m³):** el precio de energía se sugiere automáticamente según el escenario (**$850 COP/kWh** en El Niño vs. **$350 COP/kWh** en año normal) y puede ajustarse libremente para recalcular **Lucro Cesante** y **Payback**.
+            """)
+
+    # ---------------------------------------------------------
+    # SUB-PESTAÑA 3: CÓMO INTERPRETAR LOS RESULTADOS
+    # ---------------------------------------------------------
+    with g_interp:
+        st.subheader("🧠 Diccionario Práctico para Interpretar Gráficos e Indicadores")
+
+        _df_glosario = pd.DataFrame({
+            "Indicador / Gráfica": [
+                "Evaporación vs. Lluvia Directa (>100 %)",
+                "Ratio Morfológico (Mm³/ha): 'Vaso' vs. 'Bandeja'",
+                "Motor Radiativo vs. Aerodinámico (Gráfico Donut)",
+                "Curva de Agotamiento No Lineal y Día Cero",
+                "Volumen Útil vs. Volumen Muerto (Regla Segura)",
+                "Tanques SUDS y Ventaja vs. SUDS (x <Costo)",
+                "Lucro Cesante e Ingresos Recuperados",
+                "Telemetría XM (Sin datos en La Fe / Piedras Blancas)"
+            ],
+            "Cómo leerlo correctamente": [
+                "Si supera el 100 %, la atmósfera extrae más agua del espejo que toda la lluvia que cae directamente sobre él; el embalse depende 100 % de sus afluentes para no vaciarse.",
+                "Valores altos (ej. Riogrande II: ~0,126) indican un embalse profundo tipo 'vaso' (menor pérdida relativa). Valores bajos (ej. Piedras Blancas: ~0,025) indican forma de 'bandeja' (muy vulnerable al sol y viento).",
+                "Muestra qué impulsa la evaporación: el Radiativo (naranja) responde al sol/albedo; el Aerodinámico (azul) responde al viento y sequedad del aire (VPD). Si domina el sol, sombrear con FPV/mallas es muy efectivo.",
+                "Simula día a día cómo el embalse se vacía. A medida que baja la cota, el espejo se contrae (A ∝ h²), por eso la curva no es recta. 'Día Cero' es el día en que el Volumen Útil llega a 0 m³; 'Estable ⚖️' indica que los afluentes cubren las salidas.",
+                "El Volumen Útil es la reserva realmente aprovechable por encima de la Cota Mínima Operativa. El Volumen Muerto (bajo la Regla Segura) no puede extraerse sin dañar turbinas o succionar sedimentos.",
+                "Compara el agua evaporada o salvada contra la capacidad del megatanque SUDS de Villa Niza (1.200 m³ por ~$4.342M COP). Una ventaja de '20x <Costo' significa que proteger 1 m³ evitando evaporación cuesta 20 veces menos capital que construir tanques subterráneos equivalentes.",
+                "Lucro Cesante es el valor económico del agua y/o energía dejada de vender por evaporación. Ingresos Recuperados suma el agua salvada, la hidroenergía recuperada (en cascada si aplica) y la generación solar FPV (+10 % por enfriamiento del agua).",
+                "Solo los embalses conectados a generación eléctrica del SIN reportan a XM. Los embalses exclusivos de acueducto (La Fe y Piedras Blancas) muestran un aviso informativo por diseño."
+            ]
+        })
+        st.dataframe(_df_glosario, width="stretch", hide_index=True)
+
+        st.markdown("---")
+        _fi1, _fi2 = st.columns(2)
+        with _fi1:
+            st.markdown("""
+            <div class="exec-card border-amber">
+                <h4>🔬 Lectura Rápida de la Física (Penman-Monteith)</h4>
+                <p>
+                    • <b>1 mm/día de evaporación</b> equivale exactamente a perder <b>10 m³ de agua por cada hectárea</b> de espejo cada día.<br>
+                    • Ejemplo: una tasa de <b>4,0 mm/día</b> sobre un espejo de <b>100 ha</b> equivale a perder <b>4.000 m³/día</b> (~1,6 piscinas olímpicas diarias).
+                </p>
+                <div class="formula-box">Volumen Evaporado (m³/día) = E (mm/día) × Área (ha) × 10</div>
+            </div>
+            """, unsafe_allow_html=True)
+        with _fi2:
+            st.markdown("""
+            <div class="exec-card border-emerald">
+                <h4>📐 Lectura Rápida de la Batimetría Dinámica (CAV)</h4>
+                <p>
+                    • El simulador modela el vaso con una ley topológica calibrada al fondo local (<i>h = cota − cota_fondo</i>): el volumen crece con el cubo de la altura y el espejo con el cuadrado.<br>
+                    • Por eso, en las gráficas <b>Curva V(z)</b> y <b>Curva A(z)</b>, la línea roja punteada marca la <b>Regla Segura</b> y la verde el <b>Nivel Actual</b>.
+                </p>
+                <div class="formula-box">V(h) = V_max · (h / h_max)³ &nbsp;|&nbsp; A(h) = A_max · (h / h_max)²</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+    # ---------------------------------------------------------
+    # SUB-PESTAÑA 4: EJERCICIOS GUIADOS (CASOS PRÁCTICOS)
+    # ---------------------------------------------------------
+    with g_casos:
+        st.subheader("🧪 3 Recorridos Prácticos Recomendados")
+        st.caption("Sigue cualquiera de estas rutas paso a paso para dominar todas las capacidades de la herramienta.")
+
+        _e1, _e2, _e3 = st.columns(3)
+        with _e1:
+            st.markdown("""
+            <div class="exec-card border-amber">
+                <h4>Receta 1 · Reunión Ejecutiva (5 min)</h4>
+                <p>
+                    <b>Objetivo:</b> Presentar el caso de negocio sin entrar en parámetros técnicos.<br><br>
+                    1. Mantén el <b>Sidebar cerrado</b>.<br>
+                    2. En <b>🔥 Presentación EPM</b>, selecciona <i>🔥 El Niño (Estiaje Crítico)</i>, cobertura <b>40 %</b> y <i>⭐ Piloto Híbrido</i>.<br>
+                    3. Muestra los dos gráficos del <b>Frente 1</b> (100 L de lluvia) y el bloque de <b>Piedras Blancas (Frente 2A)</b>.<br>
+                    4. Cierra en <b>🚨 Caso Estudio: Piedras Blancas</b> mostrando la hoja de ruta.
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with _e2:
+            st.markdown("""
+            <div class="exec-card border-rose">
+                <h4>Receta 2 · Estrés y Día Cero (Piedras Blancas)</h4>
+                <p>
+                    <b>Objetivo:</b> Medir cuántos días extra de abastecimiento se ganan ante sequía.<br><br>
+                    1. Abre el <b>Sidebar (<code>&gt;&gt;</code>)</b> y ve a <b>🧮 Simulador Interactivo</b>.<br>
+                    2. En <b>⚙️ Geometría</b>, elige <b>Piedras Blancas</b>.<br>
+                    3. En <b>🔬 Escenarios</b>, selecciona <i>🌋 El Niño Severo + CC 2050</i> y prueba <i>Mallas de Sombreo</i> al <b>40 %</b>.<br>
+                    4. En <b>👥 Demanda</b>, ajusta población y observa la curva <b>Día Cero (Sin vs. Con Mitigación)</b> y la tarjeta <b>Ventaja vs. SUDS</b>.
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with _e3:
+            st.markdown("""
+            <div class="exec-card border-emerald">
+                <h4>Receta 3 · Dividendo Energético + XM</h4>
+                <p>
+                    <b>Objetivo:</b> Cuantificar energía en cascada y validar con telemetría real.<br><br>
+                    1. En el <b>Sidebar → ⚙️ Geometría</b>, elige <b>Riogrande II</b> o <b>Guatapé (El Peñol)</b>.<br>
+                    2. En <b>🔬 Escenarios</b>, activa <i>Solares Flotantes FPV</i> al <b>30–40 %</b> bajo <i>El Niño</i>.<br>
+                    3. En <b>⚡💰 Nexo Energía</b>, alterna la casilla <b>Generación en Cascada EPM</b> para ver el salto en <i>Ingresos Recuperados</i> y <i>Payback</i>.<br>
+                    4. Pasa a <b>📡 Telemetría XM</b> y pulsa el botón azul para descargar la curva real de 180 días.
+                </p>
+            </div>
+            """, unsafe_allow_html=True)
 
 # -----------------------------------------
 # Pie de Página Institucional
