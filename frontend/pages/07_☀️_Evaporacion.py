@@ -34,10 +34,10 @@ if MODO_SOLO or OCULTAR_MENU_SIEMPRE:
             display: none !important;
         }
 
-        /* Oculta Deploy, Share, GitHub, menú de 3 puntos (⋮), franja superior y footer */
-        [data-testid="stToolbar"],
+        /* Oculta SOLO los controles de la derecha (Deploy, Share, GitHub, menú ⋮) y el footer nativo */
         [data-testid="stToolbarActions"],
         [data-testid="stDeployButton"],
+        [data-testid="stAppDeployButton"],
         .stAppDeployButton,
         #MainMenu,
         [data-testid="stMainMenu"],
@@ -47,7 +47,16 @@ if MODO_SOLO or OCULTAR_MENU_SIEMPRE:
             visibility: hidden !important;
         }
 
-        /* Mantiene transparente el header para NO perder el botón de abrir/cerrar el sidebar */
+        /* Garantiza visibilidad del botón para abrir/cerrar el sidebar */
+        [data-testid="stExpandSidebarButton"],
+        [data-testid="collapsedControl"],
+        [data-testid="stSidebarCollapseButton"] {
+            display: flex !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+        }
+
+        /* Mantiene limpio el encabezado superior */
         [data-testid="stHeader"] {
             background: rgba(0, 0, 0, 0) !important;
         }
@@ -135,7 +144,16 @@ coords_embalses = {
 # -----------------------------------------
 # Interfaz Principal
 # -----------------------------------------
-st.title("💧 Dinámicas de Evaporación en Cuerpos de Agua Libre")
+st.markdown("""
+<div style="display: flex; align-items: center; gap: 16px; margin-bottom: 6px; flex-wrap: wrap;">
+    <img src="https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/imagenes/CuencaVerdeLogo_V1.JPG"
+         alt="Corporación CuencaVerde"
+         style="height: 54px; width: auto; object-fit: contain; background: #ffffff; padding: 4px 8px; border-radius: 8px;">
+    <h1 style="margin: 0; padding: 0; font-size: 2.25rem; font-weight: 700; line-height: 1.2;">
+        Dinámicas de Evaporación en Cuerpos de Agua Libre
+    </h1>
+</div>
+""", unsafe_allow_html=True)
 st.markdown("Plataforma interactiva para el análisis hidrológico, evaluación de impactos climáticos, restricciones operativas y simulación termodinámica en la red de embalses de Antioquia.")
 
 tab_epm, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
@@ -2419,4 +2437,13 @@ with tab7:
         with r3:
             st.markdown("""<div class="exec-card border-amber"><h4>FEBRERO 2027</h4><p><b>Defensa Híbrida</b><br>• Montaje isla solar FPV.<br><b style="color:#f59e0b;">Hito: Mitigación pico.</b></p></div>""", unsafe_allow_html=True)
         with r4:
-            st.markdown("""<div class="exec-card border-purple"><h4>MAR - JUN 2027</h4><p><b>Escalamiento EPM</b><br>• Balance PTAP y energía.<br><b style="color:#a855f7;">Hito: Escala La Fe / RGII.</b></p></div>""", unsafe_allow_html=True)            
+            st.markdown("""<div class="exec-card border-purple"><h4>MAR - JUN 2027</h4><p><b>Escalamiento EPM</b><br>• Balance PTAP y energía.<br><b style="color:#a855f7;">Hito: Escala La Fe / RGII.</b></p></div>""", unsafe_allow_html=True)
+
+# -----------------------------------------
+# Pie de Página Institucional
+# -----------------------------------------
+st.markdown("""
+<div style="margin-top: 40px; padding: 14px 0 6px 0; border-top: 1px solid rgba(148, 163, 184, 0.35); text-align: center; color: #64748b; font-size: 0.85rem; letter-spacing: 0.02em;">
+    omejia, CV-2026
+</div>
+""", unsafe_allow_html=True)
