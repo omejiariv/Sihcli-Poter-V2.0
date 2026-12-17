@@ -362,7 +362,7 @@ with tab_epm:
     )
 
     _g1, _g2 = st.columns([1.05, 1.25])
-        with _g1:
+    with _g1:
         _fig_100 = go.Figure()
         _cats_100 = ["1. SIN Gestión del Calor<br>(Cuenca cálida + Vaso abierto)", "2. CON Gestión del Calor<br>(SbN + Blindaje Embalse)"]
         _fig_100.add_trace(go.Bar(
@@ -400,7 +400,7 @@ with tab_epm:
         )
         st.plotly_chart(_fig_100, width="stretch")
 
-        with _g2:
+    with _g2:
         _fig_esp = go.Figure()
         _fig_esp.add_trace(go.Bar(
             x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Sin"],
