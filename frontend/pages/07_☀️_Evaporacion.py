@@ -362,7 +362,7 @@ with tab_epm:
     )
 
     _g1, _g2 = st.columns([1.05, 1.25])
-    with _g1:
+        with _g1:
         _fig_100 = go.Figure()
         _cats_100 = ["1. SIN Gestión del Calor<br>(Cuenca cálida + Vaso abierto)", "2. CON Gestión del Calor<br>(SbN + Blindaje Embalse)"]
         _fig_100.add_trace(go.Bar(
@@ -370,35 +370,41 @@ with tab_epm:
             marker_color="#ef4444", text=[f"{_etr_base_pct:.1f}%", f"{_etr_con_pct:.1f}%"], textposition="inside"
         ))
         _fig_100.add_trace(go.Bar(
-            y=_cats_100, x=[_esc_base_pct, _esc_con_pct], name="Escorrentía superficial", orientation="h",
+            y=_cats_100, x=[_esc_base_pct, _esc_con_pct], name="Escorrentía", orientation="h",
             marker_color="#94a3b8", text=[f"{_esc_base_pct:.1f}%", f"{_esc_con_pct:.1f}%"], textposition="inside"
         ))
         _fig_100.add_trace(go.Bar(
-            y=_cats_100, x=[_rec_base_pct, _rec_base_pct], name="Recarga natural base", orientation="h",
+            y=_cats_100, x=[_rec_base_pct, _rec_base_pct], name="Recarga base", orientation="h",
             marker_color="#0284c7", text=[f"{_rec_base_pct:.1f}%", f"{_rec_base_pct:.1f}%"], textposition="inside"
         ))
         _fig_100.add_trace(go.Bar(
-            y=_cats_100, x=[0.0, _delta_rec_sbn], name="🌲 +Recarga salvada (Infiltración SbN)", orientation="h",
+            y=_cats_100, x=[0.0, _delta_rec_sbn], name="🌲 +Recarga SbN", orientation="h",
             marker_color="#10b981", text=["", f"+{_delta_rec_sbn:.1f}%"], textposition="inside"
         ))
         _fig_100.add_trace(go.Bar(
-            y=_cats_100, x=[0.0, _delta_evap_emb_cuenca], name="🛡️ +Agua salvada en Embalse (Anti-Evap.)", orientation="h",
+            y=_cats_100, x=[0.0, _delta_evap_emb_cuenca], name="🛡️ +Espejo Anti-Evap.", orientation="h",
             marker_color="#f59e0b", text=["", f"+{_delta_evap_emb_cuenca:.1f}%"], textposition="inside"
         ))
         _fig_100.update_layout(
-            barmode="stack", height=320,
-            title="Destino de cada 100 L de lluvia: Calor vs. Agua Utilizable",
-            xaxis=dict(title="% de la Precipitación Total", range=[0, 100]),
-            margin=dict(t=45, b=35, l=10, r=10),
-            legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10))
+            barmode="stack",
+            height=400,
+            title=dict(text="Destino de cada 100 L de lluvia: Calor vs. Agua Utilizable", y=0.96, yanchor="top"),
+            xaxis=dict(title=dict(text="% de la Precipitación Total", standoff=10), range=[0, 100]),
+            margin=dict(t=60, b=125, l=10, r=15),
+            legend=dict(
+                orientation="h",
+                yanchor="top", y=-0.34,
+                xanchor="center", x=0.5,
+                font=dict(size=10)
+            )
         )
         st.plotly_chart(_fig_100, width="stretch")
 
-    with _g2:
+        with _g2:
         _fig_esp = go.Figure()
         _fig_esp.add_trace(go.Bar(
             x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Sin"],
-            name="Sin control (% de lluvia directa evaporada)",
+            name="Sin control (% de lluvia directa)",
             marker_color="#ef4444",
             text=_df_epm["Pct_Evap_Sin"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
         ))
@@ -408,17 +414,28 @@ with tab_epm:
             marker_color="#10b981",
             text=_df_epm["Pct_Evap_Con"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
         ))
-        _fig_esp.add_hline(
-            y=100, line_dash="dash", line_color="#f59e0b", line_width=2,
-            annotation_text="100% = La atmósfera roba TODA la lluvia directa del espejo",
-            annotation_position="top left"
-        )
+        _fig_esp.add_hline(y=100, line_dash="dash", line_color="#f59e0b", line_width=2)
         _fig_esp.update_layout(
-            barmode="group", height=320,
-            title="Espejo de Embalses EPM: Evaporación vs. Lluvia Directa (%)",
-            yaxis=dict(title="% de la lluvia directa sobre el espejo", range=[0, max(210, float(_df_epm["Pct_Evap_Sin"].max()) * 1.18)]),
-            margin=dict(t=45, b=35, l=10, r=10),
-            legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10))
+            barmode="group",
+            height=400,
+            title=dict(
+                text=(
+                    "Espejo de Embalses EPM: Evaporación vs. Lluvia Directa (%)"
+                    "<br><sup style='color:#d97706;'>--- Línea punteada (100%): la atmósfera evapora TODA la lluvia directa del espejo</sup>"
+                ),
+                y=0.96, yanchor="top"
+            ),
+            yaxis=dict(
+                title="% de la lluvia directa sobre el espejo",
+                range=[0, max(210, float(_df_epm["Pct_Evap_Sin"].max()) * 1.18)]
+            ),
+            margin=dict(t=60, b=125, l=10, r=15),
+            legend=dict(
+                orientation="h",
+                yanchor="top", y=-0.34,
+                xanchor="center", x=0.5,
+                font=dict(size=10)
+            )
         )
         st.plotly_chart(_fig_esp, width="stretch")
 
@@ -501,12 +518,22 @@ with tab_epm:
         x=_df_ener["Embalse"], y=_df_ener["GWh_Casc"], name="Hidro Extra en Cascada EPM (agua turbina 2–3 veces)",
         marker_color="#0284c7", text=_df_ener["GWh_Casc"].apply(lambda v: f"{v:.1f} GWh"), textposition="outside"
     ))
+        _max_casc = float(max(_df_ener["GWh_Dir"].max(), _df_ener["GWh_Casc"].max()))
     _fig_casc.update_layout(
-        barmode="group", height=290,
-        title=f"Dividendo Hidroeléctrico por Agua Salvada (Cobertura {_cob_epm}% · {_esc_epm} · Precio ${_precio_kwh_epm:,.0f} COP/kWh)",
-        yaxis_title="Energía Recuperada (GWh / año)",
-        margin=dict(t=45, b=20, l=10, r=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        barmode="group",
+        height=350,
+        title=dict(
+            text=f"Dividendo Hidroeléctrico por Agua Salvada (Cobertura {_cob_epm}% · {_esc_epm} · Precio ${_precio_kwh_epm:,.0f} COP/kWh)",
+            y=0.96, yanchor="top"
+        ),
+        yaxis=dict(title="Energía Recuperada (GWh / año)", range=[0, _max_casc * 1.22]),
+        margin=dict(t=60, b=80, l=10, r=15),
+        legend=dict(
+            orientation="h",
+            yanchor="top", y=-0.22,
+            xanchor="center", x=0.5,
+            font=dict(size=10)
+        )
     )
     st.plotly_chart(_fig_casc, width="stretch")
 
@@ -1631,8 +1658,18 @@ with tab4:
         color_discrete_map={"1. Sin Intervención": "#e74c3c", "2. Con Proyecto (Mitigado)": "#10b981"},
         title=f"Curvas de Agotamiento No Lineal (Modelado Iterativo de Contracción de Área)"
     )
-    fig_agotamiento.add_hline(y=0, line_dash="dash", line_color="#333333", annotation_text="Límite Vol. Útil (Día Cero)")
-    fig_agotamiento.update_layout(height=380, margin=dict(t=40, b=10, l=10, r=10), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        fig_agotamiento.add_hline(
+        y=0, line_dash="dash", line_color="#333333",
+        annotation_text="Límite Vol. Útil (Día Cero)",
+        annotation_position="top right"
+    )
+    fig_agotamiento.update_layout(
+        height=420,
+        title=dict(y=0.96, yanchor="top"),
+        xaxis=dict(title=dict(text="Día", standoff=8)),
+        margin=dict(t=55, b=95, l=10, r=15),
+        legend=dict(orientation="h", yanchor="top", y=-0.23, xanchor="center", x=0.5, font=dict(size=10))
+    )
     
     st.plotly_chart(fig_agotamiento, width="stretch")
     st.markdown("---")
@@ -1664,19 +1701,30 @@ with tab4:
     with col_cav1:
         fig_v = px.line(df_cav, x="Cota (msnm)", y=["Volumen Total (m³)", "Volumen Útil (m³)"], 
                         title=f"Curva Volumen-Cota<br><sup>{eq_cav_vol}</sup>")
-        fig_v.add_vline(x=def_min_op, line_dash="dash", line_color="#e74c3c", annotation_text="Nivel Mín. Op.")
-        fig_v.add_vline(x=cota_actual, line_dash="dot", line_color="#2ecc71", annotation_text="Nivel Actual")
+        fig_v.add_vline(x=def_min_op, line_dash="dash", line_color="#e74c3c", annotation_text="Nivel Mín. Op.", annotation_position="top left")
+        fig_v.add_vline(x=cota_actual, line_dash="dot", line_color="#2ecc71", annotation_text="Nivel Actual", annotation_position="top right")
         fig_v.update_traces(line_width=3)
-        fig_v.update_layout(height=350, margin=dict(t=50, b=10, l=10, r=10), legend_title="Métrica")
+        fig_v.update_layout(
+            height=380,
+            margin=dict(t=70, b=95, l=10, r=15),
+            xaxis=dict(title=dict(text="Cota (msnm)", standoff=8)),
+            legend=dict(orientation="h", yanchor="top", y=-0.30, xanchor="center", x=0.5, title_text="", font=dict(size=10))
+        )
+
         st.plotly_chart(fig_v, width="stretch")
         
     with col_cav2:
         fig_a = px.line(df_cav, x="Cota (msnm)", y="Área (m²)", 
                         title=f"Curva Área-Cota<br><sup>{eq_cav_area}</sup>")
-        fig_a.add_vline(x=def_min_op, line_dash="dash", line_color="#e74c3c", annotation_text="Nivel Mín. Op.")
-        fig_a.add_vline(x=cota_actual, line_dash="dot", line_color="#2ecc71", annotation_text="Nivel Actual")
+        fig_a.add_vline(x=def_min_op, line_dash="dash", line_color="#e74c3c", annotation_text="Nivel Mín. Op.", annotation_position="top left")
+        fig_a.add_vline(x=cota_actual, line_dash="dot", line_color="#2ecc71", annotation_text="Nivel Actual", annotation_position="top right")
         fig_a.update_traces(line_color="#e67e22", line_width=3)
-        fig_a.update_layout(height=350, margin=dict(t=50, b=10, l=10, r=10))
+        fig_a.update_layout(
+            height=380,
+            margin=dict(t=70, b=95, l=10, r=15),
+            xaxis=dict(title=dict(text="Cota (msnm)", standoff=8))
+        )
+
         st.plotly_chart(fig_a, width="stretch")
 
     col_izq, col_der = st.columns(2)
@@ -1794,10 +1842,11 @@ with tab4:
         fig_anual.add_trace(go.Scatter(x=meses, y=vols_acumulados, name="Acumulado", line=dict(color='#e74c3c', width=3)), secondary_y=True)
         
         fig_anual.update_layout(
-            height=320, 
-            margin=dict(t=30, b=10, l=0, r=0), 
-            legend=dict(orientation="h", yanchor="top", y=1.1, xanchor="center", x=0.5)
+            height=370,
+            margin=dict(t=45, b=75, l=10, r=15),
+            legend=dict(orientation="h", yanchor="top", y=-0.20, xanchor="center", x=0.5, font=dict(size=10))
         )
+
         st.plotly_chart(fig_anual, width="stretch")
 
     with c_mitig:
@@ -1950,14 +1999,15 @@ with tab5:
                                 
                                 # Configuración de Ejes y Leyendas (con margen limpio para evitar choques)
                                 fig_xm.update_layout(
-                                    title=f"Evolución del Volumen y Cota Operativa: {embalse_sel}",
-                                    height=470, margin=dict(t=85, b=10, l=0, r=0),
-                                    legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="right", x=1)
+                                    title=dict(text=f"Evolución del Volumen y Cota Operativa: {embalse_sel}", y=0.96, yanchor="top"),
+                                    height=530,
+                                    margin=dict(t=105, b=95, l=10, r=15),
+                                    legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5, font=dict(size=10))
                                 )
                                 fig_xm.update_yaxes(title_text="Volumen Calculado (m³)", secondary_y=False)
                                 fig_xm.update_yaxes(title_text="Cota Equivalente (msnm)", secondary_y=True)
                                 
-                                # 🚀 NUEVO: Selector de Meses interactivo (Range Selector de Plotly)
+                                # Selector de Meses despejado arriba a la izquierda
                                 fig_xm.update_xaxes(
                                     rangeselector=dict(
                                         buttons=list([
@@ -1968,6 +2018,8 @@ with tab5:
                                             dict(count=5, label="5 Meses", step="month", stepmode="backward"),
                                             dict(step="all", label="6 Meses (Todo)")
                                         ]),
+                                        y=1.02, yanchor="bottom",
+                                        x=0.0, xanchor="left",
                                         bgcolor="#f8f9fa",
                                         activecolor="#3498db",
                                         bordercolor="#d3d3d3",
@@ -1975,6 +2027,7 @@ with tab5:
                                     ),
                                     type="date"
                                 )
+
                                 
                                 # Líneas de Referencia directamente sobre el eje de Cotas (secondary_y=True)
                                 x_extremos = [df_filtrado[col_date].min(), df_filtrado[col_date].max()]
@@ -2350,7 +2403,7 @@ with tab7:
             })
             fig_emb = px.bar(df_emb_pb, x="Volumen Útil (Mm³)", y="Embalse", orientation="h", text="Volumen Útil (Mm³)", color="Embalse", color_discrete_sequence=["#38bdf8", "#10b981", "#f59e0b"], title="Comparativa Volumétrica del Sistema (Mm³)")
             fig_emb.update_traces(texttemplate='%{text} Mm³', textposition='outside')
-            fig_emb.update_layout(height=270, showlegend=False, margin=dict(t=40, b=10, l=10, r=40), xaxis_range=[0, 160])
+            fig_emb.update_layout(height=270, showlegend=False, margin=dict(t=45, b=10, l=10, r=50), xaxis_range=[0, 178])
             st.plotly_chart(fig_emb, width="stretch")
         with col_fact:
             st.markdown("""
