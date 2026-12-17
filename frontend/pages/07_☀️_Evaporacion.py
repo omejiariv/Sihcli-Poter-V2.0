@@ -518,7 +518,7 @@ with tab_epm:
         x=_df_ener["Embalse"], y=_df_ener["GWh_Casc"], name="Hidro Extra en Cascada EPM (agua turbina 2–3 veces)",
         marker_color="#0284c7", text=_df_ener["GWh_Casc"].apply(lambda v: f"{v:.1f} GWh"), textposition="outside"
     ))
-        _max_casc = float(max(_df_ener["GWh_Dir"].max(), _df_ener["GWh_Casc"].max()))
+    _max_casc = float(max(_df_ener["GWh_Dir"].max(), _df_ener["GWh_Casc"].max()))
     _fig_casc.update_layout(
         barmode="group",
         height=350,
