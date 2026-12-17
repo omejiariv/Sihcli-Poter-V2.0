@@ -2702,7 +2702,7 @@ Abre el panel con el botón >> en la esquina superior izquierda (y ciérralo con
             file_name="Guia_Uso_Evaporacion_Embalses_Antioquia.pdf",
             mime="application/pdf",
             type="primary",
-            use_container_width=True
+            width="stretch"
         )
     with _dl2:
         st.download_button(
@@ -2710,7 +2710,7 @@ Abre el panel con el botón >> en la esquina superior izquierda (y ciérralo con
             data=GUIA_MARKDOWN.encode("utf-8"),
             file_name="Guia_Uso_Evaporacion_Embalses_Antioquia.md",
             mime="text/markdown",
-            use_container_width=True
+            width="stretch"
         )
     st.markdown("""
     <div class="exec-card border-sky">
