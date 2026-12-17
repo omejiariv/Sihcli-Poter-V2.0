@@ -2163,126 +2163,125 @@ with tab5:
 # -----------------------------------------
 # PESTAÑA 6: Explorador Satelital
 # -----------------------------------------
+@st.cache_data(ttl=3600, max_entries=2, show_spinner=False)
+def _construir_mapa_satelital_html(df_datos: pd.DataFrame, incluir_capas_sig: bool) -> str:
+    import folium
+    from folium import plugins
+
+    m = folium.Map(location=[6.45, -75.25], zoom_start=8, tiles="OpenStreetMap", control_scale=True)
+
+    plugins.Fullscreen(
+        position='topright',
+        title='Expandir Mapa',
+        title_cancel='Salir Pantalla Completa',
+        force_separate_button=True
+    ).add_to(m)
+
+    tile_url = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+    folium.TileLayer(
+        tiles=tile_url,
+        attr='Esri',
+        name='Satélite Esri',
+        overlay=False,
+        control=True,
+        show=True
+    ).add_to(m)
+
+    if incluir_capas_sig:
+        import requests
+        urls_geojson = {
+            "Antioquia": ("https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/Antioquia.geojson", "#9b59b6"),
+            "Predios Ejecutados": ("https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/PrediosEjecutados.geojson", "#f1c40f")
+        }
+        for nombre_capa, (url_g, color_hex) in urls_geojson.items():
+            try:
+                r_geo = requests.get(url_g, timeout=8)
+                if r_geo.status_code == 200:
+                    folium.GeoJson(
+                        r_geo.json(),
+                        name=nombre_capa,
+                        style_function=lambda feature, c=color_hex: {
+                            'fillColor': c,
+                            'color': c,
+                            'weight': 2,
+                            'fillOpacity': 0.20
+                        }
+                    ).add_to(m)
+            except Exception:
+                pass
+
+    if not df_datos.empty:
+        for _, row in df_datos.iterrows():
+            nombre = str(row.get('Embalse', 'Embalse')).strip()
+
+            coord_exacta = coords_embalses.get(nombre)
+            if not coord_exacta:
+                coord_exacta = next(
+                    (v for k, v in coords_embalses.items() if k.lower() in nombre.lower() or nombre.lower() in k.lower()),
+                    None
+                )
+
+            if coord_exacta:
+                lat_val, lon_val = coord_exacta
+            else:
+                lat_val = pd.to_numeric(row.get('Latitud', None), errors='coerce')
+                lon_val = pd.to_numeric(row.get('Longitud', None), errors='coerce')
+
+            if pd.notna(lat_val) and pd.notna(lon_val):
+                vol = row.get('Volumen Máximo (Mm³)', 'N/A')
+                vol_util = row.get('Volumen Útil (Mm³)', 'N/A')
+                area = row.get('Área Máxima (ha)', 'N/A')
+
+                html_popup = (
+                    f"<div style='font-family:sans-serif; font-size:12px; min-width:160px;'>"
+                    f"<b style='font-size:13px; color:#1e40af;'>💧 {nombre}</b><hr style='margin:4px 0;'>"
+                    f"<b>Área Máx:</b> {area} ha<br>"
+                    f"<b>Vol. Máx:</b> {vol} Mm³<br>"
+                    f"<b>Vol. Útil:</b> {vol_util} Mm³</div>"
+                )
+
+                folium.Marker(
+                    [float(lat_val), float(lon_val)],
+                    popup=folium.Popup(html_popup, max_width=260),
+                    icon=folium.Icon(color='blue', icon='tint')
+                ).add_to(m)
+
+                folium.Marker(
+                    [float(lat_val), float(lon_val)],
+                    icon=folium.DivIcon(
+                        icon_size=(160, 24),
+                        icon_anchor=(-14, 12),
+                        html=(
+                            f"<div style='display:inline-block; white-space:nowrap; font-family:sans-serif; "
+                            f"font-size:11px; font-weight:700; background:rgba(255,255,255,0.92); "
+                            f"color:#0f172a; border:1.5px solid #0284c7; padding:2px 6px; "
+                            f"border-radius:4px; box-shadow:0 1px 3px rgba(0,0,0,0.25);'>{nombre}</div>"
+                        )
+                    )
+                ).add_to(m)
+
+    folium.LayerControl(position='topright', collapsed=False).add_to(m)
+    return m._repr_html_()
+
+
 with tab6:
     st.header("🗺️ Explorador Satelital y Base Batimétrica")
     st.markdown("Visualización en vivo del anillo de embalses de Antioquia. Usa el ratón para explorar.")
-    
+
     cargar_capas_sig = st.checkbox(
         "🛰️ Superponer capas territoriales de Supabase (Antioquia y Predios Ejecutados)",
         value=False,
         help="Activa esta casilla si deseas descargar y superponer los polígonos GeoJSON de la nube sobre el mapa satelital."
     )
-    
+
     col_mapa, col_datos = st.columns([1.3, 1])
     with col_mapa:
-        import folium
-        from folium import plugins
-        import streamlit.components.v1 as components
-        
-        # Centroide en Antioquia
-        m = folium.Map(location=[6.45, -75.25], zoom_start=8, tiles="OpenStreetMap", control_scale=True)
-        
-        # Botón de Pantalla Completa
-        plugins.Fullscreen(
-            position='topright', 
-            title='Expandir Mapa', 
-            title_cancel='Salir Pantalla Completa', 
-            force_separate_button=True
-        ).add_to(m)
-        
-        # Mapa Base: Satélite Esri (Activo por defecto para ver los espejos de agua)
-        tile_url = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-        folium.TileLayer(
-            tiles=tile_url,
-            attr='Esri',
-            name='Satélite Esri',
-            overlay=False,
-            control=True,
-            show=True
-        ).add_to(m)
-        
-        # Capas GeoJSON Externas (Solo se descargan si el usuario activa el checkbox para no bloquear el iframe)
-        if cargar_capas_sig:
-            import requests
-            urls_geojson = {
-                "Antioquia": ("https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/Antioquia.geojson", "#9b59b6"),
-                "Predios Ejecutados": ("https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/PrediosEjecutados.geojson", "#f1c40f")
-            }
-            for nombre_capa, (url_g, color_hex) in urls_geojson.items():
-                try:
-                    r_geo = requests.get(url_g, timeout=8)
-                    if r_geo.status_code == 200:
-                        folium.GeoJson(
-                            r_geo.json(),
-                            name=nombre_capa,
-                            style_function=lambda feature, c=color_hex: {
-                                'fillColor': c,
-                                'color': c,
-                                'weight': 2,
-                                'fillOpacity': 0.20
-                            }
-                        ).add_to(m)
-                except Exception:
-                    pass
-        
-        # Colocar marcadores de alta precisión con etiqueta anclada al pin
-        if not df_embalses.empty:
-            for _, row in df_embalses.iterrows():
-                nombre = str(row.get('Embalse', 'Embalse')).strip()
-                
-                # 1. Priorizar coordenadas calibradas sobre el espejo de agua
-                coord_exacta = coords_embalses.get(nombre)
-                if not coord_exacta:
-                    coord_exacta = next(
-                        (v for k, v in coords_embalses.items() if k.lower() in nombre.lower() or nombre.lower() in k.lower()),
-                        None
-                    )
-                
-                if coord_exacta:
-                    lat_val, lon_val = coord_exacta
-                else:
-                    lat_val = pd.to_numeric(row.get('Latitud', None), errors='coerce')
-                    lon_val = pd.to_numeric(row.get('Longitud', None), errors='coerce')
-                
-                if pd.notna(lat_val) and pd.notna(lon_val):
-                    vol = row.get('Volumen Máximo (Mm³)', 'N/A')
-                    vol_util = row.get('Volumen Útil (Mm³)', 'N/A')
-                    area = row.get('Área Máxima (ha)', 'N/A')
-                    
-                    html_popup = (
-                        f"<div style='font-family:sans-serif; font-size:12px; min-width:160px;'>"
-                        f"<b style='font-size:13px; color:#1e40af;'>💧 {nombre}</b><hr style='margin:4px 0;'>"
-                        f"<b>Área Máx:</b> {area} ha<br>"
-                        f"<b>Vol. Máx:</b> {vol} Mm³<br>"
-                        f"<b>Vol. Útil:</b> {vol_util} Mm³</div>"
-                    )
-                    
-                    # Pin oficial sobre el espejo de agua
-                    folium.Marker(
-                        [float(lat_val), float(lon_val)], 
-                        popup=folium.Popup(html_popup, max_width=260),
-                        icon=folium.Icon(color='blue', icon='tint')
-                    ).add_to(m)
-                    
-                    # Etiqueta fija anclada exactamente al lado derecho del pin (sin desfase de Tooltip)
-                    folium.Marker(
-                        [float(lat_val), float(lon_val)],
-                        icon=folium.DivIcon(
-                            icon_size=(160, 24),
-                            icon_anchor=(-14, 12),
-                            html=(
-                                f"<div style='display:inline-block; white-space:nowrap; font-family:sans-serif; "
-                                f"font-size:11px; font-weight:700; background:rgba(255,255,255,0.92); "
-                                f"color:#0f172a; border:1.5px solid #0284c7; padding:2px 6px; "
-                                f"border-radius:4px; box-shadow:0 1px 3px rgba(0,0,0,0.25);'>{nombre}</div>"
-                            )
-                        )
-                    ).add_to(m)
-                    
-        folium.LayerControl(position='topright', collapsed=False).add_to(m)
-
-        # Renderizado HTML directo (inmune al bug de pestañas ocultas de st_folium)
-        components.html(m._repr_html_(), height=500)
+        html_mapa = _construir_mapa_satelital_html(df_embalses, cargar_capas_sig)
+        if hasattr(st, "iframe"):
+            st.iframe(html_mapa, height=500, alt="Mapa satelital de embalses de Antioquia")
+        else:
+            import streamlit.components.v1 as components
+            components.html(html_mapa, height=500)
 
     with col_datos:
         if not df_embalses.empty:
