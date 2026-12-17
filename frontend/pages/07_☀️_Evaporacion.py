@@ -1658,7 +1658,7 @@ with tab4:
         color_discrete_map={"1. Sin Intervención": "#e74c3c", "2. Con Proyecto (Mitigado)": "#10b981"},
         title=f"Curvas de Agotamiento No Lineal (Modelado Iterativo de Contracción de Área)"
     )
-        fig_agotamiento.add_hline(
+    fig_agotamiento.add_hline(
         y=0, line_dash="dash", line_color="#333333",
         annotation_text="Límite Vol. Útil (Día Cero)",
         annotation_position="top right"
