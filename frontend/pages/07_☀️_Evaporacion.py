@@ -388,26 +388,32 @@ with tab_epm:
         _foco = _pb
 
     # FRENTE 1 (BALANCE DE LLUVIA): ¿DÓNDE VAN CADA 100 LITROS QUE CAEN?
-    st.markdown("### 🌧️ Frente 1 (Balance de Lluvia): ¿Dónde van cada 100 litros que caen?")
+    st.markdown(f"### 🌧️ Frente 1 (Balance de Lluvia — {_foco_nom}): ¿Dónde van cada 100 litros que caen?")
 
-    _etr_base_pct = 58.0 if "El Niño" in _esc_epm else 52.0
-    _rec_base_pct = 9.5 if "El Niño" in _esc_epm else 12.5
+    # Partición física en cuenca por Budyko–Turc–Pike (n = 2.0) a partir de Penman (E_mm_a) y Lluvia (P_mm_a)
+    _etp_cuenca = float(_foco["E_mm_a"]) * 0.68
+    _p_cuenca = max(1.0, float(_foco["P_mm_a"]))
+    _phi_aridez = _etp_cuenca / _p_cuenca
+
+    _etr_base_pct = (1.0 / ((1.0 + (1.0 / max(_phi_aridez, 1e-6)) ** 2.0) ** 0.5)) * 100.0
+    _remanente_base = max(0.0, 100.0 - _etr_base_pct)
+    _rec_base_pct = _remanente_base * 0.26
     _esc_base_pct = 100.0 - _etr_base_pct - _rec_base_pct
 
-    _delta_rec_sbn = round((_sbn_epm / 40.0) * 8.5, 1)
-    _etr_con_pct = max(35.0, _etr_base_pct - (_delta_rec_sbn * 0.55))
-    _pct_rescate_espejo_foco = _foco["Pct_Lluvia_Salvada"]
-    _delta_evap_emb_cuenca = round(_red_global_epm * 11.5, 1)
-    _esc_con_pct = max(5.0, 100.0 - _etr_con_pct - _rec_base_pct - _delta_rec_sbn - _delta_evap_emb_cuenca)
+    # Efecto combinado: infiltración SbN (crece en cuencas más secas) + rescate del espejo ponderado al embalse
+    _delta_rec_sbn = round((_sbn_epm / 40.0) * min(8.5, 4.5 + 2.5 * _phi_aridez), 1)
+    _pct_rescate_espejo_foco = float(_foco["Pct_Lluvia_Salvada"])
+    _delta_evap_emb_cuenca = round(min(12.0, _pct_rescate_espejo_foco * 0.085), 1)
+
+    _etr_con_pct = max(25.0, _etr_base_pct - (_delta_rec_sbn * 0.55) - (_delta_evap_emb_cuenca * 0.35))
+    _esc_con_pct = 100.0 - _etr_con_pct - _rec_base_pct - _delta_rec_sbn - _delta_evap_emb_cuenca
+    if _esc_con_pct < 2.0:
+        _deficit = 2.0 - _esc_con_pct
+        _etr_con_pct = max(20.0, _etr_con_pct - _deficit)
+        _esc_con_pct = max(0.0, 100.0 - _etr_con_pct - _rec_base_pct - _delta_rec_sbn - _delta_evap_emb_cuenca)
+
     _total_lluvia_rescatada_cuenca = _delta_rec_sbn + _delta_evap_emb_cuenca
 
-    _v_salv_txt = (
-        f"{_foco['V_Salv_Anual_m3']/1e6:,.2f} Mm³/año"
-        if _foco["V_Salv_Anual_m3"] >= 1e6
-        else f"{_foco['V_Salv_Anual_m3']:,.0f} m³/año"
-    )
-
-    _m1, _m2, _m3, _m4 = st.columns(4)
     _m1.metric(
         f"☀️ Evap. Sin Control ({_foco_nom})",
         f"{_foco['Pct_Evap_Sin']:,.0f} % de la lluvia",
@@ -457,10 +463,20 @@ with tab_epm:
             y=_cats_100, x=[0.0, _delta_evap_emb_cuenca], name="🛡️ +Espejo Anti-Evap.", orientation="h",
             marker_color="#f59e0b", text=["", f"+{_delta_evap_emb_cuenca:.1f}%"], textposition="inside"
         ))
+        _estado_aridez = (
+            "Estrés térmico / Seca" if _phi_aridez >= 1.0
+            else ("Transición / Subhúmeda" if _phi_aridez >= 0.75 else "Húmeda")
+        )
         _fig_100.update_layout(
             barmode="stack",
             height=400,
-            title=dict(text="Destino de cada 100 L de lluvia: Calor vs. Agua Utilizable", y=0.96, yanchor="top"),
+            title=dict(
+                text=(
+                    f"Destino de cada 100 L de lluvia ({_foco_nom}): Calor vs. Agua Utilizable"
+                    f"<br><sup style='color:#475569;'>Cuenca {_foco_nom} · Índice de aridez Φ = {_phi_aridez:.2f} (ETP/P · {_estado_aridez})</sup>"
+                ),
+                y=0.96, yanchor="top"
+            ),
             xaxis=dict(title=dict(text="% de la Precipitación Total", standoff=10), range=[0, 100]),
             margin=dict(t=60, b=125, l=10, r=15),
             legend=dict(
