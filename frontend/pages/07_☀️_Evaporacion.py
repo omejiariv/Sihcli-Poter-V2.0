@@ -321,10 +321,71 @@ with tab_epm:
     _df_epm = pd.DataFrame(_rows_epm)
     _pb = _df_epm[_df_epm["Embalse"] == "Piedras Blancas"].iloc[0]
 
-    # Sincroniza Frente 1 con el embalse elegido en el Sidebar (si pertenece al portafolio EPM)
+    # Clima y precipitación base (P_mm_a, tmax, tmin, rh, u2, rs) para embalses adicionales de Antioquia
+    _CLIMA_EXTRA_EPM = {
+        "Jaguas":                (2900.0, 25.0, 15.5, 78.0, 2.2, 17.5),
+        "Playas":                (3200.0, 25.5, 16.0, 78.0, 2.2, 17.5),
+        "Porce II":              (2300.0, 27.5, 18.0, 74.0, 2.6, 18.5),
+        "Porce III":             (2400.0, 29.5, 19.5, 73.0, 3.0, 19.0),
+        "San Carlos":            (3300.0, 26.5, 17.0, 76.0, 2.4, 18.0),
+        "San Carlos (Punchiná)": (3300.0, 26.5, 17.0, 76.0, 2.4, 18.0),
+    }
+
     _sb_sel = st.session_state.get("sb_embalse_sel", "Piedras Blancas")
-    _foco_nom = _sb_sel if _sb_sel in _df_epm["Embalse"].values else "Piedras Blancas"
-    _foco = _df_epm[_df_epm["Embalse"] == _foco_nom].iloc[0]
+    _df_esp_plot = _df_epm.copy()
+
+    if _sb_sel in _df_epm["Embalse"].values:
+        _foco_nom = _sb_sel
+        _foco = _df_epm[_df_epm["Embalse"] == _foco_nom].iloc[0]
+    elif (
+        _sb_sel
+        and _sb_sel != "Personalizado"
+        and not df_embalses.empty
+        and "Embalse" in df_embalses.columns
+        and _sb_sel in df_embalses["Embalse"].values
+    ):
+        def _num_seguro(val, default):
+            v = pd.to_numeric(val, errors="coerce")
+            return float(v) if pd.notna(v) else float(default)
+
+        _foco_nom = _sb_sel
+        _fila_sel = df_embalses[df_embalses["Embalse"] == _foco_nom].iloc[0]
+        _alt_s = _num_seguro(_fila_sel.get("Altura Promedio Cota Máx (msnm)", 1500.0), 1500.0)
+        _area_s = _num_seguro(_fila_sel.get("Área Máxima (ha)", 100.0), 100.0)
+        _lat_def = coords_embalses.get(_foco_nom, (6.30, -75.20))[0]
+        _lat_s = _num_seguro(_fila_sel.get("Latitud", _lat_def), _lat_def)
+
+        if _foco_nom in _CLIMA_EXTRA_EPM:
+            _pb_s, _tx_s, _tn_s, _rh_s, _u2_s, _rs_s = _CLIMA_EXTRA_EPM[_foco_nom]
+        else:
+            _tm_s = max(10.0, min(30.0, 29.0 - 0.006 * _alt_s))
+            _pb_s, _tx_s, _tn_s, _rh_s, _u2_s, _rs_s = 2200.0, _tm_s + 4.5, _tm_s - 4.5, 76.0, 2.2, 17.5
+
+        _ed_s, _, _ = _penman_libre_exacto(
+            _alt_s, _lat_s, 45,
+            _tx_s + _dt_x, _tn_s + _dt_n, max(35.0, _rh_s + _drh), _u2_s + _du, _rs_s + _drs
+        )
+        _e_anual_s = _ed_s * 365.0
+        _p_esc_s = _pb_s * _f_lluvia
+        _pct_sin_s = (_e_anual_s / _p_esc_s) * 100.0
+        _pct_con_s = _pct_sin_s * (1.0 - _red_global_epm)
+        _v_evap_anual_s = _e_anual_s * _area_s * 10.0
+        _v_salv_anual_s = _v_evap_anual_s * _red_global_epm
+
+        _foco = {
+            "Embalse": _foco_nom,
+            "E_mm_a": _e_anual_s,
+            "P_mm_a": _p_esc_s,
+            "Pct_Evap_Sin": _pct_sin_s,
+            "Pct_Evap_Con": _pct_con_s,
+            "Pct_Lluvia_Salvada": _pct_sin_s - _pct_con_s,
+            "V_Salv_Anual_m3": _v_salv_anual_s,
+        }
+        # Suma el embalse seleccionado a la gráfica de barras del Frente 1 para compararlo en vivo
+        _df_esp_plot = pd.concat([_df_epm, pd.DataFrame([_foco])], ignore_index=True)
+    else:
+        _foco_nom = "Piedras Blancas"
+        _foco = _pb
 
     # FRENTE 1 (BALANCE DE LLUVIA): ¿DÓNDE VAN CADA 100 LITROS QUE CAEN?
     st.markdown("### 🌧️ Frente 1 (Balance de Lluvia): ¿Dónde van cada 100 litros que caen?")
@@ -414,16 +475,16 @@ with tab_epm:
     with _g2:
         _fig_esp = go.Figure()
         _fig_esp.add_trace(go.Bar(
-            x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Sin"],
+            x=_df_esp_plot["Embalse"], y=_df_esp_plot["Pct_Evap_Sin"],
             name="Sin control (% de lluvia directa)",
             marker_color="#ef4444",
-            text=_df_epm["Pct_Evap_Sin"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
+            text=_df_esp_plot["Pct_Evap_Sin"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
         ))
         _fig_esp.add_trace(go.Bar(
-            x=_df_epm["Embalse"], y=_df_epm["Pct_Evap_Con"],
+            x=_df_esp_plot["Embalse"], y=_df_esp_plot["Pct_Evap_Con"],
             name=f"Con blindaje {_cob_epm}% ({_red_global_epm*100:.0f}% menos evap.)",
             marker_color="#10b981",
-            text=_df_epm["Pct_Evap_Con"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
+            text=_df_esp_plot["Pct_Evap_Con"].apply(lambda v: f"{v:.0f}%"), textposition="outside"
         ))
         _fig_esp.add_hline(y=100, line_dash="dash", line_color="#f59e0b", line_width=2)
         _fig_esp.update_layout(
@@ -438,7 +499,7 @@ with tab_epm:
             ),
             yaxis=dict(
                 title="% de la lluvia directa sobre el espejo",
-                range=[0, max(210, float(_df_epm["Pct_Evap_Sin"].max()) * 1.18)]
+                range=[0, max(210, float(_df_esp_plot["Pct_Evap_Sin"].max()) * 1.18)]
             ),
             margin=dict(t=60, b=125, l=10, r=15),
             legend=dict(
