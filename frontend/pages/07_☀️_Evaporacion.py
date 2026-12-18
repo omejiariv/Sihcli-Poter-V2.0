@@ -414,6 +414,14 @@ with tab_epm:
 
     _total_lluvia_rescatada_cuenca = _delta_rec_sbn + _delta_evap_emb_cuenca
 
+    _v_salv_txt = (
+        f"{_foco['V_Salv_Anual_m3']/1e6:,.2f} Mm³/año"
+        if _foco["V_Salv_Anual_m3"] >= 1e6
+        else f"{_foco['V_Salv_Anual_m3']:,.0f} m³/año"
+    )
+
+    _m1, _m2, _m3, _m4 = st.columns(4)
+
     _m1.metric(
         f"☀️ Evap. Sin Control ({_foco_nom})",
         f"{_foco['Pct_Evap_Sin']:,.0f} % de la lluvia",
