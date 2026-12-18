@@ -321,6 +321,11 @@ with tab_epm:
     _df_epm = pd.DataFrame(_rows_epm)
     _pb = _df_epm[_df_epm["Embalse"] == "Piedras Blancas"].iloc[0]
 
+    # Sincroniza Frente 1 con el embalse elegido en el Sidebar (si pertenece al portafolio EPM)
+    _sb_sel = st.session_state.get("sb_embalse_sel", "Piedras Blancas")
+    _foco_nom = _sb_sel if _sb_sel in _df_epm["Embalse"].values else "Piedras Blancas"
+    _foco = _df_epm[_df_epm["Embalse"] == _foco_nom].iloc[0]
+
     # FRENTE 1 (BALANCE DE LLUVIA): ¿DÓNDE VAN CADA 100 LITROS QUE CAEN?
     st.markdown("### 🌧️ Frente 1 (Balance de Lluvia): ¿Dónde van cada 100 litros que caen?")
 
@@ -330,22 +335,28 @@ with tab_epm:
 
     _delta_rec_sbn = round((_sbn_epm / 40.0) * 8.5, 1)
     _etr_con_pct = max(35.0, _etr_base_pct - (_delta_rec_sbn * 0.55))
-    _pct_rescate_espejo_pb = _pb["Pct_Lluvia_Salvada"]
+    _pct_rescate_espejo_foco = _foco["Pct_Lluvia_Salvada"]
     _delta_evap_emb_cuenca = round(_red_global_epm * 11.5, 1)
     _esc_con_pct = max(5.0, 100.0 - _etr_con_pct - _rec_base_pct - _delta_rec_sbn - _delta_evap_emb_cuenca)
     _total_lluvia_rescatada_cuenca = _delta_rec_sbn + _delta_evap_emb_cuenca
 
+    _v_salv_txt = (
+        f"{_foco['V_Salv_Anual_m3']/1e6:,.2f} Mm³/año"
+        if _foco["V_Salv_Anual_m3"] >= 1e6
+        else f"{_foco['V_Salv_Anual_m3']:,.0f} m³/año"
+    )
+
     _m1, _m2, _m3, _m4 = st.columns(4)
     _m1.metric(
-        "☀️ Evap. Sin Control (Piedras Blancas)",
-        f"{_pb['Pct_Evap_Sin']:,.0f} % de la lluvia",
-        f"{_pb['E_mm_a']:,.0f} mm/a vs {_pb['P_mm_a']:,.0f} mm/a de lluvia",
+        f"☀️ Evap. Sin Control ({_foco_nom})",
+        f"{_foco['Pct_Evap_Sin']:,.0f} % de la lluvia",
+        f"{_foco['E_mm_a']:,.0f} mm/a vs {_foco['P_mm_a']:,.0f} mm/a de lluvia",
         delta_color="inverse"
     )
     _m2.metric(
         "🛡️ Rescatado en Espejo (Anti-Evap.)",
-        f"+{_pct_rescate_espejo_pb:,.1f} % de la lluvia",
-        f"{_pb['V_Salv_Anual_m3']:,.0f} m³/año salvados en PB",
+        f"+{_pct_rescate_espejo_foco:,.1f} % de la lluvia",
+        f"{_v_salv_txt} salvados en {_foco_nom}",
         delta_color="normal"
     )
     _m3.metric(
@@ -973,7 +984,7 @@ with tab4:
         with st.expander("⚙️ Geometría y Batimetría (CAV)", expanded=True):
             if not df_embalses.empty and 'Embalse' in df_embalses.columns:
                 lista_embalses = ["Personalizado"] + df_embalses['Embalse'].dropna().tolist()
-                embalse_sel = st.selectbox("🌊 Seleccionar Embalse", lista_embalses)
+                embalse_sel = st.selectbox("🌊 Seleccionar Embalse", lista_embalses, key="sb_embalse_sel")
                 if embalse_sel != "Personalizado":
                     fila = df_embalses[df_embalses['Embalse'] == embalse_sel].iloc[0]
                     def_alt = float(fila.get('Altura Promedio Cota Máx (msnm)', 2150.0))
