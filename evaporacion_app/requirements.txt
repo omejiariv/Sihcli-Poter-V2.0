@@ -1,0 +1,9 @@
+streamlit
+pyeto
+plotly
+pandas
+numpy
+folium
+requests
+pydataxm
+Pillow
