@@ -895,3 +895,252 @@ def render_tab_morfometria_fractal(
             key="fractal_dl_json",
             width="stretch",
         )
+
+    # ==========================================================================
+    # BLOQUE 5: REGISTRO GEOLOCALIZADO Y CATÁLOGO EN SUPABASE POSTGIS
+    # ==========================================================================
+    _render_bloque_supabase_postgis(
+        resultado=res,
+        image_bytes=image_bytes,
+        img_hash=img_hash,
+        nombre_muestra=nombre_muestra,
+        nombre_territorio=nombre_territorio,
+        zona_vida_dominante=zona_vida_dominante,
+        lectura_ia=lectura_guardada,
+    )
+
+
+# ==============================================================================
+# 5. REGISTRO GEOLOCALIZADO Y CATÁLOGO EN SUPABASE POSTGIS
+# ==============================================================================
+def _render_bloque_supabase_postgis(
+    resultado: Dict[str, Any],
+    image_bytes: bytes,
+    img_hash: str,
+    nombre_muestra: str,
+    nombre_territorio: str,
+    zona_vida_dominante: str,
+    lectura_ia: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Renderiza el formulario de guardado PostGIS (con EXIF GPS) y el mapa catálogo."""
+    from modules.fractal_db import (
+        eliminar_ficha_fractal_postgis,
+        extraer_gps_exif,
+        guardar_ficha_fractal_postgis,
+        listar_fichas_fractales_postgis,
+        obtener_centroide_territorio,
+        obtener_ddl_sql_postgis,
+    )
+
+    st.divider()
+    st.markdown("### 5. Registro Geolocalizado en Supabase PostGIS")
+
+    gps_exif = extraer_gps_exif(image_bytes)
+    lat_cent, lon_cent = obtener_centroide_territorio(st.session_state.get("aleph_poligono"))
+
+    if gps_exif["encontrado"]:
+        lat_init = float(gps_exif["lat"])
+        lon_init = float(gps_exif["lon"])
+        alt_init = float(gps_exif["altitud_msnm"]) if gps_exif["altitud_msnm"] is not None else 0.0
+        origen_def = "EXIF_GPS"
+        st.success(
+            f"📍 **GPS detectado en la fotografía (EXIF):** Lat `{lat_init:.6f}`, Lon `{lon_init:.6f}`"
+            + (f", Alt `{alt_init:.1f} m`" if alt_init > 0 else "")
+        )
+    else:
+        lat_init = float(lat_cent)
+        lon_init = float(lon_cent)
+        alt_init = 0.0
+        origen_def = "Centroide_Territorio"
+        st.caption(
+            f"La imagen no incluye coordenadas EXIF GPS. Se precargó el centroide de **{nombre_territorio}** "
+            f"(`{lat_init:.5f}, {lon_init:.5f}`); puedes ajustar latitud y longitud manualmente."
+        )
+
+    tax_sugerida = ""
+    if lectura_ia:
+        t_ia = str(lectura_ia.get("identificacion_visual", {}).get("taxonomia_tentativa", "")).strip()
+        if t_ia and "no concluyente" not in t_ia.lower() and "requiere capa" not in t_ia.lower():
+            tax_sugerida = t_ia
+
+    with st.form(key=f"form_guardar_postgis_{img_hash}", clear_on_submit=False):
+        f1, f2, f3 = st.columns([1.4, 1.0, 1.0])
+        especie_lbl = f1.text_input(
+            "Especie o etiqueta de campo:",
+            value=tax_sugerida or os.path.splitext(nombre_muestra)[0],
+            placeholder="Ej. Quercus humboldtii (Roble andino)",
+        )
+        lat_in = f2.number_input("Latitud (WGS84):", value=lat_init, format="%.6f", step=0.0005)
+        lon_in = f3.number_input("Longitud (WGS84):", value=lon_init, format="%.6f", step=0.0005)
+
+        f4, f5, f6 = st.columns([0.9, 1.1, 1.8])
+        alt_in = f4.number_input("Altitud (m.s.n.m., 0=N/D):", min_value=0.0, max_value=6000.0, value=alt_init, step=10.0)
+        observador_in = f5.text_input("Observador / Equipo:", value="", placeholder="Ej. CuencaVerde / PIRAGUA")
+        notas_in = f6.text_input("Notas de campo:", value="", placeholder="Ej. Borde de quebrada, dosel sano")
+
+        enviar_pg = st.form_submit_button(
+            "💾 Guardar ficha geolocalizada en Supabase PostGIS",
+            type="primary",
+            width="stretch",
+        )
+
+    if enviar_pg:
+        origen_final = (
+            origen_def
+            if (abs(lat_in - lat_init) < 1e-5 and abs(lon_in - lon_init) < 1e-5)
+            else "Manual"
+        )
+        nivel_escala = str(st.session_state.get("aleph_escala", ""))
+        with st.spinner("Guardando registro espacial en Supabase PostGIS..."):
+            ok, msg, _ = guardar_ficha_fractal_postgis(
+                resultado=resultado,
+                nombre_muestra=nombre_muestra,
+                territorio=nombre_territorio,
+                nivel_escala=nivel_escala,
+                zona_vida=zona_vida_dominante,
+                latitud=lat_in,
+                longitud=lon_in,
+                altitud_msnm=alt_in if alt_in > 0 else None,
+                origen_coordenadas=origen_final,
+                especie_o_etiqueta=especie_lbl,
+                observador=observador_in,
+                notas_campo=notas_in,
+                lectura_ia=lectura_ia,
+            )
+        if ok:
+            st.success(f"✅ {msg}")
+        else:
+            st.error(msg)
+            with st.expander("📋 Script SQL DDL para ejecutar en Supabase SQL Editor"):
+                st.code(obtener_ddl_sql_postgis("extensions"), language="sql")
+
+    # --- Catálogo territorial de fichas guardadas ---
+    with st.expander("🗺️ Catálogo Georreferenciado de Fichas Fractales (Supabase PostGIS)", expanded=False):
+        c_cat1, c_cat2 = st.columns([2, 1])
+        with c_cat1:
+            alcance = st.radio(
+                "Alcance de consulta:",
+                [f"Solo {nombre_territorio}", "Todos los territorios"],
+                horizontal=True,
+                key="fractal_cat_alcance",
+            )
+        with c_cat2:
+            st.button("🔄 Actualizar catálogo", key="fractal_cat_refresh", width="stretch")
+
+        filtro_terr = nombre_territorio if alcance.startswith("Solo ") else None
+        df_cat, err_cat = listar_fichas_fractales_postgis(territorio=filtro_terr, limite=200)
+
+        if err_cat:
+            st.warning(f"No fue posible consultar el catálogo en Supabase: {err_cat}")
+        elif df_cat.empty:
+            st.info("Aún no hay fichas fractales registradas para este filtro. Guarda la primera arriba.")
+        else:
+            m_c1, m_c2, m_c3, m_c4 = st.columns(4)
+            m_c1.metric("Fichas guardadas", f"{len(df_cat):,}")
+            d_prom = df_cat["dimension_fractal_2d"].dropna().mean()
+            m_c2.metric("D₂D promedio", f"{d_prom:.3f}" if not np.isnan(d_prom) else "N/D")
+            p_prom = df_cat["porosidad_optica_pct"].dropna().mean()
+            m_c3.metric("Porosidad promedio", f"{p_prom:.1f}%" if not np.isnan(p_prom) else "N/D")
+            dv_prom = df_cat["razon_davinci_mediana"].dropna().mean()
+            m_c4.metric("Da Vinci (ρ) promedio", f"{dv_prom:.2f}" if not np.isnan(dv_prom) else "N/D")
+
+            df_map = df_cat.dropna(subset=["latitud", "longitud"]).copy()
+            if not df_map.empty:
+                df_map["etiqueta_mapa"] = (
+                    df_map["especie_o_etiqueta"].fillna(df_map["nombre_muestra"]).astype(str)
+                    + " | D₂D="
+                    + df_map["dimension_fractal_2d"].round(3).astype(str)
+                    + " | Poros="
+                    + df_map["porosidad_optica_pct"].round(1).astype(str)
+                    + "%"
+                )
+                c_lat_m = float(df_map["latitud"].mean())
+                c_lon_m = float(df_map["longitud"].mean())
+
+                if hasattr(go, "Scattermap"):
+                    fig_m = go.Figure(
+                        go.Scattermap(
+                            lat=df_map["latitud"],
+                            lon=df_map["longitud"],
+                            mode="markers",
+                            marker=dict(
+                                size=12,
+                                color=df_map["dimension_fractal_2d"].fillna(1.5),
+                                colorscale="Viridis",
+                                showscale=True,
+                                colorbar=dict(title="D₂D"),
+                            ),
+                            text=df_map["etiqueta_mapa"],
+                            hoverinfo="text",
+                        )
+                    )
+                    fig_m.update_layout(
+                        map=dict(style="open-street-map", center=dict(lat=c_lat_m, lon=c_lon_m), zoom=10),
+                        height=360,
+                        margin=dict(l=0, r=0, t=10, b=0),
+                    )
+                else:
+                    fig_m = go.Figure(
+                        go.Scattermapbox(
+                            lat=df_map["latitud"],
+                            lon=df_map["longitud"],
+                            mode="markers",
+                            marker=dict(
+                                size=12,
+                                color=df_map["dimension_fractal_2d"].fillna(1.5),
+                                colorscale="Viridis",
+                                showscale=True,
+                                colorbar=dict(title="D₂D"),
+                            ),
+                            text=df_map["etiqueta_mapa"],
+                            hoverinfo="text",
+                        )
+                    )
+                    fig_m.update_layout(
+                        mapbox=dict(style="open-street-map", center=dict(lat=c_lat_m, lon=c_lon_m), zoom=10),
+                        height=360,
+                        margin=dict(l=0, r=0, t=10, b=0),
+                    )
+                st.plotly_chart(fig_m, width="stretch")
+
+            cols_vista = [
+                c
+                for c in [
+                    "id",
+                    "creado_en",
+                    "territorio",
+                    "especie_o_etiqueta",
+                    "dimension_fractal_2d",
+                    "r2_ajuste",
+                    "porosidad_optica_pct",
+                    "orden_strahler_max",
+                    "razon_davinci_mediana",
+                    "lai_proxy_estimado",
+                    "taxonomia_tentativa",
+                    "latitud",
+                    "longitud",
+                    "observador",
+                ]
+                if c in df_cat.columns
+            ]
+            st.dataframe(df_cat[cols_vista], width="stretch", hide_index=True)
+
+            c_dl, c_del = st.columns([1.5, 1.5], vertical_alignment="bottom")
+            with c_dl:
+                st.download_button(
+                    "📥 Exportar catálogo PostGIS (CSV)",
+                    data=df_cat.to_csv(index=False).encode("utf-8"),
+                    file_name="catalogo_fichas_fractales_postgis.csv",
+                    mime="text/csv",
+                    key="fractal_cat_csv",
+                    width="stretch",
+                )
+            with c_del:
+                ids_disp = df_cat["id"].tolist()
+                id_sel = st.selectbox("Eliminar registro de prueba (ID):", options=ids_disp, key="fractal_del_id")
+                if st.button("🗑️ Eliminar ficha seleccionada", key="fractal_btn_del", width="stretch"):
+                    ok_d, msg_d = eliminar_ficha_fractal_postgis(int(id_sel))
+                    if ok_d:
+                        st.success(msg_d)
+                    else:
+                        st.error(msg_d)
