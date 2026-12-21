@@ -116,29 +116,22 @@ def _esc(texto: Any) -> str:
     return html.escape(str(texto if texto is not None else ""))
 
 
-def _tarjeta_html(titulo: str, subtitulo: str, cuerpo: str, acento: str = "#1f7a5c") -> str:
-    return f"""
-    <div style="
-        border: 1px solid #e2e8f0;
-        border-left: 4px solid {acento};
-        border-radius: 8px;
-        padding: 14px 16px;
-        background-color: #ffffff;
-        margin-bottom: 12px;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-    ">
-        <div style="font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; color: {acento}; font-weight: 700;">
-            {_esc(titulo)}
-        </div>
-        <div style="font-size: 1.00rem; font-weight: 600; color: #0f172a; margin: 3px 0 8px 0;">
-            {_esc(subtitulo)}
-        </div>
-        <div style="font-size: 0.90rem; color: #334155; line-height: 1.5;">
-            {_esc(cuerpo)}
-        </div>
-    </div>
-    """
-
+def _tarjeta_html(titulo: str, subtitulo: str, cuerpo: str = "", acento: str = "#1f7a5c") -> str:
+    cuerpo_html = (
+        f'<div style="font-size:0.90rem;color:#334155;line-height:1.5;margin-top:6px;">{_esc(cuerpo)}</div>'
+        if str(cuerpo or "").strip()
+        else ""
+    )
+    return (
+        f'<div style="border:1px solid #e2e8f0;border-left:4px solid {acento};border-radius:8px;'
+        f'padding:12px 15px;background-color:#ffffff;margin-bottom:10px;'
+        f'box-shadow:0 1px 3px rgba(15,23,42,0.05);">'
+        f'<div style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.04em;color:{acento};font-weight:700;">'
+        f'{_esc(titulo)}</div>'
+        f'<div style="font-size:0.98rem;font-weight:600;color:#0f172a;margin-top:3px;">'
+        f'{_esc(subtitulo)}</div>'
+        f'{cuerpo_html}</div>'
+    )
 
 # ==============================================================================
 # 2. GENERADOR DE FICHA EJECUTIVA AUTOCONTENIDA (HTML IMPRIMIBLE A PDF)
@@ -361,10 +354,11 @@ def _render_tarjetas_biomimesis_ia(lectura_ia: Dict[str, Any]) -> None:
     )
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Estructura", ident["tipo_estructura"].replace("_", " ").capitalize())
-    c2.metric("Arquitectura de copa", ident["arquitectura_copa"])
-    c3.metric("Grupo funcional", ident["posible_grupo_funcional"])
-    c4.metric("Taxonomía tentativa", ident["taxonomia_tentativa"])
+    c1.markdown(_tarjeta_html("Estructura", ident["tipo_estructura"].replace("_", " ").capitalize(), "", "#0f766e"), unsafe_allow_html=True)
+    c2.markdown(_tarjeta_html("Arquitectura de copa", ident["arquitectura_copa"], "", "#0f766e"), unsafe_allow_html=True)
+    c3.markdown(_tarjeta_html("Grupo funcional", ident["posible_grupo_funcional"], "", "#0f766e"), unsafe_allow_html=True)
+    c4.markdown(_tarjeta_html("Taxonomía tentativa", ident["taxonomia_tentativa"], "", "#0f766e"), unsafe_allow_html=True)
+
 
     rasgos = lectura_ia.get("rasgos_botanicos_observados", [])
     if rasgos:
@@ -588,23 +582,25 @@ def render_tab_morfometria_fractal(
     diag = res["diagnostico"]
     puente = res["puente_ecohidrologico"]
 
-    # --- Comparativa visual Original vs Esqueleto ---
-    col_i1, col_i2 = st.columns(2)
-    with col_i1:
-        st.image(
-            res["arr_rgb"],
-            caption=f"Original ({m['dimensiones_px'][0]}×{m['dimensiones_px'][1]} px)",
-            use_container_width=True,
-        )
-    with col_i2:
-        st.image(
-            res["overlay"],
-            caption=(
-                f"Esqueleto medial (cian) y {m['nodos_bifurcacion']} bifurcaciones (ámbar) · "
-                f"Cobertura máscara: {m['cobertura_mascara_pct']}%"
-            ),
-            use_container_width=True,
-        )
+    # --- Comparativa visual Original vs Esqueleto (tamaño compacto y estable ante cualquier zoom) ---
+    b64_orig = _array_a_base64_png(res["arr_rgb"])
+    b64_over = _array_a_base64_png(res["overlay"])
+    cap_orig = f"Original ({m['dimensiones_px'][0]}×{m['dimensiones_px'][1]} px)"
+    cap_over = (
+        f"Esqueleto medial (cian) y {m['nodos_bifurcacion']} bifurcaciones (ámbar) · "
+        f"Cobertura máscara: {m['cobertura_mascara_pct']}%"
+    )
+    st.markdown(
+        f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;max-width:780px;margin:6px auto 14px auto;">'
+        f'<div style="border:1px solid #e2e8f0;border-radius:8px;padding:8px;background:#f8fafc;text-align:center;">'
+        f'<img src="data:image/png;base64,{b64_orig}" style="height:260px;max-width:100%;width:auto;object-fit:contain;border-radius:4px;" />'
+        f'<div style="font-size:0.78rem;color:#475569;margin-top:6px;">{_esc(cap_orig)}</div></div>'
+        f'<div style="border:1px solid #e2e8f0;border-radius:8px;padding:8px;background:#f8fafc;text-align:center;">'
+        f'<img src="data:image/png;base64,{b64_over}" style="height:260px;max-width:100%;width:auto;object-fit:contain;border-radius:4px;" />'
+        f'<div style="font-size:0.78rem;color:#475569;margin-top:6px;">{_esc(cap_over)}</div></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
 
     if diag["alertas_calidad"]:
         st.warning(

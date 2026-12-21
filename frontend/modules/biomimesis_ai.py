@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from PIL import Image
 
 
-MODELO_DEFAULT = "gemini-2.5-flash"
+MODELO_DEFAULT = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # ==============================================================================
 # 1. ESQUEMA JSON ESTRICTO (COMPATIBLE CON google-genai response_schema)
@@ -451,7 +451,8 @@ def ejecutar_lectura_biomimetica(
     permitir_respaldo_local: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
-    Ejecuta el análisis híbrido (fotografía + métricas exactas de fractal_engine).
+    Ejecuta el análisis híbrido (fotografía + métricas exactas de fractal_engine)
+    con reintentos automáticos ante picos temporales (503 / 429).
     Retorna (resultado_normalizado, metadata_ejecucion).
     """
     disp = verificar_disponibilidad_ia(api_key)
@@ -477,6 +478,7 @@ def ejecutar_lectura_biomimetica(
             )
         raise RuntimeError(disp["detalle"])
 
+    import time
     from google import genai
     from google.genai import types
 
@@ -490,31 +492,51 @@ def ejecutar_lectura_biomimetica(
 
     texto_json = ""
     esquema_estricto_usado = True
+    intentos_realizados = 0
+
+    def _es_error_transitorio(err: Exception) -> bool:
+        msg = str(err).upper()
+        return any(
+            tok in msg
+            for tok in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "HIGH DEMAND", "OVERLOADED")
+        )
 
     try:
-        try:
-            response = client.models.generate_content(
-                model=modelo,
-                contents=[parte_imagen, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=SCHEMA_BIOMIMESIS,
-                    temperature=0.2,
-                ),
-            )
-            texto_json = response.text or ""
-        except Exception:
-            # Reintento compatible si una versión del SDK/modelo rechaza algún campo de schema
-            esquema_estricto_usado = False
-            response = client.models.generate_content(
-                model=modelo,
-                contents=[parte_imagen, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            texto_json = response.text or ""
+        for intento in range(3):
+            intentos_realizados = intento + 1
+            try:
+                try:
+                    response = client.models.generate_content(
+                        model=modelo,
+                        contents=[parte_imagen, prompt],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=SCHEMA_BIOMIMESIS,
+                            temperature=0.2,
+                        ),
+                    )
+                    texto_json = response.text or ""
+                except Exception as err_schema:
+                    # Si es saturación temporal del servidor, reintenta manteniendo el esquema estricto
+                    if _es_error_transitorio(err_schema):
+                        raise
+                    # Reintento compatible si una versión del SDK/modelo rechaza algún campo de schema
+                    esquema_estricto_usado = False
+                    response = client.models.generate_content(
+                        model=modelo,
+                        contents=[parte_imagen, prompt],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.2,
+                        ),
+                    )
+                    texto_json = response.text or ""
+                break
+            except Exception as err_try:
+                if intento < 2 and _es_error_transitorio(err_try):
+                    time.sleep(1.5 * (intento + 1))
+                    continue
+                raise
 
         texto_limpio = texto_json.strip()
         if texto_limpio.startswith("```"):
@@ -530,6 +552,7 @@ def ejecutar_lectura_biomimetica(
             "exito_ia": True,
             "modelo": modelo,
             "esquema_estricto": esquema_estricto_usado,
+            "intentos": intentos_realizados,
             "bytes_enviados": len(img_jpeg),
             "estado": "ok",
             "mensaje": "Lectura botánica multimodal completada.",
@@ -540,6 +563,7 @@ def ejecutar_lectura_biomimetica(
         meta_err = {
             "exito_ia": False,
             "modelo": modelo,
+            "intentos": intentos_realizados,
             "estado": "error_api",
             "mensaje": err_msg,
         }
@@ -551,7 +575,6 @@ def ejecutar_lectura_biomimetica(
                 meta_err,
             )
         raise RuntimeError(err_msg) from exc
-
 
 # ==============================================================================
 # 5. AUTODIAGNÓSTICO INTEGRADO (PASO 1 + PASO 2)
