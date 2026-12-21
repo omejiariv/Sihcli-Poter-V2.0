@@ -1952,3 +1952,452 @@ elif pilar_activo == PILAR_ECOHIDRO:
 
         with st.expander("🪵 1. & 2. Arquitectura del Árbol y Microingeniería Foliar", expanded=False):
             col_anat, col_hoja, col_graf = st.columns([1.2, 1.2, 2])
+            with col_anat:
+                st.markdown("#### 🪵 1. Arquitectura del Árbol")
+                dbh_cm = st.slider("Diámetro del Tronco (DAP en cm):", 5.0, 150.0, 30.0, 1.0)
+                area_dosel_m2 = st.slider("Área del Dosel (Proyección al Suelo en m²):", 1.0, 150.0, 25.0, 1.0)
+
+                if usar_puente_ptap and bridge_ptap:
+                    iteraciones_ramas = int(bridge_ptap["iteraciones_ramas_sugeridas"])
+                    angulo_ramas = str(bridge_ptap["angulo_ramas_label"])
+                    st.info(
+                        f"📐 **Desde fotografía real:** Complejidad **{iteraciones_ramas}** · "
+                        f"Ángulo **{angulo_ramas}**."
+                    )
+                else:
+                    iteraciones_ramas = st.slider(
+                        "Nivel de Ramificación (Complejidad Fractal):",
+                        2,
+                        15,
+                        7,
+                        help="A mayor nivel, mayor superficie leñosa y foliar desplegada.",
+                    )
+                    angulo_ramas = st.select_slider(
+                        "Ángulo de Ramificación:",
+                        options=[
+                            "Agudo (30° - Forma V)",
+                            "Medio (60° - Copa Redonda)",
+                            "Horizontal (90°)",
+                            "Llorón (120° - Hacia abajo)",
+                        ],
+                        value="Medio (60° - Copa Redonda)",
+                    )
+
+            with col_hoja:
+                st.markdown("#### 🍃 2. Microingeniería Foliar")
+                tamano_hoja = st.select_slider(
+                    "Área Foliar (Tamaño):",
+                    options=["Micrófila (< 5 cm²)", "Mesófila (5 - 50 cm²)", "Macrófila (> 50 cm²)"],
+                    value="Mesófila (5 - 50 cm²)",
+                )
+                textura = st.radio(
+                    "Textura de la Epidermis:",
+                    ["Lisa / Cerosa (Repele agua)", "Normal", "Pubescente (Pelos microscópicos)"],
+                    index=1,
+                )
+                forma = st.radio(
+                    "Morfología de la Hoja:",
+                    ["Plana", "Cóncava (Forma de copa)", "Acuminada (Punta de goteo larga)"],
+                    index=0,
+                )
+
+                if st.toggle("👁️ Ver Herbario Botánico"):
+                    st.markdown("""<style>.botanical-tooltip { position: relative; display: inline-block; text-align: center; margin-bottom: 20px; cursor: help; } .botanical-tooltip img { border-radius: 5px; box-shadow: 2px 2px 8px rgba(0,0,0,0.2); transition: transform 0.3s ease; max-width: 100%; height: auto; } .botanical-tooltip:hover img { transform: scale(1.02); } .botanical-tooltip .tooltiptext { visibility: hidden; width: 280px; background-color: #fdfaf2; color: #2c3e50; text-align: left; border: 1px solid #d3c0a3; border-radius: 5px; padding: 15px; position: absolute; z-index: 10; top: 105%; left: 50%; margin-left: -140px; opacity: 0; transition: opacity 0.4s; font-size: 0.85em; font-family: 'Georgia', serif; box-shadow: 4px 4px 12px rgba(0,0,0,0.3); line-height: 1.4; pointer-events: none; } .botanical-tooltip .tooltiptext::after { content: ""; position: absolute; bottom: 100%; left: 50%; margin-left: -8px; border-width: 8px; border-style: solid; border-color: transparent transparent #fdfaf2 transparent; } .botanical-tooltip:hover .tooltiptext { visibility: visible; opacity: 1; } .tit-botanico { font-weight: bold; font-size: 1.1em; color: #5d4037; border-bottom: 1px solid #d3c0a3; padding-bottom: 5px; margin-bottom: 8px;}</style>""", unsafe_allow_html=True)
+                    url_base = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/imagenes/"
+
+                    st.markdown("#### A. Textura de la Epidermis")
+                    c_h1, c_h2, c_h3 = st.columns(3)
+                    with c_h1:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Epidermis%20Lisa%20y%20Cerosa.png" target="_blank"><img src="{url_base}Epidermis%20Lisa%20y%20Cerosa.png"></a><div class="tooltiptext"><div class="tit-botanico">I. Lisa / Cerosa</div>Las gotas (B) mantienen una forma esférica perfecta ilustrando la tensión superficial en acción.</div></div>""", unsafe_allow_html=True)
+                    with c_h2:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Epidermis%20Normal.png" target="_blank"><img src="{url_base}Epidermis%20Normal.png"></a><div class="tooltiptext"><div class="tit-botanico">II. Epidermis Normal</div>Sin capa de cera gruesa. Una ligera llovizna (A) forma gotas irregulares que tienden a extenderse.</div></div>""", unsafe_allow_html=True)
+                    with c_h3:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Epidermis%20Pubescente.png" target="_blank"><img src="{url_base}Epidermis%20Pubescente.png"></a><div class="tooltiptext"><div class="tit-botanico">III. Epidermis Pubescente</div>Epidermis aterciopelada detallando tricomas glandulares, donde la gota (B) es retenida por aire atrapado.</div></div>""", unsafe_allow_html=True)
+
+                    st.markdown("#### B. Morfología de la Hoja")
+                    c_h4, c_h5, c_h6 = st.columns(3)
+                    with c_h4:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Morfologia%20Plana.png" target="_blank"><img src="{url_base}Morfologia%20Plana.png"></a><div class="tooltiptext"><div class="tit-botanico">IV. Morfología Plana</div>El agua (A) se extiende de manera uniforme, eficiente para maximizar la luz solar en regiones menos húmedas.</div></div>""", unsafe_allow_html=True)
+                    with c_h5:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Morfologia%20Concava.png" target="_blank"><img src="{url_base}Morfologia%20Concava.png"></a><div class="tooltiptext"><div class="tit-botanico">V. Morfología Cóncava</div>El agua (A) es recolectada hacia el centro. Ideal para canalizar agua hacia el tallo (Efecto Embudo).</div></div>""", unsafe_allow_html=True)
+                    with c_h6:
+                        st.markdown(f"""<div class="botanical-tooltip"><a href="{url_base}Morfologia%20Acuminada.png" target="_blank"><img src="{url_base}Morfologia%20Acuminada.png"></a><div class="tooltiptext"><div class="tit-botanico">VI. Morfología Acuminada</div>Extremo apical detallado (Acumen). Permite un rápido drenaje y reduce el tamaño de la gota de goteo.</div></div>""", unsafe_allow_html=True)
+
+            area_foliar_base_m2 = 0.15 * (dbh_cm ** 2.1)
+            area_foliar_m2 = area_foliar_base_m2 * (1 + (iteraciones_ramas * 0.08))
+            area_tronco_ramas_m2 = (math.pi * (dbh_cm / 100.0) * 6.0) * (1.18 ** iteraciones_ramas)
+            factor_area_superficial = area_foliar_m2 / area_dosel_m2 if area_dosel_m2 > 0 else 0
+
+            sl_base = 0.20
+            mod_tex = 0.7 if "Lisa" in textura else 1.6 if "Pubescente" in textura else 1.0
+            mod_for = 1.4 if "Cóncava" in forma else 0.8 if "Acuminada" in forma else 1.0
+            mod_tam = 0.85 if "Micrófila" in tamano_hoja else 1.25 if "Macrófila" in tamano_hoja else 1.0
+
+            sl_efectivo = sl_base * mod_tex * mod_for * mod_tam
+            volumen_retenido_litros = area_foliar_m2 * sl_efectivo
+
+            stemflow_pct = (
+                12.0 if "Agudo" in angulo_ramas
+                else 5.0 if "Medio" in angulo_ramas
+                else 1.0 if "Horizontal" in angulo_ramas
+                else 0.1
+            )
+            retencion_pct = min(25.0 * (sl_efectivo / 0.20), 45.0)
+            throughfall_pct = 100.0 - retencion_pct - stemflow_pct
+
+            with col_graf:
+                st.markdown("#### 📐 Biometría Estructural")
+                c_bio1, c_bio2 = st.columns(2)
+                c_bio1.metric("Área Foliar Total", f"{area_foliar_m2:,.1f} m²", "Súper-superficie de captura")
+                c_bio2.metric("Área Leñosa (Tronco/Ramas)", f"{area_tronco_ramas_m2:,.1f} m²", "Estructura de soporte")
+
+                c_bio3, c_bio4 = st.columns(2)
+                c_bio3.metric("Factor Área Superficial", f"{factor_area_superficial:.1f}", "m² hoja / m² suelo (LAI local)")
+                c_bio4.metric("Capacidad de Retención", f"{volumen_retenido_litros:,.1f} L", "Agua secuestrada", delta_color="normal")
+
+                st.markdown("---")
+                fig_p = go.Figure(
+                    go.Pie(
+                        labels=["Agua Retenida (Dosel)", "Escurrimiento Tronco (Stemflow)", "Agua al Suelo (Throughfall)"],
+                        values=[retencion_pct, stemflow_pct, throughfall_pct],
+                        hole=0.4,
+                        marker_colors=["#2ecc71", "#8e44ad", "#3498db"],
+                        textinfo="percent",
+                        insidetextorientation='radial',
+                    )
+                )
+                fig_p.update_layout(
+                    title="Distribución del Destino de la Lluvia",
+                    showlegend=True,
+                    legend=dict(orientation="h", yanchor="bottom", y=-0.3, xanchor="center", x=0.5),
+                    height=320,
+                    margin=dict(t=30, b=80, l=10, r=10),
+                )
+                st.plotly_chart(fig_p, width="stretch")
+
+        with st.expander("🌧️ 3. Balística de la Gota y Control de Erosión", expanded=False):
+            col_gota1, col_gota2 = st.columns(2)
+            with col_gota1:
+                diametro_lluvia = st.slider("Diámetro gota lluvia (mm):", 1.0, 6.0, 3.0, 0.2)
+                altura_dosel = st.slider("Altura de caída (m):", 1.0, 20.0, 5.0, 0.5)
+            with col_gota2:
+                base_goteo = 4.5 if "Macrófila" in tamano_hoja else 2.5 if "Micrófila" in tamano_hoja else 3.5
+                if "Acuminada" in forma:
+                    diametro_goteo = base_goteo * 0.6
+                    st.success(f"💧 **Punta de goteo activa:** Corta la tensión superficial ({diametro_goteo:.1f} mm).")
+                elif "Cóncava" in forma:
+                    diametro_goteo = base_goteo * 1.4
+                    st.warning(f"⚠️ **Efecto copa:** 'Súper gotas' gigantes ({diametro_goteo:.1f} mm).")
+                else:
+                    diametro_goteo = base_goteo
+                    st.info(f"💧 **Hoja plana:** Gota de tamaño íntegro ({diametro_goteo:.1f} mm).")
+
+            vt_lluvia = 9.65 - 10.3 * math.exp(-0.6 * diametro_lluvia)
+            vt_goteo_max = 9.65 - 10.3 * math.exp(-0.6 * diametro_goteo)
+            vel_goteo_h = vt_goteo_max * math.sqrt(1 - math.exp(-2 * 9.81 * altura_dosel / (vt_goteo_max**2)))
+            masa_l_kg = (4 / 3) * math.pi * ((diametro_lluvia / 2000) ** 3) * 1000
+            masa_g_kg = (4 / 3) * math.pi * ((diametro_goteo / 2000) ** 3) * 1000
+            ek_l_uj = (0.5 * masa_l_kg * (vt_lluvia**2)) * 1e6
+            ek_g_uj = (0.5 * masa_g_kg * (vel_goteo_h**2)) * 1e6
+            red_ek = 100 - (ek_g_uj / ek_l_uj * 100) if ek_l_uj > 0 else 0
+
+            c_b1, c_b2, c_b3 = st.columns(3)
+            c_b1.metric("Impacto Directo", f"{vt_lluvia:.1f} m/s", f"{ek_l_uj:.1f} μJ")
+            c_b2.metric("Gota Filtrada", f"{vel_goteo_h:.1f} m/s", f"{ek_g_uj:.1f} μJ")
+            if red_ek > 0:
+                c_b3.metric("Protección", f"-{red_ek:.1f}%", "Energía disipada", delta_color="normal")
+            else:
+                c_b3.metric("Riesgo", f"+{abs(red_ek):.1f}%", "Impacto aumentado", delta_color="inverse")
+
+        with st.expander("🟤 4. Erosividad y Desprendimiento de Suelo (Splash Detachment)", expanded=False):
+            st.markdown("##### ⛈️ Tormenta de Diseño (Nexo Estadístico)")
+            ppt_100a_memoria = float(st.session_state.get('aleph_ppt_100a', 120.0))
+            if 'aleph_ppt_100a' in st.session_state:
+                st.success(f"🧠 **Gumbel Sincronizado:** Extremo Tr=100 años es de **{ppt_100a_memoria:.1f} mm**.")
+
+            es_mensual = st.checkbox(
+                "🔄 El valor sincronizado es Mensual (Desagregar a 24h)",
+                value=ppt_100a_memoria > 300,
+                key="bio_desagregar",
+            )
+            p_24h_sugerida = ppt_100a_memoria * 0.30 if es_mensual else ppt_100a_memoria
+
+            c_s1, c_s2 = st.columns([1, 1.5])
+            with c_s1:
+                vol_t_mm = st.number_input("🌧️ Precipitación de Diseño (24h) [mm]:", min_value=10.0, value=float(p_24h_sugerida), step=5.0)
+                dur_h = st.slider("⏱️ Duración de la Tormenta / Tc (h):", 0.5, 24.0, 1.0, step=0.5)
+                tipo_s = st.selectbox(
+                    "Erodabilidad (Factor K):",
+                    ["Arena Fina (Alta - K=0.06)", "Franco-Limoso (Media - K=0.03)", "Arcilloso (Baja - K=0.01)"],
+                    index=1,
+                )
+                k_f = 0.06 if "Alta" in tipo_s else 0.03 if "Media" in tipo_s else 0.01
+
+            int_mm_h = (vol_t_mm / 24.0) * ((24.0 / dur_h) ** 0.65) if dur_h > 0 else 0
+            v_g_n = (4 / 3) * math.pi * ((diametro_lluvia / 2) ** 3)
+            v_g_a = (4 / 3) * math.pi * ((diametro_goteo / 2) ** 3)
+            n_g_n = (vol_t_mm * 1_000_000) / v_g_n if v_g_n > 0 else 0
+            n_g_a = (vol_t_mm * 1_000_000) / v_g_a if v_g_a > 0 else 0
+
+            ke_t_n, ke_t_a = (n_g_n * (ek_l_uj / 1e6)), (n_g_a * (ek_g_uj / 1e6))
+            suelo_p_n_kg, suelo_p_a_kg = k_f * ke_t_n, k_f * ke_t_a
+            st.session_state['memoria_suelo_arrancado'] = suelo_p_a_kg
+
+            with c_s2:
+                c_e1, c_e2, c_e3 = st.columns(3)
+                c_e1.metric("Intensidad (IDF)", f"{int_mm_h:.1f} mm/h")
+                c_e2.metric("Energía (Abierto)", f"{ke_t_n/1000:,.1f} kJ/m²")
+                c_e3.metric("Energía (Dosel)", f"{ke_t_a/1000:,.1f} kJ/m²")
+
+                fig_s = go.Figure(
+                    data=[
+                        go.Bar(name='Cielo Abierto', x=['Kg/m²'], y=[suelo_p_n_kg], marker_color='#e67e22', text=[f"{suelo_p_n_kg:.1f} Kg"], textposition='auto'),
+                        go.Bar(name='Bajo Dosel', x=['Kg/m²'], y=[suelo_p_a_kg], marker_color='#27ae60', text=[f"{suelo_p_a_kg:.1f} Kg"], textposition='auto'),
+                    ]
+                )
+                fig_s.update_layout(barmode='group', height=300, margin=dict(t=30, b=0, l=10, r=10), plot_bgcolor='rgba(0,0,0,0)', legend=dict(orientation="h", y=-0.2))
+                st.plotly_chart(fig_s, width="stretch")
+
+        with st.expander("🌊 5. El Viaje del Lodo: Transporte de Sedimentos", expanded=False):
+            st.info("La tierra arrancada por el impacto de la gota necesita un vehículo para llegar al río: La Escorrentía. Usa la física hidráulica de Manning para calcular cuánto sedimento es retenido por el sotobosque.")
+            col_trans1, col_trans2 = st.columns([1, 1.5])
+            with col_trans1:
+                slope_mean = st.slider("⛰️ Pendiente del Terreno (%):", 1.0, 60.0, 15.0, 1.0)
+                rugosidad = st.radio(
+                    "Cobertura a nivel del suelo (Sotobosque / Hojarasca):",
+                    [
+                        "Suelo Desnudo / Pasto sobrepastoreado (Muy liso, n = 0.03)",
+                        "Rastrojo bajo / Hojarasca media (Fricción media, n = 0.08)",
+                        "Bosque nativo denso con raíces densas (Fricción alta, n = 0.15)",
+                    ],
+                    index=1,
+                )
+                manning_n = 0.03 if "0.03" in rugosidad else 0.08 if "0.08" in rugosidad else 0.15
+
+            S = slope_mean / 100.0
+            R = 0.005
+            velocidad_escorrentia = (1.0 / manning_n) * (R ** (2 / 3)) * math.sqrt(S)
+            sdr_pct = min(max((velocidad_escorrentia / 0.8) * 100, 0.0), 100.0)
+
+            suelo_perdido_seguro = st.session_state.get('memoria_suelo_arrancado', 0.0)
+            sedimento_al_rio_kg = suelo_perdido_seguro * (sdr_pct / 100.0)
+            sedimento_retenido_kg = suelo_perdido_seguro - sedimento_al_rio_kg
+
+            with col_trans2:
+                c_t1, c_t2, c_t3 = st.columns(3)
+                c_t1.metric("Velocidad del Flujo", f"{velocidad_escorrentia:.2f} m/s", "Ecuación de Manning")
+                c_t2.metric("Sedimento al Río", f"{sedimento_al_rio_kg:.2f} Kg/m²", f"{sdr_pct:.1f}% del lodo", delta_color="inverse")
+                c_t3.metric("Filtro Biológico", f"{sedimento_retenido_kg:.2f} Kg/m²", "Retenido en el bosque")
+
+                fig_viaje = go.Figure(
+                    go.Waterfall(
+                        orientation="v",
+                        measure=["absolute", "relative", "total"],
+                        x=["Tierra Arrancada", "Retenida (Sotobosque)", "Exportada al Río"],
+                        y=[suelo_perdido_seguro, -sedimento_retenido_kg, sedimento_al_rio_kg],
+                        text=[f"{suelo_perdido_seguro:.2f} Kg", f"-{sedimento_retenido_kg:.2f} Kg", f"<b>{sedimento_al_rio_kg:.2f} Kg</b>"],
+                        textposition="outside",
+                        connector={"line": {"color": "rgba(0,0,0,0.2)", "dash": "dot"}},
+                        decreasing={"marker": {"color": "#2ecc71"}},
+                        increasing={"marker": {"color": "#e74c3c"}},
+                        totals={"marker": {"color": "#8e44ad"}},
+                    )
+                )
+                fig_viaje.update_layout(title="Balance de Transporte", height=320, margin=dict(l=20, r=20, t=40, b=30), plot_bgcolor='rgba(0,0,0,0)')
+                st.plotly_chart(fig_viaje, width="stretch")
+
+        with st.expander(f"🛑 6. Limnología Integral: Uniformismo y Catastrofismo en {nombre_seleccion}", expanded=False):
+            col_lim1, col_lim2 = st.columns([1, 1.5])
+            with col_lim1:
+                tipo_tormenta = st.select_slider(
+                    "Severidad de la Tormenta de HOY:",
+                    options=[
+                        "Ordinaria (Tr < 1 año)",
+                        "Fuerte (Tr 5 años)",
+                        "Severa (Tr 20 años)",
+                        "Extrema (Tr 50 años)",
+                        "Catastrófica (Tr 100 años)",
+                    ],
+                )
+                f_tor = {"Ord": 1.0, "Fue": 2.5, "Sev": 4.5, "Ext": 6.5, "Cat": 9.0}[tipo_tormenta[:3]]
+                area_km2 = st.number_input("Área afectada por la tormenta (km²):", 1.0, 173.0, 5.0)
+
+                st.markdown("**Composición del Paisaje (Mix de Usos):**")
+                c_p1, c_p2 = st.columns(2)
+                pct_bosque = c_p1.slider("🌲 Bosque Conservado", 0, 100, 20)
+                pct_agricola = c_p2.slider("🐄 Agrícola / Ganadero", 0, 100, 50)
+                pct_degradado = c_p1.slider("🪨 Suelo Degradado", 0, 100, 15)
+                pct_urbano = c_p2.slider("🏙️ Expansión Urbana", 0, 100, 15)
+
+                # Protección contra ZeroDivisionError si todos los sliders están en 0
+                total_p = pct_bosque + pct_agricola + pct_degradado + pct_urbano
+                if total_p <= 0:
+                    st.warning("⚠️ El mix de usos suma 0%. Se aplican proporciones base de referencia (20/50/15/15).")
+                    f_bos, f_agr, f_deg, f_urb = 0.20, 0.50, 0.15, 0.15
+                else:
+                    f_bos, f_agr, f_deg, f_urb = (
+                        pct_bosque / total_p,
+                        pct_agricola / total_p,
+                        pct_degradado / total_p,
+                        pct_urbano / total_p,
+                    )
+
+                st.markdown("**Batimetría y Dinámica:**")
+                c_v1, c_v2 = st.columns(2)
+                vol_util_hm3 = c_v1.number_input("Vol. Útil (Mm³):", value=12.5)
+                vol_muerto_hm3 = c_v2.number_input("Vol. Muerto (Mm³):", value=3.0)
+                caudal_ingreso = st.number_input("Ingreso Total (m³/s):", value=6.5)
+
+                st.markdown("**Destino Físico de Sedimentos:**")
+                c_part1, c_part2, c_part3 = st.columns(3)
+                p_colas = c_part1.slider("% Colas (Delta)", 0, 100, 40)
+                p_fondo = c_part2.slider("% Fondo (Muerto)", 0, 100, 45)
+                p_susp = c_part3.slider("% Suspendido", 0, 100, 15)
+
+            p_fos = (f_bos * 0.0001) + (f_agr * 0.0015) + (f_deg * 0.0005) + (f_urb * 0.0025)
+            f_ero = (f_bos * 0.05) + (f_agr * 1.0) + (f_deg * 2.5) + (f_urb * 3.5)
+
+            sed_al_rio = locals().get('sedimento_al_rio_kg', 7.02)
+            lodo_total_m3 = (sed_al_rio * area_km2 * 1e6 * f_ero * (f_tor**1.8)) / 1200.0
+            lodo_colas_m3 = lodo_total_m3 * (p_colas / 100)
+            lodo_fondo_m3 = lodo_total_m3 * (p_fondo / 100)
+            lodo_turbinas_m3 = lodo_total_m3 * (p_susp / 100)
+            lodo_anual_base = (sed_al_rio * 5.0 * 1e6 * f_ero * 1.0) / 120.0
+
+            vol_muerto_restante = (vol_muerto_hm3 * 1e6) - lodo_fondo_m3
+            vida_util_restante = vol_muerto_restante / lodo_anual_base if lodo_anual_base > 0 else 99
+            vol_tot_m3 = (vol_util_hm3 + vol_muerto_hm3) * 1e6
+            tasa_renovacion = (caudal_ingreso * 31536000) / vol_tot_m3 if vol_tot_m3 > 0 else 0
+            dias_residencia = 365 / tasa_renovacion if tasa_renovacion > 0 else 0
+            fosforo_hoy = (sed_al_rio * area_km2 * 1e6 * f_ero * (f_tor**1.8)) * p_fos
+
+            with col_lim2:
+                st.markdown("##### ⚡ Impacto de la Avenida Torrencial (HOY)")
+                c_e1, c_e2, c_e3 = st.columns(3)
+                c_e1.metric("Lodo en Colas", f"{lodo_colas_m3:,.0f} m³", "Cota alta (Delta)")
+                c_e2.metric("Lodo en Fondo", f"{lodo_fondo_m3:,.0f} m³", "Volumen Muerto", delta_color="inverse")
+                c_e3.metric("Lodo Suspendido", f"{lodo_turbinas_m3:,.0f} m³", "Riesgo Abrasión", delta_color="inverse")
+
+                st.markdown("---")
+                st.markdown("##### ⏳ Proyección Integral (Impacto en la Infraestructura)")
+                c_p1, c_p2 = st.columns(2)
+                c_p1.metric("Tasa Colmatación Base", f"{lodo_anual_base:,.0f} m³/año", "Desgaste rutinario")
+                estado_vida = "inverse" if vida_util_restante < 15 else "normal"
+                c_p2.metric("Vida Útil Restante", f"{max(0.0, vida_util_restante):.1f} Años", "Post-sedimentación", delta_color=estado_vida)
+
+                st.markdown("---")
+                st.markdown("##### 🌊 Dinámica Hidráulica y Riesgo Químico")
+                c_h1, c_h2 = st.columns(2)
+                c_h1.metric("Tasa de Renovación", f"{tasa_renovacion:.1f} veces/año")
+                c_h2.metric("Tiempo de Residencia", f"{dias_residencia:.0f} Días", "Edad del agua")
+                st.info(f"**Impacto Químico:** {fosforo_hoy:,.1f} Kg de Fósforo inyectados hoy.")
+
+        with st.expander("🚰 7. Economía de la Calidad: El Costo en la Planta", expanded=False):
+            col_pot1, col_pot2 = st.columns([1, 1.5])
+            with col_pot1:
+                q_ptap = st.number_input("Caudal Tratado (m³/s):", value=5.0, step=0.5)
+                c_alum = st.number_input("Sulfato Alum.:", value=450.0, step=10.0)
+                c_cloro = st.number_input("Cloro Líquido:", value=1200.0, step=50.0)
+
+            vol_dia_l = q_ptap * 86400 * 1000
+            ton_alum_base = (vol_dia_l * 15.0) / 1e9
+            ton_cloro_base = (vol_dia_l * 2.0) / 1e9
+            costo_base_anual_usd = ((ton_alum_base * c_alum) + (ton_cloro_base * c_cloro)) * 365
+
+            f_turb = 1.0 + (lodo_total_m3 / 10000.0)
+            f_eut = 1.0 + (fosforo_hoy / 500.0)
+            extra_alum = (vol_dia_l * 15.0 * (min(f_turb, 8.0) - 1)) / 1e9
+            extra_cloro = (vol_dia_l * 2.0 * (min(f_eut, 4.0) - 1)) / 1e9
+            s_total = (extra_alum * c_alum) + (extra_cloro * c_cloro)
+            ha_equiv = s_total / 2500.0
+
+            with col_pot2:
+                st.markdown("##### 💸 La Factura de la Tormenta vs Operación Base")
+                c_f1, c_f2, c_f3 = st.columns(3)
+                c_f1.metric("Costo Base Anual", f"${costo_base_anual_usd/1e6:,.1f} M USD", "Operación Normal")
+                c_f2.metric("Sobrecosto HOY", f"${s_total:,.0f} USD", delta_color="inverse")
+                c_f3.metric("Insumo Extra", f"+{extra_alum:,.1f} Ton Alum.", delta_color="inverse")
+
+                if s_total > 5000:
+                    st.error(f"⚠️ **Penalidad Financiera:** El sobrecosto de hoy equivale a reforestar **{ha_equiv:,.1f} hectáreas** en la cuenca alta.")
+                else:
+                    st.success("💧 **Agua de Alta Calidad:** El bosque amortiguó la tormenta.")
+
+        with st.expander("🕳️ 8. El Mundo Oculto: Aguas Subterráneas y el 'Embalse Invisible'", expanded=False):
+            col_sub1, col_sub2 = st.columns([1, 1.5])
+            with col_sub1:
+                c_a1, c_a2 = st.columns(2)
+                area_acuifero_km2 = c_a1.slider("Área Recarga (km²):", 1.0, 173.0, 173.0)
+                precip_anual_mm = c_a2.slider("Lluvia (mm/año):", 1000, 4000, 2200)
+                geologia = st.selectbox("Formación Geológica:", ["Rocas Ígneas (Batolito)", "Depósitos Aluviales (Arenas)", "Arcillas Compactas"])
+
+                inf_max = 0.40 if "Aluviales" in geologia else 0.15 if "Arcillas" in geologia else 0.25
+                sy = 0.20 if "Aluviales" in geologia else 0.05 if "Arcillas" in geologia else 0.12
+
+                c_e1, c_e2 = st.columns(2)
+                dias_sequia = c_e1.number_input("Días Sequía (El Niño):", min_value=1, value=90)
+                costo_emb_usd = c_e2.number_input("Costo m³ Embalse:", value=2.5)
+
+            vol_lluvia_m3 = (precip_anual_mm / 1000.0) * (area_acuifero_km2 * 1e6)
+            mod_paisaje = (f_bos * 1.0) + (f_agr * 0.6) + (f_deg * 0.2) + (f_urb * 0.05)
+            coef_inf_real = inf_max * mod_paisaje
+            recarga_anual_m3 = vol_lluvia_m3 * coef_inf_real * sy
+            caudal_base_ls = (recarga_anual_m3 / 31536000) * 1000
+            vol_disponible_sequia_m3 = recarga_anual_m3 * (dias_sequia / 365.0)
+            valor_acuifero_usd = vol_disponible_sequia_m3 * costo_emb_usd
+            personas_salvadas = (vol_disponible_sequia_m3 * 1000) / (150 * dias_sequia)
+
+            with col_sub2:
+                st.markdown("##### 💧 Balance Hidrológico Anual del Acuífero")
+                c_s1, c_s2, c_s3 = st.columns(3)
+                c_s1.metric("Precipitación Total", f"{vol_lluvia_m3/1e6:,.1f} Mm³", "Lluvia en 1 año")
+                c_s2.metric("Coef. Infiltración", f"{coef_inf_real*100:.1f}%", "Efecto Paisaje")
+                c_s3.metric("Recarga Real", f"{recarga_anual_m3/1e6:,.1f} Mm³", f"S_y: {sy*100:.1f}%")
+
+                st.markdown("---")
+                st.markdown(f"##### ☀️ Soporte Vital durante la Sequía ({dias_sequia} días)")
+                c_s4, c_s5, c_s6 = st.columns(3)
+                c_s4.metric("Flujo Base", f"{caudal_base_ls:,.1f} L/s", "Caudal 24/7")
+                c_s5.metric("Población Soportada", f"{personas_salvadas:,.0f} Hab", "Con 150 L/día")
+                c_s6.metric("Valor Infraestructura", f"${valor_acuifero_usd/1e6:,.1f} M USD", "Ahorro en represas")
+
+        st.markdown("---")
+        st.markdown("#### 🌐 9. Conexión al Gemelo Digital (Cross-Pollination)")
+        st.info(
+            "Exporta la retención del dosel, la partición física, química y el riesgo de infraestructura "
+            "hacia los simuladores de Toma de Decisiones y Sistemas Hídricos."
+        )
+
+        ef_ret_segura = float(st.session_state.get('bio_eficiencia_retencion_pct', 0.0))
+        s_max_seguro = float(st.session_state.get('bio_s_max_mm', 0.0))
+
+        st.markdown("##### 📦 Paquete de Datos a Exportar:")
+        c_exp1, c_exp2, c_exp3, c_exp4 = st.columns(4)
+        c_exp1.metric("Lodo Tormenta", f"{lodo_total_m3:,.0f} m³")
+        c_exp2.metric("Sobrecosto PTAP", f"${s_total:,.0f} USD")
+        c_exp3.metric("Fósforo Reactivo", f"{fosforo_hoy:,.1f} Kg")
+        c_exp4.metric("Eficiencia Retención", f"{ef_ret_segura:.1f}%")
+
+        if lodo_total_m3 <= 0 or s_total <= 0:
+            st.warning(
+                "⚠️ **Atención:** Algunos valores están en CERO. Asegúrate de configurar la severidad "
+                "de la Tormenta (Módulo 6) y los costos de la Planta PTAP (Módulo 7) arriba antes de sincronizar."
+            )
+
+        if st.button("🔌 Sincronizar Impacto con el Sistema Territorial (Pág 08 y 09)", type="primary", width="stretch"):
+            st.session_state['eco_lodo_total_m3'] = float(lodo_total_m3)
+            st.session_state['eco_lodo_colas_m3'] = float(lodo_colas_m3)
+            st.session_state['eco_lodo_fondo_m3'] = float(lodo_fondo_m3)
+            st.session_state['eco_lodo_abrasivo_m3'] = float(lodo_turbinas_m3)
+            st.session_state['eco_fosforo_kg'] = float(fosforo_hoy)
+            st.session_state['eco_sobrecosto_usd'] = float(s_total)
+            st.session_state['bio_eficiencia_retencion_pct'] = ef_ret_segura
+            st.session_state['bio_s_max_mm'] = s_max_seguro
+
+            st.success(f"""
+                🧠 **Sincronización de Ingeniería Exitosa:**
+                Los datos han cruzado el Aleph con éxito para **{nombre_seleccion}**:
+                * **Eficiencia Retención Dosel:** {ef_ret_segura:.1f}%
+                * **Lodo en Fondo (Vol. Muerto):** {lodo_fondo_m3:,.0f} m³
+                * **Lodo Suspendido (Abrasión):** {lodo_turbinas_m3:,.0f} m³
+            """)            
