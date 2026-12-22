@@ -648,6 +648,7 @@ def render_tablero_seea_ea(
                     leyenda=lc.LAND_COVER_LEGEND,
                     homologar_fn=lc.homologar_leyenda_satelite,
                     incluir_buffer_paisaje=bool(uea_ctx["buffer_paisaje_m"] > 0),
+                    buffer_paisaje_m=float(uea_ctx["buffer_paisaje_m"]),
                     max_dim_px=650,
                     integridad_riparia_pct=rip_pct,
                     metricas_fractales_uea=m_frac,
@@ -751,6 +752,11 @@ def render_tablero_seea_ea(
     pc_val = float(conn.get("PC", 0.0))
     n_parches = int(conn.get("n_nodos_grafo", conn.get("n_parches_evaluados", ext.get("num_parches_np", 0))))
     perd_uea = conn.get("impacto_perdida_uea") or conn.get("perdida_uea") or {}
+    if not (isinstance(perd_uea, dict) and perd_uea.get("dPC_uea_total_pct") is not None):
+        for _v_conn in conn.values():
+            if isinstance(_v_conn, dict) and _v_conn.get("dPC_uea_total_pct") is not None:
+                perd_uea = _v_conn
+                break
 
     m1, m2, m3, m4 = st.columns(4)
     m1.markdown(
@@ -776,20 +782,34 @@ def render_tablero_seea_ea(
             _tarjeta_kpi_html(
                 "Aporte Marginal de la UEA (dPC)",
                 f"{float(perd_uea['dPC_uea_total_pct']):.2f}%",
-                f"Puente (connector): {float(perd_uea.get('dPC_uea_connector_pct', 0.0)):.2f}% · Pérdida ECA: -{float(perd_uea.get('perdida_ECA_ha', 0.0)):,.1f} ha",
+                (
+                    f"Puente (dPC_connector): {float(perd_uea.get('dPC_uea_connector_pct', 0.0)):.2f}% · "
+                    f"Flujo: {float(perd_uea.get('dPC_uea_flux_pct', 0.0)):.2f}% · "
+                    f"Pérdida ECA: -{float(perd_uea.get('perdida_ECA_ha', 0.0)):,.1f} ha"
+                ),
                 "#2563eb",
             ),
             unsafe_allow_html=True,
         )
     else:
+        area_nat_ref = float(
+            ext.get("area_natural_paisaje_ha")
+            or ext.get("area_natural_total_ha")
+            or area_nat
+        ) if diag.get("buffer_paisaje_activo") else area_nat
         coh_pct = conn.get("ECA_sobre_natural_pct")
         if coh_pct is None:
-            coh_pct = min(100.0, (eca_ha / area_nat * 100.0)) if area_nat > 0 else 0.0
+            coh_pct = min(100.0, (eca_ha / area_nat_ref * 100.0)) if area_nat_ref > 0 else 0.0
+        sub_coh = (
+            "Cohesión en ventana ampliada (bosque continuo en borde de UEA)"
+            if diag.get("buffer_paisaje_activo")
+            else "Fracción del bosque conectada funcionalmente (ECA / Bosque)"
+        )
         m3.markdown(
             _tarjeta_kpi_html(
                 "Cohesión del Hábitat",
                 f"{float(coh_pct):.1f}%",
-                "Fracción del bosque conectada funcionalmente (ECA / Bosque)",
+                sub_coh,
                 "#2563eb",
             ),
             unsafe_allow_html=True,

@@ -920,6 +920,7 @@ def ejecutar_diagnostico_seea_desde_raster(
     leyenda: Optional[Dict[int, str]] = None,
     homologar_fn: Optional[Any] = None,
     incluir_buffer_paisaje: bool = True,
+    buffer_paisaje_m: Optional[float] = None,
     max_dim_px: int = 800,
     integridad_riparia_pct: Optional[float] = None,
     metricas_fractales_uea: Optional[Dict[str, Any]] = None,
@@ -950,14 +951,17 @@ def ejecutar_diagnostico_seea_desde_raster(
 
     # Estimación preliminar del régimen para definir buffer de paisaje
     reg_pre = detectar_regimen_territorial(nivel_escala, pct_urbano=0.0, area_total_ha=area_uea_geom_ha)
-    usar_buffer = bool(incluir_buffer_paisaje and area_uea_geom_ha <= 50000.0)
+    if buffer_paisaje_m is not None:
+        usar_buffer = bool(incluir_buffer_paisaje and float(buffer_paisaje_m) > 0.0)
+    else:
+        usar_buffer = bool(incluir_buffer_paisaje and area_uea_geom_ha <= 50000.0)
 
     with rasterio.open(path_cov) as src:
         crs_src = src.crs if src.crs else rasterio.crs.CRS.from_string("EPSG:3116")
         z_src = z.to_crs(crs_src)
 
         if usar_buffer:
-            buf_m = reg_pre["buffer_paisaje_m"]
+            buf_m = float(buffer_paisaje_m) if (buffer_paisaje_m is not None and float(buffer_paisaje_m) > 0.0) else float(reg_pre["buffer_paisaje_m"])
             geom_paisaje = z.to_crs(epsg=9377).buffer(buf_m).to_crs(crs_src)
         else:
             geom_paisaje = z_src.geometry
@@ -1062,6 +1066,7 @@ def ejecutar_diagnostico_seea_desde_raster(
         "factor_submuestreo": factor,
         "pixel_size_efectivo_m": round(pixel_size_work, 1),
         "buffer_paisaje_activo": usar_buffer,
+        "buffer_paisaje_m_usado": round(float(buf_m), 1) if usar_buffer else 0.0,
         "cuenta_extension": ext_limpio,
         "conectividad_funcional": conn_res,
         "cuenta_condicion_salud": salud_res,

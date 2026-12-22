@@ -222,6 +222,11 @@ def extraer_insumos_desde_fase2(
     pc_actual = float(conn.get("PC", 0.0))
 
     perdida_uea = conn.get("impacto_perdida_uea") or conn.get("perdida_uea") or {}
+    if not (isinstance(perdida_uea, dict) and perdida_uea.get("perdida_ECA_ha") is not None):
+        for _v_c in conn.values():
+            if isinstance(_v_c, dict) and _v_c.get("perdida_ECA_ha") is not None:
+                perdida_uea = _v_c
+                break
     if isinstance(perdida_uea, dict) and perdida_uea.get("perdida_ECA_ha") is not None:
         perdida_eca_e1_ha = float(perdida_uea["perdida_ECA_ha"])
         dpc_uea_total = float(perdida_uea.get("dPC_uea_total_pct", 0.0))
@@ -562,7 +567,7 @@ def ejecutar_valoracion_contrafactual_seea(
     )
 
     # E2 — Mejora de salud / integridad en el bosque existente (sin ampliar área)
-    salud_e2 = min(92.0, max(salud_0, salud_0 + float(mejora_salud_e2_pts)))
+    salud_e2 = max(salud_0, min(98.0, salud_0 + float(mejora_salud_e2_pts)))
     ganancia_q_rel = (salud_e2 - salud_0) / max(30.0, salud_0) if salud_0 > 0 else 0.0
     eca_e2 = eca_0 * (1.0 + 0.45 * max(0.0, ganancia_q_rel))
 
@@ -592,7 +597,7 @@ def ejecutar_valoracion_contrafactual_seea(
     else:
         ha_restaurada_efectiva = 0.0
 
-    salud_e3 = min(95.0, salud_e2 + (4.0 if ha_restaurada_efectiva > 0 else 0.0))
+    salud_e3 = max(salud_e2, min(99.5, salud_e2 + (3.0 if ha_restaurada_efectiva > 0 else 0.0)))
     eca_e3 = eca_e2 + (ha_restaurada_efectiva * 1.18 if ha_restaurada_efectiva > 0 else 0.0)
 
     bio_e3 = simular_estado_biofisico(
