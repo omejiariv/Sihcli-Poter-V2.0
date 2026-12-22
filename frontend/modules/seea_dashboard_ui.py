@@ -121,7 +121,7 @@ def _normalizar_subindices_salud(salud: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def _normalizar_tabla_coberturas(ext: Dict[str, Any]) -> pd.DataFrame:
     """Extrae tabla de coberturas en DataFrame desde distintas estructuras de Fase 2."""
-    for clave in ("por_clase", "tabla_coberturas", "coberturas", "desglose_coberturas"):
+    for clave in ("tabla_extension", "por_clase", "tabla_coberturas", "coberturas", "desglose_coberturas"):
         val = ext.get(clave)
         if isinstance(val, pd.DataFrame) and not val.empty:
             return val.copy()
@@ -146,7 +146,7 @@ def _normalizar_tabla_coberturas(ext: Dict[str, Any]) -> pd.DataFrame:
 
 def _normalizar_tabla_dpc(conn: Dict[str, Any]) -> pd.DataFrame:
     """Extrae ranking de parches (dPC_intra / flux / connector) desde Fase 2."""
-    for clave in ("dPC_top_parches", "ranking_parches", "parches_dpc", "tabla_dpc", "parches"):
+    for clave in ("ranking_parches_dpc", "dPC_top_parches", "ranking_parches", "parches_dpc", "tabla_dpc", "parches"):
         val = conn.get(clave)
         if isinstance(val, pd.DataFrame) and not val.empty:
             return val.copy()
@@ -276,6 +276,446 @@ def _llamar_gee_seguro(gdf_uea: Any) -> Optional[Dict[str, Any]]:
         return None
 
 
+
+# ==============================================================================
+# 1B. MOTOR DE ANÁLISIS EJECUTIVO Y AUDITORÍA TÉCNICA EN VIVO (ADAPTATIVO)
+# ==============================================================================
+def _buscar_perdida_uea_conn(conn: Dict[str, Any]) -> Dict[str, Any]:
+    perd_uea = conn.get("impacto_perdida_uea") or conn.get("perdida_uea") or conn.get("contribucion_uea_paisaje") or {}
+    if isinstance(perd_uea, dict) and perd_uea.get("dPC_uea_total_pct") is not None:
+        return perd_uea
+    for _v_conn in conn.values():
+        if isinstance(_v_conn, dict) and _v_conn.get("dPC_uea_total_pct") is not None:
+            return _v_conn
+    return {}
+
+
+def generar_analisis_ejecutivo_seea(
+    uea_ctx: Dict[str, Any],
+    diag_fase2: Dict[str, Any],
+    val_fase3: Dict[str, Any],
+    banda_activa: str = "central",
+) -> Dict[str, Any]:
+    """
+    Genera en vivo una lectura ejecutiva, veredicto estratégico de inversión,
+    auditoría técnica de consistencia y minuta copiable adaptada a cualquier UEA
+    (predio, portafolio, barrio, vereda, municipio o cuenca) y escenario activo.
+    """
+    ext, conn, salud = _extraer_bloques_fase2(diag_fase2)
+    meta = val_fase3["metadatos"]
+    eb = val_fase3["escenarios_biofisicos"]
+    vb_all = val_fase3["valoracion_por_banda"]
+    imp_all = val_fase3["impactos_por_banda"]
+    vb = vb_all[banda_activa]
+    imp = imp_all[banda_activa]
+    deltas = val_fase3["deltas_fisicos"]
+    params_esc = meta["parametros_escenarios"]
+
+    nombre_uea = str(meta.get("nombre_uea") or uea_ctx.get("nombre") or "UEA")
+    escala = str(meta.get("nivel_escala") or uea_ctx.get("nivel_escala") or "Territorial")
+    regimen = str(meta.get("regimen") or "rural").lower()
+    zv = str(meta.get("zona_vida") or "bh-MB")
+    horizonte = int(meta.get("horizonte_anios", 20))
+    tasa_desc = float(meta.get("tasa_descuento_pct", 4.0))
+
+    banda_lbl = {
+        "conservador": "Conservador (Operativo / PSA)",
+        "central": "Central (Reposición + Alta Integridad)",
+        "social_climatico": "Social-Climático (Costo Social del Carbono)",
+    }.get(banda_activa, banda_activa)
+
+    # Métricas clave
+    area_vec = float(uea_ctx.get("area_ha") or 0.0)
+    area_ras = float(ext.get("area_uea_ha") or ext.get("area_total_ha") or eb["E0_actual"]["area_total_ha"] or 0.0)
+    area_ref = max(0.01, area_ras if area_ras > 0 else area_vec)
+    diff_area_pct = (abs(area_vec - area_ras) / area_vec * 100.0) if (area_vec > 0 and area_ras > 0) else 0.0
+
+    area_nat = float(eb["E0_actual"]["area_natural_ha"])
+    pct_nat = float(ext.get("pct_natural_uea", ext.get("pct_natural", (area_nat / area_ref * 100.0))))
+    nucleo_pct = float(ext.get("ratio_nucleo_pct", ext.get("indice_area_nucleo_cai_pct", 0.0)))
+    salud_val = float(salud.get("indice_salud_0_100", eb["E0_actual"]["indice_salud_0_100"]))
+    salud_cat = str(salud.get("categoria_salud") or salud.get("categoria_estado") or "Evaluada")
+    comp_pct = salud.get("completitud_datos_pct")
+    if comp_pct is None:
+        comp_pct = float(salud.get("capas_empiricas_activas", 2)) * 20.0
+
+    eca_ha = float(conn.get("ECA_ha", eb["E0_actual"]["ECA_ha"]))
+    pc_val = float(conn.get("PC", 0.0))
+    n_parches = int(conn.get("n_nodos_grafo", conn.get("n_parches_evaluados", ext.get("n_parches_significativos", 0))))
+    area_nat_ref_coh = float(
+        ext.get("area_natural_paisaje_ha") or ext.get("area_natural_total_ha") or area_nat
+    ) if diag_fase2.get("buffer_paisaje_activo") else area_nat
+    coh_pct = float(conn.get("ECA_sobre_natural_pct")) if conn.get("ECA_sobre_natural_pct") is not None else (
+        min(100.0, eca_ha / area_nat_ref_coh * 100.0) if area_nat_ref_coh > 0 else 0.0
+    )
+
+    perd_uea = _buscar_perdida_uea_conn(conn)
+    dpc_tot = float(perd_uea.get("dPC_uea_total_pct", 0.0)) if perd_uea else None
+    dpc_conn = float(perd_uea.get("dPC_uea_connector_pct", 0.0)) if perd_uea else None
+    dpc_intra = float(perd_uea.get("dPC_uea_intra_pct", 0.0)) if perd_uea else None
+    perd_eca_uea = float(perd_uea.get("perdida_ECA_ha", 0.0)) if perd_uea else None
+
+    # Biofísica y finanzas
+    e0_b, e1_b, e2_b, e3_b = eb["E0_actual"], eb["E1_perdida"], eb["E2_mejora_salud"], eb["E3_expansion_conectividad"]
+    e0_v = vb["E0_actual"]
+    flujo_e0 = float(e0_v["flujo_anual_total_usd_yr"])
+    flujo_ha = flujo_e0 / area_ref
+    van_e0 = float(e0_v["van_activo_usd"])
+
+    dano_flujo_e1 = float(imp["E1_costo_perdida_flujo_usd_yr"])
+    dano_van_e1 = float(imp["E1_dano_total_van_usd"])
+    shock_carb_t = float(deltas["E1_vs_E0"]["emision_carbono_shock_tco2"])
+    shock_carb_usd = float(imp["E1_shock_carbono_deforestacion_usd"])
+
+    gan_e2_yr = float(imp["E2_ganancia_flujo_usd_yr"])
+    bcr_e2 = float(imp["E2_bcr"])
+    gan_e3_yr = float(imp["E3_ganancia_flujo_usd_yr"])
+    bcr_e3 = float(imp["E3_bcr"])
+    payback_e3 = imp.get("E3_payback_anios")
+    ha_rest_e3 = float(params_esc.get("ha_restauradas_e3", 0.0))
+
+    sed_e0_ha = e0_b["sedimento_exportado_ton_yr"] / area_ref
+    sed_e1_ha = e1_b["sedimento_exportado_ton_yr"] / area_ref
+    sed_evit_e1 = max(0.0, e1_b["sedimento_exportado_ton_yr"] - e0_b["sedimento_exportado_ton_yr"])
+    agua_perd_e1 = abs(float(deltas["E1_vs_E0"]["delta_agua_regulada_m3_yr"]))
+    agua_gan_e3 = float(deltas["E3_vs_E0"]["delta_agua_regulada_m3_yr"])
+
+    bcr_e3_soc = float(imp_all["social_climatico"]["E3_bcr"])
+    bcr_e2_soc = float(imp_all["social_climatico"]["E2_bcr"])
+    pb_e3_soc = imp_all["social_climatico"].get("E3_payback_anios")
+
+    # ------------------------------------------------------------------
+    # 1. VEREDICTO ESTRATÉGICO ADAPTATIVO (6 ARQUETIPOS DE DECISIÓN)
+    # ------------------------------------------------------------------
+    if dpc_conn is not None and (dpc_conn >= 2.0 or (dpc_intra is not None and dpc_conn > dpc_intra and (dpc_tot or 0) >= 5.0)):
+        veredicto = {
+            "titulo": "Prioridad Crítica: Nodo Puente de Conectividad (Stepping Stone)",
+            "acento": "#2563eb",
+            "bg": "#eff6ff",
+            "icono": "🌉",
+            "resumen": (
+                f"Esta UEA cumple un rol estratégico de puente en el paisaje circundante "
+                f"(dPC_connector = {dpc_conn:.2f}% de un aporte marginal total de {dpc_tot:.2f}%). "
+                f"Perderla reduciría el Área Conectada Equivalente externa en {perd_eca_uea:,.1f} ha y generaría un daño "
+                f"total de {_fmt_usd(dano_van_e1)} (VAN {horizonte}a). Su adquisición, blindaje jurídico o PSA es prioritario "
+                f"incluso por encima de su tamaño individual."
+            ),
+        }
+    elif pct_nat >= 70.0 and salud_val >= 65.0 and bcr_e3 < 1.0:
+        nota_soc = (
+            f" Bajo valoración Social-Climática (Costo Social del Carbono), el BCR de E3 sube a {bcr_e3_soc:.2f}x"
+            + (f" (payback {pb_e3_soc} años)." if pb_e3_soc else ".")
+            if bcr_e3_soc >= 1.0
+            else ""
+        )
+        veredicto = {
+            "titulo": "Prioridad: Blindaje de Conservación y PSA (Activo Consolidado de Alto Valor)",
+            "acento": "#15803d",
+            "bg": "#f0fdf4",
+            "icono": "🛡️",
+            "resumen": (
+                f"La UEA ya está conservada en un {pct_nat:.1f}% con salud {salud_cat.lower()} ({salud_val:.1f}/100), "
+                f"por lo que queda poca área degradada disponible ({ha_rest_e3:,.1f} ha proyectadas en E3). "
+                f"Por eso el BCR de siembra masiva luce conservador ({bcr_e3:.2f}x en banda {banda_activa}), "
+                f"mientras el costo de perder el activo asciende a {_fmt_usd(dano_van_e1)} (VAN {horizonte}a). "
+                f"El caso financiero ganador aquí es sostener la conservación, vigilancia y PSA para defender "
+                f"un flujo activo de {_fmt_usd(flujo_e0)}/año.{nota_soc}"
+            ),
+        }
+    elif regimen == "urbano":
+        enfr_e0 = float(e0_b["enfriamiento_urbano_delta_c"])
+        enfr_e3 = float(deltas["E3_vs_E0"]["delta_enfriamiento_c"])
+        esc_evit_e3 = abs(float(deltas["E3_vs_E0"]["delta_escorrentia_tormenta_m3"]))
+        veredicto = {
+            "titulo": "Prioridad: Infraestructura Verde Urbana, Enfriamiento y Drenaje SUDS",
+            "acento": "#0d9488",
+            "bg": "#f0fdfa",
+            "icono": "🌆",
+            "resumen": (
+                f"En régimen urbano ({pct_nat:.1f}% verde natural), el arbolado y parques mitigan hoy la isla de calor "
+                f"en {enfr_e0:.2f} °C y entregan {_fmt_usd(flujo_e0)}/año. Expandir y conectar áreas verdes (E3: +{ha_rest_e3:,.1f} ha) "
+                f"añade +{enfr_e3:.2f} °C de enfriamiento, retiene {esc_evit_e3:,.0f} m³ extra por aguacero extremo y alcanza "
+                f"un BCR de {bcr_e3:.2f}x" + (f" (retorno en {payback_e3} años)." if payback_e3 else ".")
+            ),
+        }
+    elif bcr_e3 >= 1.2 and ha_rest_e3 > 0:
+        veredicto = {
+            "titulo": "Prioridad: Restauración Activa y Corredores Biológicos (Alto Retorno Económico)",
+            "acento": "#0f766e",
+            "bg": "#ecfdf5",
+            "icono": "🌱",
+            "resumen": (
+                f"Existe un margen alto de recuperación ({ha_rest_e3:,.1f} ha restauradas en E3) con retorno financiero "
+                f"sólido: BCR de {bcr_e3:.2f}x"
+                + (f", payback de {payback_e3} años" if payback_e3 else "")
+                + f", +{_fmt_usd(gan_e3_yr)}/año adicionales y +{deltas['E3_vs_E0']['delta_ECA_ha']:,.1f} ha de Área Conectada Equivalente. "
+                f"Invertir en corredores riparios y enriquecimiento maximiza tanto agua regulada como control de sedimentos."
+            ),
+        }
+    elif salud_val < 65.0 and (bcr_e2 >= 1.1 or bcr_e2 >= bcr_e3):
+        veredicto = {
+            "titulo": "Prioridad: Rehabilitación de Calidad Ecológica (Dividendo de Salud E2)",
+            "acento": "#d97706",
+            "bg": "#fffbeb",
+            "icono": "🩺",
+            "resumen": (
+                f"Con una salud actual de {salud_val:.1f}/100 ({salud_cat}), mejorar la integridad del bosque existente "
+                f"sin comprar ni ampliar área (+{deltas['E2_vs_E0']['delta_salud_pts']:.1f} pts en E2) genera "
+                f"+{_fmt_usd(gan_e2_yr)}/año (BCR {bcr_e2:.2f}x) y reduce la vulnerabilidad erosiva. "
+                f"Aislamiento de ganado, manejo de bordes y enriquecimiento nativo son la palanca más costo-efectiva."
+            ),
+        }
+    else:
+        veredicto = {
+            "titulo": "Estrategia Híbrida: Protección del Núcleo + Restauración Focalizada",
+            "acento": "#0f766e",
+            "bg": "#f8fafc",
+            "icono": "⚖️",
+            "resumen": (
+                f"Territorio en régimen {regimen} con {pct_nat:.1f}% de cobertura natural y salud {salud_val:.1f}/100. "
+                f"Conservar el stock presente evita pérdidas por {_fmt_usd(dano_van_e1)} (VAN {horizonte}a), "
+                f"mientras la expansión focalizada (E3: {ha_rest_e3:,.1f} ha) aporta +{_fmt_usd(gan_e3_yr)}/año "
+                f"(BCR {bcr_e3:.2f}x en banda {banda_activa} y {bcr_e3_soc:.2f}x en banda Social-Climática)."
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # 2. LOS 4 BLOQUES NARRATIVOS CON NÚMEROS VIVOS
+    # ------------------------------------------------------------------
+    sub_list = _normalizar_subindices_salud(salud)
+    subs_activos = [s for s in sub_list if s["valor_0_100"] is not None]
+    subs_faltantes = [s["nombre"] for s in sub_list if s["valor_0_100"] is None]
+    sub_fuerte = max(subs_activos, key=lambda x: x["valor_0_100"]) if subs_activos else None
+    sub_debil = min(subs_activos, key=lambda x: x["valor_0_100"]) if subs_activos else None
+
+    txt_salud = (
+        f"La UEA **{nombre_uea}** ({escala}, régimen **{regimen}**, zona de vida **{zv}**) abarca **{area_ras:,.1f} ha**, "
+        f"con **{area_nat:,.1f} ha ({pct_nat:.1f}%)** de cobertura natural y **{nucleo_pct:.1f}%** de área núcleo interior. "
+        f"Su Índice de Salud SEEA-EA es **{salud_val:.1f}/100** (*{salud_cat}*), calculado con **{comp_pct:.0f}%** de completitud empírica."
+    )
+    if sub_fuerte and sub_debil and sub_fuerte["clave"] != sub_debil["clave"]:
+        txt_salud += (
+            f" La dimensión más sólida es **{sub_fuerte['nombre']}** ({sub_fuerte['valor_0_100']:.1f}) "
+            f"y la principal brecha actual está en **{sub_debil['nombre']}** ({sub_debil['valor_0_100']:.1f})."
+        )
+    m_frac = diag_fase2.get("metricas_fractales_uea") or {}
+    if isinstance(m_frac, dict) and int(m_frac.get("n_fichas") or 0) > 0:
+        txt_salud += (
+            f" Calibrado con **{m_frac['n_fichas']} fichas fractales reales en PostGIS** "
+            f"(D₂D={float(m_frac.get('d2d_promedio') or 0):.3f}, LAI={float(m_frac.get('lai_promedio') or 0):.2f})."
+        )
+
+    # Bloque Conectividad
+    df_dpc = _normalizar_tabla_dpc(conn)
+    extra_parche = ""
+    if not df_dpc.empty:
+        col_tot = next((c for c in ("dPC_total_pct", "dPC_total") if c in df_dpc.columns), None)
+        col_id = next((c for c in ("parche_id", "patch_id") if c in df_dpc.columns), None)
+        col_area = "area_ha" if "area_ha" in df_dpc.columns else None
+        col_conn = next((c for c in ("dPC_connector_pct", "dPC_connector") if c in df_dpc.columns), None)
+        if col_tot and col_id:
+            top_row = df_dpc.sort_values(col_tot, ascending=False).iloc[0]
+            extra_parche = (
+                f" El nodo dominante (Parche #{int(top_row[col_id])}"
+                + (f", {float(top_row[col_area]):,.1f} ha" if col_area else "")
+                + f") concentra el **{float(top_row[col_tot]):.1f}%** de la conectividad total."
+            )
+            if col_conn:
+                top_conn = df_dpc.sort_values(col_conn, ascending=False).iloc[0]
+                if float(top_conn[col_conn]) >= 0.25:
+                    extra_parche += (
+                        f" El principal puente interno es el Parche #{int(top_conn[col_id])} "
+                        f"(dPC_connector = **{float(top_conn[col_conn]):.2f}%**)."
+                    )
+
+    txt_conect = (
+        f"El grafo funcional (Saura & Torné, {n_parches} parches) arroja **ECA = {eca_ha:,.1f} ha** "
+        f"(**PC = {pc_val:.5f}**), equivalente a una cohesión funcional del **{coh_pct:.1f}%**."
+    )
+    if dpc_tot is not None:
+        txt_conect += (
+            f" Evaluada dentro del anillo paisajístico ({uea_ctx.get('buffer_paisaje_m', 0):,.0f} m), "
+            f"la UEA aporta **{dpc_tot:.2f}%** del PC del entorno (**dPC_connector = {dpc_conn:.2f}%**); "
+            f"su pérdida restaría **{perd_eca_uea:,.1f} ha** de ECA al paisaje."
+        )
+    txt_conect += extra_parche
+
+    # Bloque Biofísico y Contrafactual
+    txt_bio = (
+        f"**Sin el ecosistema (E1, pérdida {params_esc['pct_perdida_e1']:.0f}%):** se dejarían de regular "
+        f"**{agua_perd_e1:,.0f} m³/año** de agua, la erosión exportada saltaría de **{sed_e0_ha:.2f}** a "
+        f"**{sed_e1_ha:.2f} ton/ha/año** (+{sed_evit_e1:,.0f} ton/año de carga adicional hacia acueductos/embalses) "
+        f"y se emitiría un *shock* de **{shock_carb_t:,.0f} tCO₂e**. "
+        f"**Con expansión y corredores (E3, +{ha_rest_e3:,.1f} ha):** se ganan **+{agua_gan_e3:,.0f} m³/año** regulados, "
+        f"se evitan **{deltas['E3_vs_E0']['delta_sedimento_evitado_ton_yr']:,.1f} ton/año** de sedimentos y la captura "
+        f"sube a **{e3_b['carbono_captura_tco2_yr']:,.1f} tCO₂e/año**."
+    )
+    if regimen in ("urbano", "periurbano"):
+        txt_bio += (
+            f" En microclima urbano, la cobertura actual aporta **-{e0_b['enfriamiento_urbano_delta_c']:.2f} °C** "
+            f"frente a superficie impermeable (subiendo hasta **-{e3_b['enfriamiento_urbano_delta_c']:.2f} °C** en E3)."
+        )
+
+    # Bloque Financiero Plural
+    flujo_cons = float(vb_all["conservador"]["E0_actual"]["flujo_anual_total_usd_yr"])
+    flujo_cent = float(vb_all["central"]["E0_actual"]["flujo_anual_total_usd_yr"])
+    flujo_soc = float(vb_all["social_climatico"]["E0_actual"]["flujo_anual_total_usd_yr"])
+    txt_fin = (
+        f"En banda **{banda_lbl}**, el activo produce **{_fmt_usd(flujo_e0)}/año** (**${flujo_ha:,.0f}/ha/año**) "
+        f"con un **VAN a {horizonte} años ({tasa_desc:.1f}%) de {_fmt_usd(van_e0)}**. "
+        f"El rango plural IPBES va de **{_fmt_usd(flujo_cons)}/año** (Conservador) a **{_fmt_usd(flujo_soc)}/año** (Social-Climático). "
+        f"El daño evitado por conservar (E1) alcanza **{_fmt_usd(dano_van_e1)}** (incluyendo {_fmt_usd(shock_carb_usd)} por emisión de carbono). "
+        f"En intervención: **E2 (Salud)** rinde **+{_fmt_usd(gan_e2_yr)}/año** (BCR **{bcr_e2:.2f}x**) y "
+        f"**E3 (Expansión+Conectividad)** rinde **+{_fmt_usd(gan_e3_yr)}/año** (BCR **{bcr_e3:.2f}x**"
+        + (f", payback **{payback_e3} años**" if payback_e3 is not None else "")
+        + ")."
+    )
+    if bcr_e3 < 1.0 and bcr_e3_soc >= 1.0:
+        txt_fin += (
+            f" *Nota de sensibilidad:* aunque en banda {banda_activa} el BCR de E3 es < 1.0x, "
+            f"al incorporar el Costo Social del Carbono (banda Social-Climática) el proyecto es rentable "
+            f"(BCR **{bcr_e3_soc:.2f}x**, payback **{pb_e3_soc} años**)."
+        )
+
+    # ------------------------------------------------------------------
+    # 3. AUDITORÍA TÉCNICA Y ALERTAS CONTEXTUALES EN VIVO
+    # ------------------------------------------------------------------
+    mono_ok = (
+        e1_b["agua_regulada_m3_yr"] <= e0_b["agua_regulada_m3_yr"] <= e2_b["agua_regulada_m3_yr"] <= e3_b["agua_regulada_m3_yr"]
+        and e1_b["indice_salud_0_100"] <= e0_b["indice_salud_0_100"] <= e2_b["indice_salud_0_100"] <= e3_b["indice_salud_0_100"]
+        and vb["E1_perdida"]["flujo_anual_total_usd_yr"] <= vb["E0_actual"]["flujo_anual_total_usd_yr"] <= vb["E2_mejora_salud"]["flujo_anual_total_usd_yr"] <= vb["E3_expansion_conectividad"]["flujo_anual_total_usd_yr"]
+    )
+    auditoria_filas = [
+        {
+            "Verificación": "Fidelidad espacial (Vector UEA vs. Raster)",
+            "Resultado": f"{area_vec:,.2f} ha vs. {area_ras:,.2f} ha (Δ {diff_area_pct:.2f}%)",
+            "Estado": "✅ Exacta" if diff_area_pct <= 2.0 else ("⚠️ Moderada" if diff_area_pct <= 8.0 else "❗ Revisar máscara"),
+        },
+        {
+            "Verificación": "Monotonicidad física y económica (E1 ≤ E0 ≤ E2 ≤ E3)",
+            "Resultado": f"Salud {e1_b['indice_salud_0_100']:.1f} → {e0_b['indice_salud_0_100']:.1f} → {e2_b['indice_salud_0_100']:.1f} → {e3_b['indice_salud_0_100']:.1f}",
+            "Estado": "✅ Consistente" if mono_ok else "⚠️ Revisar parámetros",
+        },
+        {
+            "Verificación": "Exportación de sedimentos (realismo andino)",
+            "Resultado": f"E0: {sed_e0_ha:.2f} t/ha/a · E1: {sed_e1_ha:.2f} t/ha/a",
+            "Estado": "✅ En rango" if (sed_e0_ha <= 40.0 and sed_e1_ha >= sed_e0_ha) else "⚠️ Atípico",
+        },
+        {
+            "Verificación": "Completitud empírica de capas (SEEA-EA Cuenta 2)",
+            "Resultado": f"{comp_pct:.0f}% ({len(subs_activos)}/{max(1, len(sub_list))} subíndices activos)",
+            "Estado": "✅ Alta" if comp_pct >= 75.0 else ("ℹ️ Media" if comp_pct >= 50.0 else "⚠️ Referencial"),
+        },
+    ]
+
+    recomendaciones: List[str] = []
+    if subs_faltantes:
+        recomendaciones.append(
+            f"Para elevar la completitud empírica por encima de {comp_pct:.0f}%, falta activar: {', '.join(subs_faltantes)}."
+        )
+    if uea_ctx.get("tipo_uea") in ("predio_individual", "portafolio_predios") and float(uea_ctx.get("buffer_paisaje_m") or 0.0) <= 0.0:
+        recomendaciones.append(
+            "Activa un Anillo de Contexto Paisajístico de 1.500–2.000 m en el selector UEA superior para cuantificar "
+            "el papel puente (dPC_connector) de estos predios frente a los bosques vecinos."
+        )
+    # Detectar cuerpos de agua en tabla_extension si existen
+    tabla_ext = ext.get("tabla_extension") or ext.get("por_clase") or []
+    if isinstance(tabla_ext, list):
+        ha_agua_cuerpo = sum(
+            float(r.get("hectareas", 0.0))
+            for r in tabla_ext
+            if isinstance(r, dict) and "agua" in str(r.get("cobertura", "")).lower()
+        )
+        if ha_agua_cuerpo > 0.5 and "resumen_grupos_ha" not in ext:
+            recomendaciones.append(
+                f"La UEA contiene {ha_agua_cuerpo:,.1f} ha de cuerpos de agua; ten en cuenta que el área restaurable "
+                f"efectiva de tierra firme se concentra en pastos y suelos degradados."
+            )
+    if pct_nat >= 80.0 and salud_val >= 80.0:
+        recomendaciones.append(
+            "Al estar cerca del óptimo ecológico, la mayor rentabilidad social proviene de asegurar la permanencia "
+            "del bosque (PSA / conservación preventiva) más que de expansión de área."
+        )
+
+    minuta_md = (
+        f"### Síntesis Ejecutiva SEEA-EA — {nombre_uea}\n"
+        f"- **Veredicto ({veredicto['titulo']}):** {veredicto['resumen']}\n"
+        f"- **Estado y Salud:** {txt_salud.replace('**', '')}\n"
+        f"- **Conectividad Funcional:** {txt_conect.replace('**', '')}\n"
+        f"- **Balance Biofísico:** {txt_bio.replace('**', '')}\n"
+        f"- **Valoración Plural ({banda_lbl}):** {txt_fin.replace('**', '')}\n"
+    )
+
+    return {
+        "veredicto": veredicto,
+        "bloques": [
+            {"titulo": "1. Estado del Activo y Salud Ecosistémica", "texto": txt_salud, "acento": "#15803d"},
+            {"titulo": "2. Conectividad Funcional y Rol en el Paisaje", "texto": txt_conect, "acento": "#2563eb"},
+            {"titulo": "3. Balance Biofísico y Costo de la Inacción", "texto": txt_bio, "acento": "#d97706"},
+            {"titulo": "4. Lectura Financiera Plural (IPBES / VAN / BCR)", "texto": txt_fin, "acento": "#0f766e"},
+        ],
+        "auditoria_filas": auditoria_filas,
+        "recomendaciones": recomendaciones,
+        "minuta_markdown": minuta_md,
+    }
+
+
+def _render_panel_analisis_ejecutivo(analisis: Dict[str, Any]) -> None:
+    """Renderiza en Streamlit la caja interactiva de lectura ejecutiva y auditoría en vivo."""
+    import streamlit as st
+
+    ver = analisis["veredicto"]
+    st.markdown("---")
+    st.markdown("### 🧠 Análisis Ejecutivo e Interpretación Estratégica (En Vivo)")
+    st.caption(
+        "Lectura determinística generada automáticamente a partir de los números, escenarios y palancas activas "
+        "(se recalcula al instante al cambiar de territorio, predio, banda IPBES o sliders E1–E3)."
+    )
+
+    # Banner de Veredicto Estratégico siempre visible
+    st.markdown(
+        f'<div style="background:{ver["bg"]};border:1px solid {ver["acento"]}44;border-left:5px solid {ver["acento"]};'
+        f'border-radius:8px;padding:14px 16px;margin-bottom:12px;">'
+        f'<div style="font-size:0.95rem;font-weight:700;color:{ver["acento"]};margin-bottom:5px;">'
+        f'{ver["icono"]} {_esc(ver["titulo"])}</div>'
+        f'<div style="font-size:0.89rem;color:#0f172a;line-height:1.5;">{_esc(ver["resumen"])}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    tab_sint, tab_aud, tab_copy = st.tabs([
+        "📌 Síntesis Estratégica (4 Pilares)",
+        "⚖️ Auditoría Técnica y Recomendaciones",
+        "📋 Texto Copiable para Informes / Actas",
+    ])
+
+    with tab_sint:
+        b = analisis["bloques"]
+        c_b1, c_b2 = st.columns(2)
+        for idx, blk in enumerate(b):
+            col_dest = c_b1 if idx % 2 == 0 else c_b2
+            with col_dest:
+                st.markdown(
+                    f'<div style="border:1px solid #e2e8f0;border-top:3px solid {blk["acento"]};border-radius:8px;'
+                    f'padding:12px 14px;background:#ffffff;margin-bottom:10px;">'
+                    f'<div style="font-size:0.86rem;font-weight:700;color:{blk["acento"]};margin-bottom:6px;">'
+                    f'{_esc(blk["titulo"])}</div></div>',
+                    unsafe_allow_html=True,
+                )
+                st.markdown(blk["texto"])
+
+    with tab_aud:
+        st.dataframe(pd.DataFrame(analisis["auditoria_filas"]), width="stretch", hide_index=True)
+        if analisis["recomendaciones"]:
+            st.markdown("**Acciones sugeridas para fortalecer el diagnóstico:**")
+            for rec in analisis["recomendaciones"]:
+                st.markdown(f"- {rec}")
+
+    with tab_copy:
+        st.caption("Usa el ícono de copiar en la esquina superior derecha para pegar este resumen en informes, correos o actas.")
+        st.code(analisis["minuta_markdown"], language="markdown")
+
+
 # ==============================================================================
 # 2. GENERADOR DE FICHA EJECUTIVA IMPRIMIBLE (HTML AUTOCONTENIDO -> PDF)
 # ==============================================================================
@@ -317,7 +757,7 @@ def construir_ficha_html_seea(
         v_str = f"{s['valor_0_100']:.1f} / 100" if s["valor_0_100"] is not None else "No disponible"
         sub_rows_html += (
             f"<tr><td>{_esc(s['nombre'])}</td><td><b>{v_str}</b></td>"
-            f"<td>{s['peso']*100:.0f}%</td><td>{_esc(s['fuente'])}</td></tr>"
+            f"<td>{s['peso']*100:.1f}%</td><td>{_esc(s['fuente'])}</td></tr>"
         )
 
     # Filas de la tabla comparativa E1 - E0 - E2 - E3
@@ -365,6 +805,21 @@ def construir_ficha_html_seea(
             f"</tr>"
         )
 
+    analisis_live = generar_analisis_ejecutivo_seea(
+        uea_ctx=uea_ctx,
+        diag_fase2=diag_fase2,
+        val_fase3=val_fase3,
+        banda_activa=banda_activa,
+    )
+    ver_html = analisis_live["veredicto"]
+    veredicto_box_html = (
+        f"<div class='callout' style='background:{ver_html['bg']};border-left-color:{ver_html['acento']};'>"
+        f"<b>{_esc(ver_html['icono'])} {_esc(ver_html['titulo'])}:</b> {_esc(ver_html['resumen'])}</div>"
+    )
+    bloques_html = "".join(
+        f"<li><b>{_esc(bl['titulo'])}:</b> {_esc(bl['texto'].replace('**', '').replace('*', ''))}</li>"
+        for bl in analisis_live["bloques"]
+    )
     enfr_note = ""
     if meta["regimen"] in ("urbano", "periurbano"):
         enfr_note = (
@@ -438,6 +893,7 @@ def construir_ficha_html_seea(
     </div>
   </div>
 
+  {veredicto_box_html}
   {enfr_note}
 
   <h2>1. Cuenta de Condición y Conectividad Funcional (SEEA-EA Cuenta 2 · Saura &amp; Torné)</h2>
@@ -478,6 +934,9 @@ def construir_ficha_html_seea(
     </thead>
     <tbody>{bandas_rows}</tbody>
   </table>
+
+  <h2>4. Lectura Ejecutiva Integrada (Generada en Vivo)</h2>
+  <ul style='font-size:0.82rem;line-height:1.5;padding-left:18px;margin-top:6px;'>{bloques_html}</ul>
 
   <div class="refs">
     <b>Marco Científico y Referencias Metodológicas:</b>
@@ -1030,6 +1489,17 @@ def render_tablero_seea_ea(
     st.dataframe(pd.DataFrame(filas_bio), width="stretch", hide_index=True)
 
     # ------------------------------------------------------------------
+    # PASO 4B: ANÁLISIS EJECUTIVO Y AUDITORÍA TÉCNICA EN VIVO
+    # ------------------------------------------------------------------
+    analisis_live = generar_analisis_ejecutivo_seea(
+        uea_ctx=uea_ctx,
+        diag_fase2=diag,
+        val_fase3=val_res,
+        banda_activa=banda_key,
+    )
+    _render_panel_analisis_ejecutivo(analisis_live)
+
+    # ------------------------------------------------------------------
     # PASO 5: EXPORTACIÓN EJECUTIVA (HTML -> PDF + JSON AUDITABLE)
     # ------------------------------------------------------------------
     st.markdown("---")
@@ -1055,6 +1525,7 @@ def render_tablero_seea_ea(
             "salud": salud,
         },
         "valoracion_contrafactual_fase3": val_res,
+        "analisis_ejecutivo_en_vivo": analisis_live,
     }
 
     c_ex1, c_ex2 = st.columns(2)
