@@ -29,6 +29,7 @@ try:
     from modules import land_cover as lc
     from modules import life_zones as lz
     from modules.config import Config
+    from modules.seea_dashboard_ui import render_tablero_seea_ea
     from modules.fractal_ui import render_tab_morfometria_fractal
     # 🚀 INYECCIÓN CLOUD NATIVE (SMART CACHE)
     from modules.hydro_physics import download_raster_secure
@@ -603,15 +604,15 @@ PILAR_INVENTARIO = "🦋 1. Inventario Biológico y Territorio"
 PILAR_ECONOMIA = "💰 2. Economía Verde y Carbono"
 PILAR_PAISAJE = "🌿 3. Paisaje y Restauración"
 PILAR_ECOHIDRO = "🔬 4. Laboratorio Ecohidrológico y Biomímesis"
+PILAR_SEEA = "🧭 5. Capital Natural (SEEA-EA)"
 
 pilar_activo = st.radio(
     "Selecciona el Pilar de Análisis:",
-    [PILAR_INVENTARIO, PILAR_ECONOMIA, PILAR_PAISAJE, PILAR_ECOHIDRO],
+    [PILAR_INVENTARIO, PILAR_ECONOMIA, PILAR_PAISAJE, PILAR_ECOHIDRO, PILAR_SEEA],
     horizontal=True,
     key="bio_pilar_selector",
 )
 st.markdown("---")
-
 
 # ==============================================================================
 # 🦋 PILAR 1: INVENTARIO BIOLÓGICO Y TERRITORIO
@@ -2400,4 +2401,28 @@ elif pilar_activo == PILAR_ECOHIDRO:
                 * **Eficiencia Retención Dosel:** {ef_ret_segura:.1f}%
                 * **Lodo en Fondo (Vol. Muerto):** {lodo_fondo_m3:,.0f} m³
                 * **Lodo Suspendido (Abrasión):** {lodo_turbinas_m3:,.0f} m³
-            """)            
+            """)       
+
+# ==============================================================================
+# 🧭 PILAR 5: CONTABILIDAD DE CAPITAL NATURAL Y VALORACIÓN CONTRAFACTUAL (SEEA-EA)
+# ==============================================================================
+elif pilar_activo == PILAR_SEEA:
+    path_cov_seea, path_dem_seea, path_ppt_seea = None, None, None
+    with st.spinner("☁️ Sincronizando capas satelitales para Contabilidad SEEA-EA..."):
+        path_cov_seea = download_raster_secure(URL_COB_2026)
+        path_dem_seea = download_raster_secure(Config.DEM_FILE_PATH)
+        path_ppt_seea = download_raster_secure(Config.PRECIP_RASTER_PATH)
+
+    zona_vida_seea = str(st.session_state.get("aleph_zona_vida_dom", "bh-MB"))
+    gdf_predios_seea = cargar_predios_ejecutados_url()
+
+    render_tablero_seea_ea(
+        gdf_aleph=gdf_zona,
+        nombre_aleph=str(nombre_seleccion),
+        nivel_aleph=str(nivel_jerarquico),
+        path_cov=path_cov_seea,
+        path_dem=path_dem_seea,
+        path_ppt=path_ppt_seea,
+        gdf_predios_externo=gdf_predios_seea,
+        zona_vida_default=zona_vida_seea,
+    )
