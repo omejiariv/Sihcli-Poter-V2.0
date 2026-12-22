@@ -403,15 +403,21 @@ def simular_estado_biofisico(
 
     # --- 4. ENFRIAMIENTO URBANO (InVEST Urban Cooling proxy para barrios/comunas/periurbano) ---
     frac_nat = ha_nat / area_tot
-    if regimen in ("urbano", "periurbano"):
+    frac_urb = max(0.0, float(areas_ha.get("urbano", 0.0))) / area_tot
+    if regimen == "urbano":
         enfriamiento_c = min(4.8, (frac_nat * 5.8) * (0.65 + 0.35 * h_frac) * f_lai)
         area_verde_enfr_ha = ha_nat
+    elif regimen == "periurbano":
+        # En municipios periurbanos solo la interfaz verde-urbana genera enfriamiento urbano
+        enfriamiento_c = min(3.8, (frac_nat * 4.5) * (0.65 + 0.35 * h_frac) * f_lai * min(1.0, max(0.25, frac_urb * 1.4)))
+        area_verde_enfr_ha = ha_nat * min(0.55, max(0.15, frac_urb))
     else:
         enfriamiento_c = 0.0
         area_verde_enfr_ha = 0.0
 
     return {
         "area_total_ha": round(area_tot, 3),
+        "fraccion_urbana": round(frac_urb, 4),
         "area_natural_ha": round(ha_nat, 3),
         "indice_salud_0_100": round(float(indice_salud_0_100), 1),
         "ECA_ha": round(max(0.0, float(eca_ha)), 3),
@@ -456,7 +462,9 @@ def valorar_escenario_banda(
         v_enfr = biofisico["area_verde_enfriamiento_ha"] * tarifas["enfriamiento_urbano_usd_ha_yr"]
         esc_gris_m3 = _calcular_escorrentia_scs_mm(75.0, 93.0) * biofisico["area_total_ha"] * 10.0
         vol_pluvial_ret_yr = max(0.0, esc_gris_m3 - biofisico["escorrentia_tormenta_m3"]) * 6.0
-        v_pluvial = vol_pluvial_ret_yr * tarifas["escorrentia_urbana_usd_m3"]
+        # En régimen periurbano pondera retención pluvial por la huella urbana real (evita doble conteo rural)
+        peso_pluvial_urb = 1.0 if regimen == "urbano" else min(0.50, max(0.10, float(biofisico.get("fraccion_urbana", 0.25))))
+        v_pluvial = vol_pluvial_ret_yr * tarifas["escorrentia_urbana_usd_m3"] * peso_pluvial_urb
     else:
         v_enfr = 0.0
         v_pluvial = 0.0

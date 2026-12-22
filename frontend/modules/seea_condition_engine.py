@@ -210,8 +210,9 @@ def analizar_extension_y_fragmentacion(
     pct_urb_eval = (float(np.count_nonzero(mask_urb_eval) * px_area_ha) / area_eval_ha * 100.0) if area_eval_ha > 0 else 0.0
 
     # Área núcleo (distancia euclidiana al borde >= profundidad_borde_m)
-    dist_interno_m = ndimage.distance_transform_edt(mask_nat_paisaje) * float(pixel_size_m)
-    mask_nucleo_eval = mask_nat_eval & (dist_interno_m >= float(profundidad_borde_m))
+    dist_px = ndimage.distance_transform_edt(mask_nat_paisaje)
+    dist_interno_m = np.maximum(0.0, dist_px - 0.5) * float(pixel_size_m)
+    mask_nucleo_eval = mask_nat_eval & (dist_px > 1.0) & (dist_interno_m >= float(profundidad_borde_m))
     area_nucleo_ha = float(np.count_nonzero(mask_nucleo_eval) * px_area_ha)
     ratio_nucleo_pct = (area_nucleo_ha / area_nat_eval_ha * 100.0) if area_nat_eval_ha > 0 else 0.0
 
@@ -961,12 +962,18 @@ def ejecutar_diagnostico_seea_desde_raster(
         else:
             geom_paisaje = z_src.geometry
 
-        out_img, out_transform = rio_mask(src, geom_paisaje, crop=True, filled=True, nodata=0)
+        nodata_src = src.nodata if src.nodata is not None else 255
+        out_img, out_transform = rio_mask(src, geom_paisaje, crop=True, filled=True, nodata=nodata_src)
         cov_raw = out_img[0]
-        if homologar_fn is not None:
-            cov_raw = homologar_fn(cov_raw, nodata_val=255)
+        mask_nodata_orig = (cov_raw == nodata_src)
 
-        # Máscara exacta de la UEA dentro de la ventana (si hay buffer)
+        # Máscara exacta del polígono de paisaje y de la UEA (inmune al remapeo de nodata)
+        paisaje_mask_full = ~geometry_mask(
+            geom_paisaje,
+            out_shape=cov_raw.shape,
+            transform=out_transform,
+            invert=False,
+        )
         if usar_buffer:
             uea_mask_full = ~geometry_mask(
                 z_src.geometry,
@@ -975,10 +982,22 @@ def ejecutar_diagnostico_seea_desde_raster(
                 invert=False,
             )
         else:
-            uea_mask_full = cov_raw > 0
+            uea_mask_full = paisaje_mask_full.copy()
+
+        if homologar_fn is not None:
+            cov_raw = homologar_fn(cov_raw, nodata_val=nodata_src)
+        cov_raw = np.where(paisaje_mask_full & (~mask_nodata_orig), cov_raw, 0)
 
         res_x = abs(float(out_transform[0]))
-        pixel_size_m = (res_x * 111132.0) if crs_src.is_geographic else res_x
+        res_y = abs(float(out_transform[4]))
+        if crs_src.is_geographic:
+            lat_ref = float(z.to_crs(epsg=4326).geometry.centroid.y.mean())
+            pixel_size_m = math.sqrt(
+                (res_x * 111320.0 * max(0.2, math.cos(math.radians(lat_ref))))
+                * (res_y * 110574.0)
+            )
+        else:
+            pixel_size_m = math.sqrt(res_x * res_y)
 
     # Submuestreo seguro para áreas extensas (protege RAM y tiempo en Streamlit Cloud)
     h, w = cov_raw.shape

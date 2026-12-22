@@ -697,7 +697,7 @@ def render_selector_uea(
                     "Para predios, barrios o veredas, un buffer de 2.000 m permite medir "
                     "el papel puente (dPC_connector) de la UEA respecto a los bosques vecinos."
                 ),
-                key=f"{key_prefix}_buffer_slider",
+                key=f"{key_prefix}_buffer_slider_{uea_ctx['tipo_uea']}",
             )
             if float(buf_user) != float(uea_ctx["buffer_paisaje_m"]):
                 uea_ctx = construir_contexto_uea(

@@ -80,14 +80,14 @@ def _normalizar_subindices_salud(salud: Dict[str, Any]) -> List[Dict[str, Any]]:
     if isinstance(raw, dict):
         for k, v in raw.items():
             if isinstance(v, dict):
-                val = v.get("valor_0_100", v.get("valor", v.get("score")))
+                val = v.get("puntaje", v.get("valor_0_100", v.get("valor", v.get("score"))))
                 filas.append(
                     {
                         "clave": str(k),
                         "nombre": str(v.get("nombre") or str(k).replace("_", " ").capitalize()),
                         "valor_0_100": float(val) if val is not None else None,
                         "peso": float(v.get("peso_efectivo", v.get("peso", v.get("peso_base", 0.0))) or 0.0),
-                        "fuente": str(v.get("fuente") or v.get("origen") or "calculado"),
+                        "fuente": str(v.get("fuente") or v.get("detalle") or v.get("origen") or "calculado"),
                         "disponible": bool(v.get("disponible", val is not None)),
                     }
                 )
@@ -300,7 +300,7 @@ def construir_ficha_html_seea(
     fecha_hoy = datetime.now().strftime("%Y-%m-%d %H:%M")
     salud_val = float(salud.get("indice_salud_0_100", 0.0))
     salud_cat = str(salud.get("categoria_salud") or salud.get("categoria_estado") or "Evaluada")
-    salud_col = str(salud.get("color_hex") or "#0f766e")
+    salud_col = str(salud.get("color_categoria") or salud.get("color_hex") or "#0f766e")
     comp_pct = salud.get("completitud_datos_pct")
     if comp_pct is None:
         comp_pct = float(salud.get("capas_empiricas_activas", 2)) * 20.0
@@ -677,7 +677,7 @@ def render_tablero_seea_ea(
 
     salud_score = float(salud.get("indice_salud_0_100", 0.0))
     salud_cat = str(salud.get("categoria_salud") or salud.get("categoria_estado") or "Evaluada")
-    salud_color = str(salud.get("color_hex") or ("#15803d" if salud_score >= 80 else "#0f766e" if salud_score >= 60 else "#d97706" if salud_score >= 40 else "#b91c1c"))
+    salud_color = str(salud.get("color_categoria") or salud.get("color_hex") or ("#15803d" if salud_score >= 80 else "#0f766e" if salud_score >= 60 else "#d97706" if salud_score >= 40 else "#b91c1c"))
     comp_pct = salud.get("completitud_datos_pct")
     if comp_pct is None:
         comp_pct = float(salud.get("capas_empiricas_activas", 2)) * 20.0
@@ -782,11 +782,14 @@ def render_tablero_seea_ea(
             unsafe_allow_html=True,
         )
     else:
+        coh_pct = conn.get("ECA_sobre_natural_pct")
+        if coh_pct is None:
+            coh_pct = min(100.0, (eca_ha / area_nat * 100.0)) if area_nat > 0 else 0.0
         m3.markdown(
             _tarjeta_kpi_html(
                 "Cohesión del Hábitat",
-                f"{float(conn.get('ECA_sobre_natural_pct', 0.0)):.1f}%",
-                "Fracción del bosque conectada funcionalmente",
+                f"{float(coh_pct):.1f}%",
+                "Fracción del bosque conectada funcionalmente (ECA / Bosque)",
                 "#2563eb",
             ),
             unsafe_allow_html=True,
