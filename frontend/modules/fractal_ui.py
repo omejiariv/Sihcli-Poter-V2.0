@@ -43,6 +43,7 @@ from modules.fractal_engine import (
     _crear_arbol_sintetico_benchmark,
     crear_patron_calibracion,
     ejecutar_analisis_fractal_completo,
+    generar_lectura_cientifica_integrada,
 )
 from modules import fractal_exporter as fx
 from modules import fractal_taxonomy as ft
@@ -50,6 +51,7 @@ from modules import fractaloteca_ui as ft_ui
 from modules import fractal_aleph_ingest as fai
 from modules import fractal_manual_ui as fman
 from modules import fractal_map_viewer as fmv
+from modules import fractal_hydro_risk_ui as fhr_ui
 
 # Compatibilidad segura con versiones de Streamlit anteriores a 1.37
 _fragment_compat = getattr(st, "fragment", lambda fn: fn)
@@ -307,6 +309,7 @@ def construir_reporte_html_imprimible(
     tipologia: Optional[str] = None,
     subtipo: Optional[str] = None,
     sesion_coleccion: str = "",
+    lectura_dfi: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Genera un archivo HTML autocontenido (@media print A4, Base64 + SVG inline)."""
     m_full = resultado.get("metricas", {})
@@ -438,6 +441,22 @@ def construir_reporte_html_imprimible(
         <ul>{princ_ia}</ul>
         """
 
+    bloque_dfi_html = ""
+    if lectura_dfi and lectura_dfi.get("bloques"):
+        items_dfi = "".join(
+            f"<div style='margin-bottom:7px;font-size:0.84rem;color:#1e293b;'>"
+            f"<strong style='color:{b.get('acento', color_dom)};'>{_esc(b.get('icono', ''))} {_esc(b.get('titulo', ''))}:</strong> "
+            f"{_esc(b.get('texto', ''))}</div>"
+            for b in lectura_dfi["bloques"]
+        )
+        bloque_dfi_html = (
+            f"<div style='background:#f0fdfa;border:1px solid #99f6e4;border-left:5px solid {color_dom};"
+            f"border-radius:8px;padding:12px 15px;margin:10px 0 14px 0;break-inside:avoid;'>"
+            f"<div style='font-size:0.78rem;font-weight:700;text-transform:uppercase;color:{color_dom};margin-bottom:6px;'>"
+            f"🧠 {_esc(lectura_dfi.get('titulo', 'Lectura Científica Integrada (DFI)'))}</div>"
+            f"{items_dfi}</div>"
+        )
+
     ses_txt = f" · Sesión: <strong>{_esc(sesion_coleccion)}</strong>" if sesion_coleccion.strip() else ""
 
     return f"""<!DOCTYPE html>
@@ -529,6 +548,7 @@ def construir_reporte_html_imprimible(
   {bloque_alertas}
 
   <h2>2. Interpretación Científica y Transferencia Biomimética</h2>
+  {bloque_dfi_html}
   <div class="grid-2">{filas_dim}</div>
   <h3>Principios y Aplicaciones Identificadas</h3>
   <ul>{bloque_principios}</ul>
@@ -713,6 +733,13 @@ def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
     st.session_state["fractal_inv_chk"] = True
     st.session_state["fractal_roi_chk"] = False
     st.session_state["fractal_min_obj"] = 16
+    es_ortofoto_aerea = (
+        res_ing.get("modo_seg") == "campo_vegetacion"
+        and ("ortofoto" in str(res_ing.get("nombre_archivo", "")).lower() or res_ing.get("fuente_captura") == "dron")
+    )
+    st.session_state["fractal_tronco_chk"] = not es_ortofoto_aerea
+    if es_ortofoto_aerea:
+        st.session_state["fractal_min_obj_campo"] = 32
     st.session_state["ft_cal_modo"] = "BBox georreferenciado (WGS84)"
     st.session_state["ft_cal_unidad"] = "km"
     lon_min, lat_min, lon_max, lat_max = res_ing["bbox_wgs84"]
@@ -756,6 +783,7 @@ def render_tab_morfometria_fractal(
         "Módulo de la Fractaloteca:",
         [
             "🔬 Laboratorio de Análisis",
+            "⚡ Redes, Torrencialidad y Matriz Maestra",
             "🗂️ Explorador Fractaloteca",
             "📊 Atlas Comparativo",
             "📓 Cuadernos de Sesión",
@@ -766,6 +794,16 @@ def render_tab_morfometria_fractal(
         label_visibility="collapsed",
     )
 
+    if vista.startswith("⚡"):
+        fhr_ui.render_hidrorriesgo_y_matriz_maestra(
+            nombre_territorio=nombre_territorio,
+            gdf_aleph=gdf_aleph,
+            path_cov=path_cov,
+            path_dem=path_dem,
+            url_cov=url_cov,
+            url_dem=url_dem,
+        )
+        return
     if vista.startswith("🗂️"):
         ft_ui.render_explorador_fractaloteca(nombre_territorio=nombre_territorio)
         return
@@ -1073,12 +1111,20 @@ def render_tab_morfometria_fractal(
             invertir_mascara = st.checkbox("Trazos oscuros / fondo claro", key="fractal_inv_chk")
             min_obj = st.slider("Filtro ruido (px mín.)", 16, 256, step=16, key="fractal_min_obj")
     elif modo_seg == "campo_vegetacion":
+        st.session_state.setdefault("fractal_exg_sld", 0.06)
+        st.session_state.setdefault("fractal_sat_sld", 0.14)
+        st.session_state.setdefault("fractal_tronco_chk", True)
+        st.session_state.setdefault("fractal_min_obj_campo", 64)
         with c_mod2:
-            sensibilidad_verde = st.slider("Sensibilidad verde (ExG)", -0.05, 0.25, 0.06, 0.01, key="fractal_exg_sld")
-            saturacion_min = st.slider("Saturación mínima (HSV)", 0.05, 0.50, 0.14, 0.02, key="fractal_sat_sld")
+            sensibilidad_verde = st.slider("Sensibilidad verde (ExG)", -0.05, 0.25, step=0.01, key="fractal_exg_sld")
+            saturacion_min = st.slider("Saturación mínima (HSV)", 0.05, 0.50, step=0.02, key="fractal_sat_sld")
         with c_mod3:
-            incluir_tronco_oscuro = st.checkbox("Incluir fuste / ramas oscuras", value=True, key="fractal_tronco_chk")
-            min_obj = st.slider("Filtro ruido (px mín.)", 16, 256, 64, 16, key="fractal_min_obj_campo")
+            incluir_tronco_oscuro = st.checkbox(
+                "Incluir fuste / ramas oscuras",
+                key="fractal_tronco_chk",
+                help="Activado para árboles de perfil; se desactiva automáticamente en Ortofoto aérea para evitar sombras de edificios y asfalto.",
+            )
+            min_obj = st.slider("Filtro ruido (px mín.)", 16, 256, step=16, key="fractal_min_obj_campo")
     elif modo_seg == "red_lineal":
         with c_mod2:
             sigma_ridge_max = st.slider("Grosor máx. de trazo (σ Sato)", 2.0, 8.0, 4.0, 0.5, key="fractal_ridge_sigma")
@@ -1287,7 +1333,7 @@ def render_tab_morfometria_fractal(
             if m.get("angulo_mediano_deg") is not None:
                 fig_ang.add_vline(x=m["angulo_mediano_deg"], line_dash="dot", line_color="#dc2626", annotation_text=f"Mediana {m['angulo_mediano_deg']}°")
             fig_ang.update_layout(
-                title=f"Ángulos de Bifurcación / Intersección ({len(m['angulos_lista'])} nodos)",
+                title=f"Ángulos Agudos de Confluencia (≤90°, {len(m['angulos_lista'])} nodos)" if tip_sel == "hidrologia" else f"Ángulos de Bifurcación / Intersección ({len(m['angulos_lista'])} nodos)",
                 xaxis_title="Ángulo interno (°)", yaxis_title="Frecuencia",
                 height=300, margin=dict(l=20, r=20, t=40, b=20),
             )
@@ -1304,9 +1350,85 @@ def render_tab_morfometria_fractal(
             st.plotly_chart(fig_ord, width="stretch")
 
     # ==========================================================================
-    # BLOQUE 2: DIAGNÓSTICO DETERMINÍSTICO MULTITIPOLOGÍA (9 DOMINIOS)
+    # BLOQUE 2: LECTURA CIENTÍFICA INTEGRADA DINÁMICA (DFI) + MATRIZ DETERMINÍSTICA
     # ==========================================================================
-    st.markdown("### 2. Lectura Científica y Biomimética (Matriz Determinística)")
+    st.markdown("### 2. Lectura Científica Integrada (DFI) y Matriz Determinística")
+
+    # 2A. Registrar resumen de esta capa en la memoria multicapa del territorio activo
+    dfi_cache_all = st.session_state.setdefault("ft_dfi_territorio_cache", {})
+    dfi_terr = dfi_cache_all.setdefault(str(nombre_territorio), {})
+    dfi_terr[tip_sel] = {
+        "d2": m.get("dimension_fractal_2d"),
+        "r2": m.get("r2_ajuste"),
+        "lac": m.get("lacunaridad_media"),
+        "por": m.get("porosidad_optica_pct"),
+        "orden": m.get("orden_strahler_max"),
+        "rb": m.get("relacion_bifurcacion_rb"),
+        "az": m.get("azimut_dominante_deg"),
+        "ent": m.get("entropia_orientacion"),
+        "n_seg": m.get("n_segmentos_red", 0),
+        "n_bif": m.get("nodos_bifurcacion", 0),
+        "n_cic": m.get("n_ciclos_cerrados", 0),
+        "dv": m.get("razon_davinci_mediana"),
+    }
+
+    # 2B. Contexto territorial de conservación (SIDAP, Art. 111 y Predios Conservación SIHCLI)
+    bbox_dfi = cal_eff.get("bbox_wgs84")
+    if isinstance(bbox_dfi, list) and len(bbox_dfi) == 4:
+        bbox_dfi = tuple(float(v) for v in bbox_dfi)
+    elif not (isinstance(bbox_dfi, tuple) and len(bbox_dfi) == 4):
+        bbox_dfi = None
+
+    ctx_cons_dfi = fmv.resumir_contexto_conservacion_territorio(
+        gdf_poligono=gdf_aleph_act,
+        bbox_wgs84=bbox_dfi,
+        gdf_predios_externo=gdf_predios,
+    )
+
+    lectura_dfi = generar_lectura_cientifica_integrada(
+        nombre_territorio=nombre_territorio,
+        tipologia=tip_sel,
+        subtipo=sub_sel,
+        metricas=m,
+        metricas_escaladas=me,
+        diagnostico=diag,
+        zona_vida=zona_vida_dominante,
+        contexto_conservacion=ctx_cons_dfi,
+        historial_multicapa=dfi_terr,
+    )
+
+    capas_integradas = list(dfi_terr.keys())
+    badges_mc = " · ".join(
+        f"{ft.obtener_tipologia(cid)['icono']} {ft.obtener_tipologia(cid)['nombre'].split(' ')[0]}"
+        for cid in capas_integradas
+    )
+    bloques_dfi_html = "".join(
+        f'<div style="margin-top:8px;padding:9px 12px;background:#ffffff;border:1px solid #e2e8f0;'
+        f'border-left:4px solid {b["acento"]};border-radius:6px;font-size:0.89rem;color:#1e293b;line-height:1.52;">'
+        f'<strong style="color:{b["acento"]};">{_esc(b["icono"])} {_esc(b["titulo"])}:</strong> '
+        f'{_esc(b["texto"])}</div>'
+        for b in lectura_dfi["bloques"]
+    )
+    st.markdown(
+        f'<div style="background:linear-gradient(135deg,#f0fdfa 0%,#f8fafc 100%);'
+        f'border:1px solid #99f6e4;border-left:5px solid {color_dom};border-radius:10px;'
+        f'padding:14px 16px;margin:6px 0 14px 0;box-shadow:0 2px 8px rgba(15,23,42,0.05);">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">'
+        f'<div style="font-size:1.02rem;font-weight:700;color:#0f172a;">🧠 {_esc(lectura_dfi["titulo"])}</div>'
+        f'<div style="font-size:0.74rem;font-weight:700;color:#0f766e;background:#ccfbf1;padding:3px 9px;border-radius:999px;">'
+        f'Capas integradas ({len(capas_integradas)}): {_esc(badges_mc)}</div>'
+        f'</div>'
+        f'<div style="font-size:0.80rem;color:#475569;margin-top:2px;margin-bottom:6px;">{_esc(lectura_dfi["subtitulo"])}</div>'
+        f'{bloques_dfi_html}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    with st.expander("📋 Copiar texto de la Lectura Científica Integrada (DFI) / Reiniciar memoria multicapa", expanded=False):
+        st.code(lectura_dfi["texto_markdown"], language="markdown")
+        if len(capas_integradas) > 1:
+            if st.button("🧹 Limpiar memoria multicapa de este territorio", key=f"ft_clear_dfi_{img_hash}"):
+                dfi_cache_all.pop(str(nombre_territorio), None)
+                _rerun_app_safe()
     nota_sub = _construir_nota_subescala(tip_sel, sub_info, m, me)
     st.markdown(
         _tarjeta_html(
@@ -1457,6 +1579,7 @@ def render_tab_morfometria_fractal(
         tipologia=tip_sel,
         subtipo=sub_sel,
         sesion_coleccion=str(st.session_state.get(f"ft_pg_ses_txt_{img_hash}", "")),
+        lectura_dfi=lectura_dfi,
     )
     payload_json = {
         "muestra": nombre_muestra,
@@ -1468,6 +1591,7 @@ def render_tab_morfometria_fractal(
         "metricas_escaladas": me,
         "morfometria": m_comp,
         "rosa_orientaciones": m.get("rosa_orientaciones") or [],
+        "lectura_cientifica_integrada_dfi": lectura_dfi,
         "diagnostico_deterministico": diag,
         "puente_ecohidrologico": puente if tip_sel == "vegetacion" else None,
         "lectura_multimodal": lectura_guardada,

@@ -15,7 +15,7 @@ Capacidades:
       * Polígono Activo de Aleph (cuenca, barrio, vereda o municipio)
       * Red Fractal Vectorizada (segmentos coloreados por Orden Horton-Strahler + nodos)
       * Predios Conservación / Ejecutados (Supabase `PrediosEjecutados.geojson`)
-      * Predios Adquiridos Antioquia Art. 111 Ley 99/1993 (`Predios_Adquiridos_Antioquia_art111_L99.geojson`)
+      * Predios Adquiridos Antioquia Art. 111 Ley 99/1993 (`PREDIOS_ADQUIRIDOS_ANTIOQUIA_optimizado.geojson`)
       * Áreas Protegidas de Antioquia — SIDAP (`AreasProtegidasSIDAP.json`)
       * Capas WMS oficiales del Distrito de Medellín (Restauración/Protección Ambiental,
         Predios con Beneficio Tributario e Intervenciones Recurso Hídrico)
@@ -335,11 +335,13 @@ def construir_mapa_fractal_folium(
         ).add_to(m)
 
     stats = {
+        "disponible": True,
         "n_segmentos": 0,
         "n_nodos": 0,
         "n_predios_cuencaverde": 0,
         "n_predios_art111": 0,
         "n_areas_sidap": 0,
+        "nombres_sidap": [],
         "n_predios_extra": 0,
     }
 
@@ -375,6 +377,8 @@ def construir_mapa_fractal_folium(
                 (str(row[c]) for c in ("NOMBRE", "nombre", "NOMBRE_AP", "NOM_AP") if c in row.index and str(row[c]).strip() not in ("", "nan", "None")),
                 "Área Protegida SIDAP",
             )
+            if nom_ap and nom_ap != "Área Protegida SIDAP" and nom_ap not in stats["nombres_sidap"]:
+                stats["nombres_sidap"].append(nom_ap)
             folium.GeoJson(
                 data={"type": "Feature", "geometry": geom.__geo_interface__, "properties": {}},
                 style_function=lambda _: {
@@ -660,6 +664,66 @@ def _cargar_geojson_url_cacheado(url: str) -> gpd.GeoDataFrame:
         return gpd.GeoDataFrame()
 
 
+def resumir_contexto_conservacion_territorio(
+    gdf_poligono: Any = None,
+    bbox_wgs84: Optional[Tuple[float, float, float, float]] = None,
+    gdf_predios_externo: Any = None,
+) -> Dict[str, Any]:
+    """
+    Calcula de forma ligera y cacheada el contexto territorial de conservación (Áreas SIDAP,
+    Predios Art. 111 Antioquia y Predios Ejecutados SIHCLI) alrededor del territorio activo
+    para nutrir la Lectura Científica Integrada (DFI).
+    """
+    res = {
+        "disponible": False,
+        "n_areas_sidap": 0,
+        "nombres_sidap": [],
+        "n_predios_art111": 0,
+        "n_predios_cuencaverde": 0,
+        "n_predios_extra": 0,
+    }
+    g_poly = _normalizar_gdf_wgs84(gdf_poligono)
+    if g_poly.empty and bbox_wgs84 is None:
+        return res
+
+    res["disponible"] = True
+    try:
+        g_sid_all = _cargar_geojson_url_cacheado(URL_AREAS_PROTEGIDAS_SIDAP)
+        g_sid = filtrar_predios_en_entorno(g_sid_all, bbox_wgs84=bbox_wgs84, gdf_poligono=g_poly, margen_deg=0.025, max_features=120)
+        res["n_areas_sidap"] = len(g_sid)
+        noms = []
+        for _, row in g_sid.iterrows():
+            nm = next(
+                (str(row[c]).strip() for c in ("NOMBRE", "nombre", "NOMBRE_AP", "NOM_AP") if c in row.index and str(row[c]).strip() not in ("", "nan", "None")),
+                "",
+            )
+            if nm and nm not in noms:
+                noms.append(nm)
+        res["nombres_sidap"] = noms[:5]
+    except Exception:
+        pass
+
+    try:
+        g_111_all = _cargar_geojson_url_cacheado(URL_PREDIOS_ART111_ANTIOQUIA)
+        g_111 = filtrar_predios_en_entorno(g_111_all, bbox_wgs84=bbox_wgs84, gdf_poligono=g_poly, margen_deg=0.015, max_features=350)
+        res["n_predios_art111"] = len(g_111)
+    except Exception:
+        pass
+
+    try:
+        g_cv_all = (
+            gdf_predios_externo
+            if (gdf_predios_externo is not None and not getattr(gdf_predios_externo, "empty", True))
+            else _cargar_geojson_url_cacheado(URL_PREDIOS_EJECUTADOS_SUPABASE)
+        )
+        g_cv = filtrar_predios_en_entorno(g_cv_all, bbox_wgs84=bbox_wgs84, gdf_poligono=g_poly)
+        res["n_predios_cuencaverde"] = len(g_cv)
+    except Exception:
+        pass
+
+    return res
+
+
 def render_visor_cartografico_fractal(
     nombre_territorio: str,
     gdf_poligono: Any = None,
@@ -669,7 +733,7 @@ def render_visor_cartografico_fractal(
     en_medellin: bool = True,
     color_acento: str = "#0f766e",
     key_prefix: str = "ft_map",
-) -> None:
+) -> Dict[str, Any]:
     """
     Renderiza el Visor Cartográfico Interactivo (Satélite, OSM, Esri Claro, Topográfico,
     Ortofoto 2024, Relieve LiDAR, SIDAP, Predios Art. 111, Predios Conservación y Fullscreen).
@@ -685,7 +749,7 @@ def render_visor_cartografico_fractal(
     )
 
     if not tiene_poly and not tiene_red_wgs and bbox_wgs84 is None:
-        return
+        return {}
 
     st.divider()
     st.markdown("### 🗺️ Visor Cartográfico Interactivo (Satélite, OSM, Áreas SIDAP y Predios Art. 111)")
@@ -799,3 +863,4 @@ def render_visor_cartografico_fractal(
     if stats["n_predios_extra"] > 0:
         resumen_capas.append(f"Predios GeoJSON extra: **{stats['n_predios_extra']}**")
     st.caption(" · ".join(resumen_capas) + " · Usa el ícono de capas (`↗`) para alternar fondos y capas WMS.")
+    return stats

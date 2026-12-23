@@ -432,26 +432,47 @@ def _reducir_a_grafo_topologico(
 
 
 def _encontrar_raiz_y_asimetria(
-    G_topo: nx.Graph, mask: np.ndarray
+    G_topo: nx.Graph,
+    mask: np.ndarray,
+    tipologia: str = "vegetacion",
 ) -> Tuple[Tuple[int, int], float]:
-    """Ubica la base/desembocadura y calcula la asimetría lateral."""
+    """
+    Ubica la base/desembocadura y calcula la asimetría lateral.
+    En `hidrologia`, la desembocadura puede orientarse hacia cualquier punto cardinal,
+    por lo que se prioriza el extremo terminal (grado 1) del cauce de mayor ancho (radio).
+    """
     ys_m, xs_m = np.where(mask)
     if len(ys_m) == 0 or G_topo.number_of_nodes() == 0:
         return (0, 0), 0.0
 
     y_max, y_min = int(ys_m.max()), int(ys_m.min())
-    x_span = max(1, int(xs_m.max() - xs_m.min()))
+    x_max, x_min = int(xs_m.max()), int(xs_m.min())
+    x_span = max(1, x_max - x_min)
     altura = max(1, y_max - y_min)
 
     franja_base = ys_m >= (y_max - 0.12 * altura)
     x_eje_tronco = float(np.median(xs_m[franja_base]))
 
-    # Si hay varias componentes, buscar la raíz dentro de la componente más grande
     comp_mayor = max(nx.connected_components(G_topo), key=len)
-    raiz = min(
-        comp_mayor,
-        key=lambda p: ((y_max - p[0]) / altura) * 2.0 + (abs(p[1] - x_eje_tronco) / x_span),
-    )
+
+    if str(tipologia).lower() == "hidrologia":
+        terminales = [n for n in comp_mayor if G_topo.degree(n) == 1]
+        if terminales:
+            def _score_desembocadura(n: Tuple[int, int]) -> Tuple[float, float]:
+                r_nod = float(G_topo.nodes[n].get("radio", 0.0))
+                r_aristas = [float(G_topo[n][nb].get("radio", 0.0)) for nb in G_topo.neighbors(n)]
+                r_eff = max([r_nod] + r_aristas)
+                dist_cent = math.hypot((n[0] - 0.5 * (y_min + y_max)) / altura, (n[1] - 0.5 * (x_min + x_max)) / x_span)
+                return (round(r_eff, 3), dist_cent)
+
+            raiz = max(terminales, key=_score_desembocadura)
+        else:
+            raiz = max(comp_mayor, key=lambda n: float(G_topo.nodes[n].get("radio", 0.0)))
+    else:
+        raiz = min(
+            comp_mayor,
+            key=lambda p: ((y_max - p[0]) / altura) * 2.0 + (abs(p[1] - x_eje_tronco) / x_span),
+        )
 
     en_copa = ys_m <= (y_min + 0.75 * altura)
     xs_copa = xs_m[en_copa] if np.any(en_copa) else xs_m
@@ -576,6 +597,7 @@ def analizar_topologia_ramificacion(
     mask: np.ndarray,
     min_espolon_px: int = 5,
     conservar_multicomponentes: bool = False,
+    tipologia: str = "vegetacion",
 ) -> Tuple[np.ndarray, List[Tuple[int, int]], Dict[str, Any]]:
     """
     Extrae esqueleto medial, grafo topológico, porosidad, rugosidad, asimetría,
@@ -627,7 +649,7 @@ def analizar_topologia_ramificacion(
             "perimetro_px": perimetro_px,
         }
 
-    raiz, asimetria_copa = _encontrar_raiz_y_asimetria(G_topo, mask)
+    raiz, asimetria_copa = _encontrar_raiz_y_asimetria(G_topo, mask, tipologia=tipologia)
     arbol = nx.bfs_tree(G_topo, source=raiz)
     orden_max, rb, conteo_ordenes, ordenes_nodos = _calcular_horton_strahler(arbol)
 
@@ -670,7 +692,42 @@ def analizar_topologia_ramificacion(
                     dv_n = round(float(rho_dv), 3)
                     razones_dv.append(float(rho_dv))
 
-            if len(hijos) == 2:
+            es_hidro = str(tipologia).lower() == "hidrologia"
+            if es_hidro:
+                # En hidrología, en toda confluencia (grado >= 3) los dos tributarios entrantes
+                # forman el ángulo agudo de confluencia (Seybold/Howard <= 90°), excluyendo los
+                # ángulos suplementarios obtusos con el cauce saliente aguas abajo.
+                vecinos_inc = list(G_topo.neighbors(nodo))
+                vecs_inc = []
+                for nb in vecinos_inc:
+                    cam = G_topo[nodo][nb]["camino"]
+                    d_ini = math.hypot(cam[0][0] - nodo[0], cam[0][1] - nodo[1])
+                    d_fin = math.hypot(cam[-1][0] - nodo[0], cam[-1][1] - nodo[1])
+                    pts = cam if d_ini <= d_fin else list(reversed(cam))
+                    if len(pts) >= 4:
+                        i_start = min(2, len(pts) - 2)
+                        i_end = min(len(pts) - 1, max(i_start + 3, int(len(pts) * 0.65)))
+                        v = np.array(
+                            [pts[i_end][1] - pts[i_start][1], pts[i_end][0] - pts[i_start][0]],
+                            dtype=float,
+                        )
+                        nm = np.linalg.norm(v)
+                        if nm > 0:
+                            vecs_inc.append(v / nm)
+                if len(vecs_inc) >= 2:
+                    pares_deg = []
+                    for i_v in range(len(vecs_inc)):
+                        for j_v in range(i_v + 1, len(vecs_inc)):
+                            cos_t = float(np.clip(np.dot(vecs_inc[i_v], vecs_inc[j_v]), -1.0, 1.0))
+                            pares_deg.append(math.degrees(math.acos(cos_t)))
+                    if pares_deg:
+                        theta_agudo = min(pares_deg)
+                        if theta_agudo > 90.0:
+                            theta_agudo = 180.0 - theta_agudo
+                        if 5.0 <= theta_agudo <= 90.0:
+                            ang_n = round(float(theta_agudo), 1)
+                            angulos.append(theta_agudo)
+            elif len(hijos) == 2:
                 vecs = []
                 for h in hijos:
                     cam = G_topo[nodo][h]["camino"]
@@ -1236,6 +1293,7 @@ def ejecutar_analisis_fractal_completo(
         seg["mask"],
         min_espolon_px=min_espolon_px,
         conservar_multicomponentes=conservar_multi,
+        tipologia=tipologia,
     )
     grafo_data = res_topo.pop("_grafo_data", None)
 
@@ -1299,6 +1357,393 @@ def ejecutar_analisis_fractal_completo(
         "diagnostico": diagnostico,
         "puente_ecohidrologico": puente_eco,
         "grafo_data": grafo_data,
+    }
+
+
+# ==============================================================================
+# 6B. MOTOR DE LECTURA CIENTÍFICA INTEGRADA DINÁMICA (DFI TERRITORIAL)
+# ==============================================================================
+def azimut_a_eje_cardinal(az_deg: Optional[float]) -> str:
+    """Convierte un azimut axial [0°, 180°) a su eje cardinal (p. ej. 109.2° -> ESE–ONO)."""
+    if az_deg is None:
+        return "sin eje dominante"
+    try:
+        a = float(az_deg) % 180.0
+    except Exception:
+        return "sin eje dominante"
+    sectores = [
+        (11.25, "N–S"),
+        (33.75, "NNE–SSO"),
+        (56.25, "NE–SO"),
+        (78.75, "ENE–OSO"),
+        (101.25, "E–O"),
+        (123.75, "ESE–ONO"),
+        (146.25, "SE–NO"),
+        (168.75, "SSE–NNO"),
+        (180.1, "N–S"),
+    ]
+    for lim, nombre in sectores:
+        if a < lim:
+            return nombre
+    return "N–S"
+
+
+def generar_lectura_cientifica_integrada(
+    nombre_territorio: str,
+    tipologia: str,
+    subtipo: str,
+    metricas: Dict[str, Any],
+    metricas_escaladas: Optional[Dict[str, Any]] = None,
+    diagnostico: Optional[Dict[str, Any]] = None,
+    zona_vida: str = "No determinada",
+    contexto_conservacion: Optional[Dict[str, Any]] = None,
+    historial_multicapa: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Sintetiza dinámicamente una Lectura Científica Integrada (DFI) cruzando:
+      1. Morfometría y estructura del dominio activo (D2D, Λ, R, azimut cardinal, H, Rb,
+         ángulo agudo de confluencia/ramificación, sinuosidad, Da Vinci y densidad física).
+      2. Integración multicapa con otras capas analizadas del mismo territorio en la sesión
+         (p. ej. Red D8 + Relieve LiDAR + Ortofoto 2024 / Bosque / Huella Urbana).
+      3. Contexto territorial de conservación (Áreas Protegidas SIDAP, Predios Art. 111
+         Ley 99/1993 y Predios Conservación SIHCLI en el entorno inmediato).
+      4. Implicación operativa para gestión hídrica y ordenamiento territorial.
+    """
+    tip_id = str(tipologia or "vegetacion").lower().strip()
+    tip_info = ft.obtener_tipologia(tip_id)
+    sub_info = ft.obtener_subtipo(tip_id, subtipo)
+    me = metricas_escaladas or metricas.get("metricas_escaladas") or {}
+    ctx = contexto_conservacion or {}
+    hist = historial_multicapa or {}
+
+    def _f(v: Any, dec: int = 2) -> str:
+        if v is None:
+            return "N/D"
+        try:
+            fv = float(v)
+            if math.isnan(fv) or math.isinf(fv):
+                return "N/D"
+            return f"{fv:.{dec}f}"
+        except Exception:
+            return str(v)
+
+    d2 = metricas.get("dimension_fractal_2d")
+    r2 = metricas.get("r2_ajuste")
+    lac = metricas.get("lacunaridad_media")
+    por = metricas.get("porosidad_optica_pct")
+    ord_m = metricas.get("orden_strahler_max", 1)
+    rb = metricas.get("relacion_bifurcacion_rb")
+    ang = metricas.get("angulo_mediano_deg")
+    dv = metricas.get("razon_davinci_mediana")
+    sinu = metricas.get("sinuosidad_media")
+    aniso = metricas.get("anisotropia_direccional")
+    az = metricas.get("azimut_dominante_deg")
+    eje = azimut_a_eje_cardinal(az)
+    ent = metricas.get("entropia_orientacion")
+    n_seg = int(metricas.get("n_segmentos_red", 0) or 0)
+    n_bif = int(metricas.get("nodos_bifurcacion", 0) or 0)
+    n_cic = int(metricas.get("n_ciclos_cerrados", 0) or 0)
+    k_med = metricas.get("grado_medio_nodos")
+
+    calibrada = bool(me.get("escala_calibrada"))
+    dens = me.get("densidad_red_dominio") if calibrada else None
+    u_dens = me.get("unidad_densidad", "")
+    nom_dens = me.get("nombre_metrica_densidad", "Densidad de red")
+    l_tot = me.get("longitud_total_red") if calibrada else None
+    u_len = me.get("unidad", "")
+    a_hull = me.get("area_dominio_hull") if calibrada else None
+    u_area = me.get("unidad_area", "")
+
+    bloques: List[Dict[str, str]] = []
+
+    # 1. Lectura Morfométrica y Estructural del Dominio Activo
+    if tip_id == "hidrologia":
+        nivel_r = (
+            "muy alta" if (aniso is not None and aniso >= 0.55)
+            else ("marcada" if (aniso is not None and aniso >= 0.35) else "baja (patrón dendrítico libre)")
+        )
+        nivel_h = (
+            "baja" if (ent is not None and ent < 0.55)
+            else ("moderada-baja" if (ent is not None and ent < 0.72) else "alta (distribución omnidireccional)")
+        )
+        tipo_cauce = (
+            "encajonada y rectilínea siguiendo el gradiente fuerte"
+            if (sinu is not None and sinu < 1.15)
+            else ("transicional con curvas moderadas" if (sinu is not None and sinu < 1.30) else "meándrica de baja pendiente")
+        )
+        rb_txt = f"jerarquía de Orden {ord_m}"
+        if rb is not None:
+            if 3.0 <= rb <= 5.0:
+                rb_txt = f"cumpliendo la ley de Horton–Strahler (Orden {ord_m}, Rb = {_f(rb, 2)}, dentro del rango de equilibrio fluvial OCN 3.0–5.0)"
+            elif rb < 3.0:
+                rb_txt = f"con relación de bifurcación compacta (Orden {ord_m}, Rb = {_f(rb, 2)}), típica de cuencas alargadas o tributarios de cabecera"
+            else:
+                rb_txt = f"con relación de bifurcación elevada (Orden {ord_m}, Rb = {_f(rb, 2)}), indicativa de fuerte control estructural o elongación"
+        ang_txt = (
+            f" Los ángulos agudos de confluencia (mediana {_f(ang, 1)}°) "
+            + (
+                "evidencian confluencias cerradas de fuerte gradiente topográfico (régimen torrencial)."
+                if ang < 50.0
+                else ("concuerdan con cuencas húmedas en equilibrio erosivo (Seybold/Howard 45°–72°)." if ang <= 75.0 else "sugieren intersecciones casi ortogonales controladas por fracturamiento.")
+            )
+            if ang is not None
+            else ""
+        )
+        dd_txt = (
+            f" A escala real se cuantifican {_f(l_tot, 2)} {u_len} de cauces en {_f(a_hull, 2)} {u_area} "
+            f"({nom_dens} = {_f(dens, 2)} {u_dens})."
+            if calibrada
+            else ""
+        )
+        txt_b1 = (
+            f"La combinación de anisotropía {nivel_r} (R = {_f(aniso, 2)}), azimut dominante {_f(az, 1)}° "
+            f"(eje {eje}), entropía direccional {nivel_h} (H = {_f(ent, 2)}) y sinuosidad {_f(sinu, 3)} "
+            f"indica que la red de {nombre_territorio} desciende {tipo_cauce}, con complejidad fractal "
+            f"D₂D = {_f(d2, 3)} (R² = {_f(r2, 4)}) y lacunaridad Λ = {_f(lac, 2)}, {rb_txt}.{ang_txt}{dd_txt}"
+        )
+        bloques.append({
+            "titulo": "Control estructural del drenaje y dinámica fluvial",
+            "icono": "🌊",
+            "acento": "#0284c7",
+            "texto": txt_b1,
+        })
+
+    elif tip_id == "relieve":
+        nivel_r = "fuerte alineamiento tectónico/estructural" if (aniso is not None and aniso >= 0.35) else "disección multidireccional del terreno"
+        p21_txt = f" con intensidad estructural {nom_dens} = {_f(dens, 2)} {u_dens} ({_f(l_tot, 2)} {u_len} en {_f(a_hull, 2)} {u_area})" if calibrada else ""
+        txt_b1 = (
+            f"El relieve de {nombre_territorio} exhibe {nivel_r} (D₂D = {_f(d2, 3)}, R² = {_f(r2, 4)}, "
+            f"anisotropía R = {_f(aniso, 2)}, azimut dominante {_f(az, 1)}° en eje {eje}, entropía H = {_f(ent, 2)}), "
+            f"con {n_seg:,} segmentos topográficos y {n_bif:,} nodos de intersección{p21_txt}. "
+            f"La presencia de {n_cic:,} bucles/bloques cerrados y lacunaridad Λ = {_f(lac, 2)} refleja "
+            f"{'una alta densidad de quiebres de pendiente, filos y micro-valles incisos' if (n_seg >= 150 or (d2 is not None and d2 >= 1.50)) else 'formas de vertiente más amplias y continuas'}."
+        )
+        bloques.append({
+            "titulo": "Disección topográfica y control morfoestructural",
+            "icono": "🏔️",
+            "acento": "#b45309",
+            "texto": txt_b1,
+        })
+
+    elif tip_id == "paisaje":
+        estado_frag = (
+            "matriz boscosa/natural altamente continua y compacta"
+            if (por is not None and por < 35.0 and (lac is not None and lac < 2.2))
+            else (
+                "mosaico heterogéneo en transición con corredores y claros intermedios"
+                if (por is not None and por < 65.0)
+                else "paisaje altamente fragmentado con parches dispersos y alta exposición de borde"
+            )
+        )
+        dens_txt = f" La densidad de corredores/bordes alcanza {_f(dens, 2)} {u_dens} ({_f(l_tot, 2)} {u_len} sobre {_f(a_hull, 2)} {u_area})." if calibrada else ""
+        txt_b1 = (
+            f"En {nombre_territorio} se identifica una {estado_frag}: D₂D = {_f(d2, 3)} (R² = {_f(r2, 4)}), "
+            f"lacunaridad Λ = {_f(lac, 2)} y porosidad óptica de {_f(por, 1)}%. La red ecológica de cobertura "
+            f"alcanza Orden {ord_m} (Rb = {_f(rb, 2)}), con {n_cic:,} circuitos cerrados de conectividad y "
+            f"orientación dominante {_f(az, 1)}° (eje {eje}, R = {_f(aniso, 2)}).{dens_txt}"
+        )
+        bloques.append({
+            "titulo": "Estructura del mosaico natural y conectividad ecológica",
+            "icono": "🗺️",
+            "acento": "#0f766e",
+            "texto": txt_b1,
+        })
+
+    elif tip_id == "urbano":
+        trama = (
+            "trama altamente ortogonal/planificada"
+            if (ent is not None and ent < 0.58)
+            else ("trama mixta (ejes estructurantes con adaptación a ladera)" if (ent is not None and ent < 0.80) else "trama orgánica de ladera con alta dispersión direccional")
+        )
+        dens_txt = f" Densidad vial/construida: {_f(dens, 2)} {u_dens} ({_f(l_tot, 2)} {u_len} en {_f(a_hull, 2)} {u_area})." if calibrada else ""
+        txt_b1 = (
+            f"La morfología urbana de {nombre_territorio} muestra una {trama} según la entropía de Boeing "
+            f"(H = {_f(ent, 2)}, eje dominante {eje} a {_f(az, 1)}°), con compacidad fractal D₂D = {_f(d2, 3)} "
+            f"(R² = {_f(r2, 4)}), porosidad verde/libre de {_f(por, 1)}%, {n_cic:,} ciclos/manzanas y grado medio "
+            f"de intersección k = {_f(k_med, 2)}.{dens_txt}"
+        )
+        bloques.append({
+            "titulo": "Morfología urbana, ordenamiento vial e impermeabilidad",
+            "icono": "🏙️",
+            "acento": "#7c3aed",
+            "texto": txt_b1,
+        })
+
+    elif tip_id == "vegetacion":
+        dv_txt = (
+            f"con razón de Da Vinci ρ = {_f(dv, 2)} "
+            + ("(conservación óptima del área vascular, mínima resistencia hidráulica)" if (0.85 <= dv <= 1.18) else "(desviación adaptativa por poda, viento o solapamiento 2D)")
+            if dv is not None
+            else "sin estimación concluyente de Da Vinci"
+        )
+        txt_b1 = (
+            f"La arquitectura vegetal analizada en {nombre_territorio} ({sub_info['nombre']}) presenta "
+            f"D₂D = {_f(d2, 3)} (R² = {_f(r2, 4)}), lacunaridad Λ = {_f(lac, 2)} y porosidad óptica de {_f(por, 1)}%, "
+            f"jerarquía Horton–Strahler Orden {ord_m} (Rb = {_f(rb, 2)}), ángulo mediano de ramificación "
+            f"{_f(ang, 1)}° y {dv_txt}."
+        )
+        bloques.append({
+            "titulo": "Arquitectura del dosel, eficiencia hidráulica y biomecánica",
+            "icono": "🌳",
+            "acento": "#15803d",
+            "texto": txt_b1,
+        })
+
+    else:
+        dens_txt = f" ({nom_dens}: {_f(dens, 2)} {u_dens})." if calibrada else "."
+        txt_b1 = (
+            f"El análisis morfométrico de {nombre_territorio} ({tip_info['nombre']} — {sub_info['nombre']}) "
+            f"registra D₂D = {_f(d2, 3)} (R² = {_f(r2, 4)}), lacunaridad Λ = {_f(lac, 2)}, porosidad {_f(por, 1)}%, "
+            f"Orden {ord_m} (Rb = {_f(rb, 2)}), eje dominante {eje} ({_f(az, 1)}°, R = {_f(aniso, 2)}, H = {_f(ent, 2)}) "
+            f"y {n_cic:,} ciclos cerrados{dens_txt}"
+        )
+        bloques.append({
+            "titulo": f"Síntesis morfométrica — {tip_info['nombre']}",
+            "icono": tip_info["icono"],
+            "acento": tip_info["color_hex"],
+            "texto": txt_b1,
+        })
+
+    # 2. Integración Multicapa del Territorio (sesión activa)
+    otras_capas = {k: v for k, v in hist.items() if k != tip_id and isinstance(v, dict)}
+    if otras_capas:
+        partes_mc: List[str] = []
+        if "hidrologia" in otras_capas:
+            ch = otras_capas["hidrologia"]
+            partes_mc.append(
+                f"drenaje D8 (D₂D={_f(ch.get('d2'), 3)}, Orden {ch.get('orden', '?')}, Rb={_f(ch.get('rb'), 2)}, "
+                f"eje {azimut_a_eje_cardinal(ch.get('az'))})"
+            )
+        if "relieve" in otras_capas:
+            cr = otras_capas["relieve"]
+            partes_mc.append(
+                f"relieve/LiDAR ({cr.get('n_seg', 0):,} segmentos y {cr.get('n_bif', 0):,} nodos, "
+                f"D₂D={_f(cr.get('d2'), 3)}, eje {azimut_a_eje_cardinal(cr.get('az'))})"
+            )
+        if "paisaje" in otras_capas:
+            cp = otras_capas["paisaje"]
+            partes_mc.append(
+                f"cobertura natural/ortofoto (D₂D={_f(cp.get('d2'), 3)}, Λ={_f(cp.get('lac'), 2)}, "
+                f"porosidad {_f(cp.get('por'), 1)}%)"
+            )
+        if "urbano" in otras_capas:
+            cu = otras_capas["urbano"]
+            partes_mc.append(
+                f"huella urbana (D₂D={_f(cu.get('d2'), 3)}, entropía H={_f(cu.get('ent'), 2)}, "
+                f"{cu.get('n_cic', 0)} ciclos)"
+            )
+        if "vegetacion" in otras_capas:
+            cv = otras_capas["vegetacion"]
+            partes_mc.append(
+                f"dosel vegetal (D₂D={_f(cv.get('d2'), 3)}, ρ_DV={_f(cv.get('dv'), 2)})"
+            )
+        if partes_mc:
+            bloques.append({
+                "titulo": "Integración multicapa en el territorio activo",
+                "icono": "🧩",
+                "acento": "#4f46e5",
+                "texto": (
+                    f"Al cruzar la capa actual ({tip_info['nombre']}) con las capas previas analizadas en esta sesión "
+                    f"para {nombre_territorio} —{'; '.join(partes_mc)}— se consolida una lectura tridimensional "
+                    f"que vincula forma topográfica, red de escorrentía y matriz de coberturas bajo una misma referencia WGS84."
+                ),
+            })
+
+    # 3. Contexto de Conservación (SIDAP + Art. 111 + CuencaVerde)
+    n_sidap = int(ctx.get("n_areas_sidap", 0) or 0)
+    noms_sidap = [str(x) for x in (ctx.get("nombres_sidap") or []) if str(x).strip()][:3]
+    n_art111 = int(ctx.get("n_predios_art111", 0) or 0)
+    n_cv = int(ctx.get("n_predios_cuencaverde", 0) or 0)
+    n_ext = int(ctx.get("n_predios_extra", 0) or 0)
+
+    if any(v > 0 for v in (n_sidap, n_art111, n_cv, n_ext)) or ctx.get("disponible"):
+        frases_cons: List[str] = []
+        if n_sidap > 0:
+            det_s = f" ({', '.join(noms_sidap)})" if noms_sidap else ""
+            frases_cons.append(
+                f"{n_sidap} área{'s' if n_sidap != 1 else ''} protegida{'s' if n_sidap != 1 else ''} SIDAP{det_s}"
+            )
+        if n_cv > 0:
+            frases_cons.append(f"{n_cv} predio{'s' if n_cv != 1 else ''} de conservación/ejecutados (SIHCLI)")
+        if n_art111 > 0:
+            frases_cons.append(f"{n_art111} predio{'s' if n_art111 != 1 else ''} adquirido{'s' if n_art111 != 1 else ''} bajo Art. 111 Ley 99/1993")
+        if n_ext > 0:
+            frases_cons.append(f"{n_ext} predio{'s' if n_ext != 1 else ''} adicionales del Distrito cargados")
+
+        if frases_cons:
+            txt_cons = (
+                f"El territorio analizado ({nombre_territorio}; zona de vida: {zona_vida}) se articula espacialmente "
+                f"con {', '.join(frases_cons)} en su área de influencia inmediata, configurando nodos clave "
+                f"para recarga hídrica, regulación de crecientes y conectividad ecológica."
+            )
+        else:
+            txt_cons = (
+                f"En el entorno inmediato de {nombre_territorio} (zona de vida: {zona_vida}) no se registran "
+                f"traslapes directos con polígonos SIDAP, Art. 111 departamental ni predios ejecutados en la base actual; "
+                f"esto resalta la prioridad de estrategias complementarias de infraestructura verde-azul, retiros de quebrada y acuerdos voluntarios."
+            )
+        bloques.append({
+            "titulo": "Recarga hídrica y gobernanza de conservación (SIDAP · Art. 111)",
+            "icono": "🛡️",
+            "acento": "#059669",
+            "texto": txt_cons,
+        })
+
+    # 4. Implicación Operativa para Gestión Hídrica / Ordenamiento
+    if tip_id == "hidrologia":
+        if (aniso is not None and aniso >= 0.45) and (sinu is not None and sinu < 1.20):
+            imp_txt = (
+                "Priorizar protección de cabeceras, restauración de rondas hídricas en el eje dominante "
+                f"{eje} y monitoreo de crecientes súbitas (tiempos de concentración cortos por encajonamiento estructural)."
+            )
+        else:
+            imp_txt = (
+                "Conservar la continuidad lateral de las planicies/retiros de cauce y fortalecer la cobertura "
+                "vegetal en tributarios de Orden 1–2 para amortiguar picos de escorrentía y carga de sedimentos."
+            )
+    elif tip_id == "relieve":
+        imp_txt = (
+            "Integrar los lineamientos y quiebres de pendiente vectorizados en la zonificación de recarga "
+            "hídrica y susceptibilidad a movimientos en masa, protegiendo filos divisores y zonas de nacimiento."
+        )
+    elif tip_id == "urbano":
+        if por is not None and por < 35.0:
+            imp_txt = (
+                "Baja porosidad permeable: priorizar Sistemas Urbanos de Drenaje Sostenible (SUDS), "
+                "parques esponja y corredores arbóreos transversales para reducir escorrentía pico e isla de calor."
+            )
+        else:
+            imp_txt = (
+                "Aprovechar los vacíos permeables existentes para consolidar corredores verde-azules "
+                "continuos conectados a la red de quebradas y retiros urbanos."
+            )
+    elif tip_id == "paisaje":
+        imp_txt = (
+            "Priorizar corredores riparios y conectores biológicos que reduzcan la lacunaridad (Λ) "
+            "entre remanentes boscosos y enlacen los fragmentos de cabecera con áreas protegidas SIDAP/Art. 111."
+        )
+    else:
+        imp_txt = (
+            "Transferir los parámetros arquitectónicos medidos hacia los modelos ecohidrológicos (Dosel/PTAP) "
+            "y registrar la ficha en la Fractaloteca PostGIS para seguimiento multitemporal y cuentas SEEA-EA."
+        )
+
+    bloques.append({
+        "titulo": "Implicación para gestión hídrica y ordenamiento territorial",
+        "icono": "🧭",
+        "acento": "#0f766e",
+        "texto": imp_txt,
+    })
+
+    sintesis_md = "\n\n".join(f"**{b['icono']} {b['titulo']}:** {b['texto']}" for b in bloques)
+    sintesis_plana = " ".join(f"{b['titulo']}: {b['texto']}" for b in bloques)
+
+    return {
+        "titulo": f"Lectura Científica Integrada (DFI) — {nombre_territorio}",
+        "subtitulo": f"{tip_info['icono']} {tip_info['nombre']} · {sub_info['nombre']} · Zona de vida: {zona_vida}",
+        "bloques": bloques,
+        "sintesis_ejecutiva": sintesis_plana,
+        "texto_markdown": sintesis_md,
     }
 
 
