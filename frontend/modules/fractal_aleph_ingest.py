@@ -447,6 +447,7 @@ def renderizar_capa_cobertura_png(
     objetivo_mask: np.ndarray,
     color_objetivo: Tuple[int, int, int] = (22, 92, 52),
     color_fondo_poligono: Tuple[int, int, int] = (238, 242, 236),
+    min_target_dim: int = 256,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """Renderiza una capa binaria nítida de cobertura (bosque o huella urbana) sobre fondo claro."""
     h, w = cov_arr.shape
@@ -455,12 +456,22 @@ def renderizar_capa_cobertura_png(
     obj = valid_mask & objetivo_mask
     img_rgb[obj] = list(color_objetivo)
 
+    img = Image.fromarray(img_rgb)
+    out_w, out_h = w, h
+    if max(h, w) < min_target_dim and max(h, w) > 0:
+        sc = float(min_target_dim) / float(max(h, w))
+        out_w = max(w, int(round(w * sc)))
+        out_h = max(h, int(round(h * sc)))
+        img = img.resize((out_w, out_h), Image.NEAREST)
+
     pct_obj = float(np.count_nonzero(obj) / max(1, int(np.count_nonzero(valid_mask))) * 100.0)
     buf = io.BytesIO()
-    Image.fromarray(img_rgb).save(buf, format="PNG", optimize=True)
+    img.save(buf, format="PNG", optimize=True)
     return buf.getvalue(), {
         "pct_objetivo_uea": round(pct_obj, 2),
         "n_px_objetivo": int(np.count_nonzero(obj)),
+        "native_size": (w, h),
+        "out_size": (out_w, out_h),
     }
 
 
@@ -810,6 +821,306 @@ def _identificar_clases_natural_urbano() -> Tuple[set, set]:
     return {9, 10}, {1}
 
 
+# ==============================================================================
+# 3B. INGESTA DIRECTA REST/WMS ALTA RESOLUCIÓN — DISTRITO DE MEDELLÍN (2024 10cm / LiDAR)
+# ==============================================================================
+MEDELLIN_BBOX_WGS84 = (-75.78, 6.12, -75.43, 6.42)
+WMS_MEDELLIN_ORTOFOTO_2024 = (
+    "https://www.medellin.gov.co/servidormapas/services/ServiciosImagen/"
+    "Ortofoto_Medellin_2024/ImageServer/WMSServer"
+)
+REST_MEDELLIN_ORTOFOTO_2024 = (
+    "https://www.medellin.gov.co/servidormapas/rest/services/ServiciosImagen/"
+    "Ortofoto_Medellin_2024/ImageServer/exportImage"
+)
+WMS_MEDELLIN_RELIEVE_LIDAR = (
+    "https://www.medellin.gov.co/servidormapas/services/ServiciosImagen/"
+    "Modelo_digital_de_iluminacion_Medellin/ImageServer/WMSServer"
+)
+REST_MEDELLIN_RELIEVE_LIDAR = (
+    "https://www.medellin.gov.co/servidormapas/rest/services/ServiciosImagen/"
+    "Modelo_digital_de_iluminacion_Medellin/ImageServer/exportImage"
+)
+_HEADERS_NAVEGADOR_MEDELLIN = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.medellin.gov.co/",
+    "Accept": "image/png,image/jpeg,image/*,*/*;q=0.8",
+}
+_CACHE_WMS_LAYER_NAMES: Dict[str, List[str]] = {}
+
+
+def poligono_en_cobertura_medellin(gdf_poligono: Any) -> bool:
+    """Devuelve True si el polígono activo de Aleph intersecta la cobertura WMS de Medellín."""
+    if gdf_poligono is None or getattr(gdf_poligono, "empty", True):
+        return False
+    try:
+        import pyproj
+        z = gdf_poligono.copy()
+        b_raw = tuple(float(v) for v in z.total_bounds)
+        if z.crs is None:
+            z = z.set_crs(epsg=_inferir_epsg_por_coordenadas(b_raw))
+        else:
+            c2d = _extraer_crs_2d_seguro(z.crs)
+            if c2d is not None:
+                z = z.set_crs(c2d, allow_override=True)
+        z_wgs = z.to_crs(pyproj.CRS.from_proj4(_PROJ4_WGS84))
+        bw = tuple(float(v) for v in z_wgs.total_bounds)
+        return _bounds_se_intersectan(bw, MEDELLIN_BBOX_WGS84)
+    except Exception:
+        return False
+
+
+def descubrir_capas_wms_medellin(wms_url: str, timeout: int = 12) -> List[str]:
+    """
+    Consulta GetCapabilities del servicio WMS de ArcGIS ImageServer y extrae el/los `<Name>`
+    reales de las capas (p.ej. `Ortofoto_Medellin_2024:None` o `Ortofoto_Medellin_2024`),
+    evitando el error OGC `application/vnd.ogc.se_xml` al pedir `LAYERS=0`.
+    """
+    if wms_url in _CACHE_WMS_LAYER_NAMES:
+        return _CACHE_WMS_LAYER_NAMES[wms_url]
+
+    nombres: List[str] = []
+    # Nombre inferido desde la URL del servicio (fallback inmediato)
+    partes = [p for p in wms_url.split("/") if p]
+    svc_name = ""
+    for i, p in enumerate(partes):
+        if p.lower() in ("imageserver", "mapserver") and i > 0:
+            svc_name = partes[i - 1]
+            break
+
+    try:
+        import xml.etree.ElementTree as ET
+        import requests
+
+        r = requests.get(
+            wms_url,
+            params={"SERVICE": "WMS", "REQUEST": "GetCapabilities"},
+            headers=_HEADERS_NAVEGADOR_MEDELLIN,
+            timeout=timeout,
+        )
+        if r.status_code == 200 and b"Capabilities" in r.content:
+            root = ET.fromstring(r.content)
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag == "Layer":
+                    for ch in elem:
+                        if ch.tag.split("}")[-1] == "Name" and ch.text and ch.text.strip():
+                            nm = ch.text.strip()
+                            if nm not in nombres:
+                                nombres.append(nm)
+    except Exception:
+        pass
+
+    # Priorizar capas hoja (con ':' o sin ser '0') y completar con respaldos
+    for cand in (svc_name, f"{svc_name}:None" if svc_name else "", "0"):
+        if cand and cand not in nombres:
+            nombres.append(cand)
+
+    _CACHE_WMS_LAYER_NAMES[wms_url] = nombres
+    return nombres
+
+
+def _rasterizar_mascara_poligono_wgs84(
+    gdf_wgs84: Any,
+    bbox_wgs84: Tuple[float, float, float, float],
+    out_w: int,
+    out_h: int,
+) -> np.ndarray:
+    """Rasteriza el polígono WGS84 (soportando MultiPolygon y huecos) con PIL puro."""
+    lon_min, lat_min, lon_max, lat_max = bbox_wgs84
+    dlon = max(1e-9, lon_max - lon_min)
+    dlat = max(1e-9, lat_max - lat_min)
+
+    def _ring_a_px(coords: Any) -> List[Tuple[float, float]]:
+        return [
+            ((float(x) - lon_min) / dlon * (out_w - 1), (lat_max - float(y)) / dlat * (out_h - 1))
+            for x, y in coords
+        ]
+
+    mask_img = Image.new("L", (out_w, out_h), 0)
+    draw = ImageDraw.Draw(mask_img)
+
+    for geom in gdf_wgs84.geometry:
+        if geom is None or geom.is_empty:
+            continue
+        polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+        for poly in polys:
+            if getattr(poly, "geom_type", "") != "Polygon":
+                continue
+            ext_pts = _ring_a_px(poly.exterior.coords)
+            if len(ext_pts) >= 3:
+                draw.polygon(ext_pts, fill=255)
+            for hole in poly.interiors:
+                h_pts = _ring_a_px(hole.coords)
+                if len(h_pts) >= 3:
+                    draw.polygon(h_pts, fill=0)
+
+    return np.asarray(mask_img, dtype=np.uint8) > 127
+
+
+def _descargar_wms_medellin_y_recortar(
+    wms_url: str,
+    gdf_poligono: Any,
+    max_dim: int = 512,
+    timeout: int = 25,
+    rest_export_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Descarga un recorte PNG georreferenciado desde GeoMedellín intentando:
+      1. ArcGIS ImageServer REST `exportImage` (directo por BBox WGS84, sin ambigüedad de capas).
+      2. WMS 1.3.0 / 1.1.1 usando los `<Layer><Name>` reales descubiertos por GetCapabilities.
+    Recorta al polígono Aleph y calibra BBox WGS84 exacto.
+    """
+    import pyproj
+    import requests
+
+    z = gdf_poligono.copy()
+    z["geometry"] = z.geometry.buffer(0)
+    b_raw = tuple(float(v) for v in z.total_bounds)
+    if z.crs is None:
+        z = z.set_crs(epsg=_inferir_epsg_por_coordenadas(b_raw))
+    else:
+        c2d = _extraer_crs_2d_seguro(z.crs)
+        if c2d is not None:
+            z = z.set_crs(c2d, allow_override=True)
+    z_wgs = z.to_crs(pyproj.CRS.from_proj4(_PROJ4_WGS84))
+
+    lon_min, lat_min, lon_max, lat_max = (float(v) for v in z_wgs.total_bounds)
+    lat_mid = 0.5 * (lat_min + lat_max)
+    ancho_km = max(1e-4, abs(lon_max - lon_min) * 111.32 * max(0.2, math.cos(math.radians(lat_mid))))
+    alto_km = max(1e-4, abs(lat_max - lat_min) * 110.574)
+
+    if ancho_km >= alto_km:
+        out_w = int(max_dim)
+        out_h = max(64, int(round(max_dim * (alto_km / ancho_km))))
+    else:
+        out_h = int(max_dim)
+        out_w = max(64, int(round(max_dim * (ancho_km / alto_km))))
+
+    def _es_imagen_valida(resp: Any) -> bool:
+        if resp.status_code != 200 or not resp.content or len(resp.content) < 200:
+            return False
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        return (
+            "image" in ctype
+            or resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+            or resp.content[:3] == b"\xff\xd8\xff"
+        )
+
+    img_wms: Optional[Image.Image] = None
+    ultimo_err = "Sin respuesta"
+    origen_usado = wms_url
+
+    # 1) Intento primario: ArcGIS ImageServer REST exportImage (más rápido y exacto)
+    if rest_export_url:
+        for fmt in ("png", "jpgpng"):
+            try:
+                r = requests.get(
+                    rest_export_url,
+                    params={
+                        "bbox": f"{lon_min:.6f},{lat_min:.6f},{lon_max:.6f},{lat_max:.6f}",
+                        "bboxSR": "4326",
+                        "imageSR": "4326",
+                        "size": f"{out_w},{out_h}",
+                        "format": fmt,
+                        "f": "image",
+                    },
+                    headers=_HEADERS_NAVEGADOR_MEDELLIN,
+                    timeout=timeout,
+                )
+                if _es_imagen_valida(r):
+                    img_wms = Image.open(io.BytesIO(r.content)).convert("RGB")
+                    origen_usado = rest_export_url
+                    break
+                ultimo_err = f"REST HTTP {r.status_code} ({(r.headers.get('Content-Type') or '')[:35]})"
+            except Exception as exc:
+                ultimo_err = f"REST: {exc}"
+
+    # 2) Intento WMS con nombres de capa reales descubiertos desde GetCapabilities
+    if img_wms is None:
+        capas_wms = descubrir_capas_wms_medellin(wms_url, timeout=min(12, timeout))
+        for layer_name in capas_wms:
+            intentos = [
+                {
+                    "SERVICE": "WMS",
+                    "VERSION": "1.3.0",
+                    "REQUEST": "GetMap",
+                    "LAYERS": layer_name,
+                    "STYLES": "",
+                    "CRS": "EPSG:4326",
+                    "BBOX": f"{lat_min:.6f},{lon_min:.6f},{lat_max:.6f},{lon_max:.6f}",
+                    "WIDTH": str(out_w),
+                    "HEIGHT": str(out_h),
+                    "FORMAT": "image/png",
+                    "TRANSPARENT": "TRUE",
+                },
+                {
+                    "SERVICE": "WMS",
+                    "VERSION": "1.1.1",
+                    "REQUEST": "GetMap",
+                    "LAYERS": layer_name,
+                    "STYLES": "",
+                    "SRS": "EPSG:4326",
+                    "BBOX": f"{lon_min:.6f},{lat_min:.6f},{lon_max:.6f},{lat_max:.6f}",
+                    "WIDTH": str(out_w),
+                    "HEIGHT": str(out_h),
+                    "FORMAT": "image/png",
+                    "TRANSPARENT": "TRUE",
+                },
+            ]
+            for params in intentos:
+                try:
+                    r = requests.get(
+                        wms_url,
+                        params=params,
+                        headers=_HEADERS_NAVEGADOR_MEDELLIN,
+                        timeout=timeout,
+                    )
+                    if _es_imagen_valida(r):
+                        img_wms = Image.open(io.BytesIO(r.content)).convert("RGB")
+                        origen_usado = f"{wms_url} (LAYERS={layer_name})"
+                        break
+                    txt_err = r.text[:140].replace("\n", " ") if "xml" in (r.headers.get("Content-Type") or "").lower() else ""
+                    ultimo_err = f"WMS({layer_name}) HTTP {r.status_code} {txt_err}".strip()
+                except Exception as exc:
+                    ultimo_err = str(exc)
+            if img_wms is not None:
+                break
+
+    if img_wms is None:
+        raise RuntimeError(
+            f"GeoMedellín no entregó imagen ({ultimo_err}). "
+            "Verifica conectividad o si el territorio está dentro del Distrito de Medellín."
+        )
+
+    if img_wms.size != (out_w, out_h):
+        img_wms = img_wms.resize((out_w, out_h), Image.BILINEAR)
+
+    arr_rgb = np.asarray(img_wms, dtype=np.uint8).copy()
+    mask_poly = _rasterizar_mascara_poligono_wgs84(
+        z_wgs, (lon_min, lat_min, lon_max, lat_max), out_w, out_h
+    )
+    if np.any(mask_poly):
+        arr_rgb[~mask_poly] = [248, 250, 252]
+
+    buf = io.BytesIO()
+    Image.fromarray(arr_rgb).save(buf, format="PNG", optimize=True)
+    px_m = round((ancho_km * 1000.0) / max(1, out_w), 2)
+
+    return {
+        "image_bytes": buf.getvalue(),
+        "bbox_wgs84": (round(lon_min, 6), round(lat_min, 6), round(lon_max, 6), round(lat_max, 6)),
+        "centroide_latlon": (round(lat_mid, 6), round(0.5 * (lon_min + lon_max), 6)),
+        "ancho_km": round(ancho_km, 3),
+        "alto_km": round(alto_km, 3),
+        "pixel_size_m": px_m,
+        "dimensiones_px": (out_w, out_h),
+        "origen_usado": origen_usado,
+    }
+
 def extraer_capa_aleph_para_fractal(
     gdf_poligono: Any,
     nombre_territorio: str,
@@ -893,6 +1204,45 @@ def extraer_capa_aleph_para_fractal(
                 "nombre_archivo": f"Aleph_Urbano_{slug_terr}.png",
                 "etiqueta_sugerida": f"Huella urbana — {nombre_territorio}",
             }
+    elif tipo_extraccion in ("ortofoto_medellin_2024", "relieve_lidar_medellin"):
+        if tipo_extraccion == "ortofoto_medellin_2024":
+            wms_url = WMS_MEDELLIN_ORTOFOTO_2024
+            rest_url = REST_MEDELLIN_ORTOFOTO_2024
+        else:
+            wms_url = WMS_MEDELLIN_RELIEVE_LIDAR
+            rest_url = REST_MEDELLIN_RELIEVE_LIDAR
+        rec_wms = _descargar_wms_medellin_y_recortar(
+            wms_url, gdf_poligono, max_dim=max_dim, rest_export_url=rest_url
+        )
+        if tipo_extraccion == "ortofoto_medellin_2024":
+            cfg = {
+                "tipologia": "paisaje",
+                "subtipo": "mosaico_bosque_pasto",
+                "modo_seg": "campo_vegetacion",
+                "nombre_archivo": f"Aleph_Ortofoto2024_{slug_terr}.png",
+                "etiqueta_sugerida": f"Ortofoto 2024 (10 cm) — {nombre_territorio}",
+                "fuente_captura": "dron",
+            }
+        else:
+            cfg = {
+                "tipologia": "relieve",
+                "subtipo": "geoforma_relieve",
+                "modo_seg": "bordes_estructurales",
+                "nombre_archivo": f"Aleph_RelieveLiDAR_{slug_terr}.png",
+                "etiqueta_sugerida": f"Relieve LiDAR — {nombre_territorio}",
+                "fuente_captura": "mapa_sig",
+            }
+        return {
+            "image_bytes": rec_wms["image_bytes"],
+            "bbox_wgs84": rec_wms["bbox_wgs84"],
+            "centroide_latlon": rec_wms["centroide_latlon"],
+            "ancho_km": rec_wms["ancho_km"],
+            "alto_km": rec_wms["alto_km"],
+            "pixel_size_m": rec_wms["pixel_size_m"],
+            "dimensiones_px": rec_wms["dimensiones_px"],
+            "meta_extraccion": {"origen_wms": wms_url},
+            **cfg,
+        }
     else:
         raise ValueError(f"Tipo de extracción no soportado: {tipo_extraccion}")
 

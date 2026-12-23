@@ -49,6 +49,7 @@ from modules import fractal_taxonomy as ft
 from modules import fractaloteca_ui as ft_ui
 from modules import fractal_aleph_ingest as fai
 from modules import fractal_manual_ui as fman
+from modules import fractal_map_viewer as fmv
 
 # Compatibilidad segura con versiones de Streamlit anteriores a 1.37
 _fragment_compat = getattr(st, "fragment", lambda fn: fn)
@@ -719,7 +720,7 @@ def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
     st.session_state["ft_bb_ymin"] = float(lat_min)
     st.session_state["ft_bb_xmax"] = float(lon_max)
     st.session_state["ft_bb_ymax"] = float(lat_max)
-    st.session_state["ft_last_fuente"] = "mapa_sig"
+    st.session_state["ft_last_fuente"] = res_ing.get("fuente_captura", "mapa_sig")
     st.session_state["ft_etiqueta_sugerida_ingesta"] = res_ing.get("etiqueta_sugerida", "")
     st.session_state["ft_aleph_last_meta"] = {
         "ancho_km": res_ing["ancho_km"],
@@ -742,6 +743,7 @@ def render_tab_morfometria_fractal(
     path_dem: Optional[str] = None,
     url_cov: Optional[str] = None,
     url_dem: Optional[str] = None,
+    gdf_predios: Any = None,
 ) -> None:
     """
     Renderiza la Fractaloteca Territorial y Natural completa en 4 sub-vistas:
@@ -841,6 +843,7 @@ def render_tab_morfometria_fractal(
         puede_cloud_cache = False
 
     tiene_poly = gdf_aleph_act is not None and not getattr(gdf_aleph_act, "empty", True)
+    en_medellin_poly = fai.poligono_en_cobertura_medellin(gdf_aleph_act) if tiene_poly else False
     tiene_dem = bool(rasters_det.get("path_dem")) or (puede_cloud_cache and bool(url_dem_eff))
     tiene_cov = bool(rasters_det.get("path_cov")) or (puede_cloud_cache and bool(url_cov))
 
@@ -872,6 +875,15 @@ def render_tab_morfometria_fractal(
                 ("mosaico_bosque", "🗺️ Mosaico Bosque / Natural (desde Cob2026)"),
                 ("huella_urbana", "🏙️ Huella Urbana / Construida (desde Cob2026)"),
             ]
+            if en_medellin_poly:
+                opc_aleph.extend([
+                    ("ortofoto_medellin_2024", "📸 Ortofoto Medellín 2024 (10 cm — WMS GeoMedellín)"),
+                    ("relieve_lidar_medellin", "🗻 Relieve LiDAR Medellín (Iluminación — WMS GeoMedellín)"),
+                ])
+
+            if st.session_state.get("ft_aleph_capa_sel") not in [o[0] for o in opc_aleph]:
+                st.session_state["ft_aleph_capa_sel"] = opc_aleph[0][0]
+
             ia1, ia2, ia3 = st.columns([1.8, 1.1, 1.0], vertical_alignment="bottom")
             capa_al = ia1.selectbox(
                 "Capa territorial a extraer:",
@@ -890,11 +902,14 @@ def render_tab_morfometria_fractal(
                     key="ft_aleph_d8_pct",
                     help="Menor percentil = red más densa (incluye quebradas de orden menor).",
                 )
+            elif capa_al in ("ortofoto_medellin_2024", "relieve_lidar_medellin"):
+                ia2.caption("Descarga en vivo vía WMS oficial (10 cm / LiDAR) recortada al polígono.")
             else:
                 ia2.caption("Recorte directo a 512 px con máscara vectorial exacta.")
 
-            deshab = (capa_al in ("hidrologia_dem", "relieve_dem") and not tiene_dem) or (
-                capa_al in ("mosaico_bosque", "huella_urbana") and not tiene_cov
+            deshab = (
+                (capa_al in ("hidrologia_dem", "relieve_dem") and not tiene_dem)
+                or (capa_al in ("mosaico_bosque", "huella_urbana") and not tiene_cov)
             )
             if ia3.button(
                 "🚀 Extraer y analizar",
@@ -1548,6 +1563,29 @@ def render_tab_morfometria_fractal(
             )
             st.caption("Vista previa de los primeros segmentos vectorizados (con orden Strahler, longitud, azimut y sinuosidad):")
             st.dataframe(paquete_red["df_segmentos"].head(12), width="stretch", hide_index=True)
+
+    # ==========================================================================
+    # BLOQUE 4B: VISOR CARTOGRÁFICO INTERACTIVO (SATÉLITE, OSM, ORTOFOTO, PREDIOS Y PANTALLA COMPLETA)
+    # ==========================================================================
+    bbox_visor = cal_export.get("bbox_wgs84")
+    if isinstance(bbox_visor, list) and len(bbox_visor) == 4:
+        bbox_visor = tuple(float(v) for v in bbox_visor)
+    elif not (isinstance(bbox_visor, tuple) and len(bbox_visor) == 4):
+        bbox_visor = None
+
+    fmv.render_visor_cartografico_fractal(
+        nombre_territorio=nombre_territorio,
+        gdf_poligono=gdf_aleph_act,
+        paquete_red=paquete_red,
+        bbox_wgs84=bbox_visor,
+        gdf_predios_externo=gdf_predios,
+        en_medellin=bool(
+            en_medellin_poly
+            or (bbox_visor is not None and fai._bounds_se_intersectan(bbox_visor, fai.MEDELLIN_BBOX_WGS84))
+        ),
+        color_acento=color_dom,
+        key_prefix=f"ft_map_{img_hash}",
+    )
 
     # ==========================================================================
     # BLOQUE 5: GUARDADO ENRIQUECIDO EN LA FRACTALOTECA (SUPABASE POSTGIS)
