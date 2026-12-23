@@ -702,7 +702,7 @@ def _render_panel_analisis_ejecutivo(analisis: Dict[str, Any]) -> None:
                     f'{_esc(blk["titulo"])}</div></div>',
                     unsafe_allow_html=True,
                 )
-                st.markdown(blk["texto"])
+                st.markdown(blk["texto"].replace("$", r"\$"))
 
     with tab_aud:
         st.dataframe(pd.DataFrame(analisis["auditoria_filas"]), width="stretch", hide_index=True)

@@ -1,13 +1,16 @@
-# modules/fractal_engine.py
+# frontend/modules/fractal_engine.py
 """
-Motor determinístico de morfometría fractal, topología de ramificación
-y diagnóstico ecofisiológico / biomimético vegetal para SIHCLI-POTER.
+Fase 2 — Motor Multitipología de Morfometría Fractal, Redes Topológicas,
+Orientación Direccional y Diagnóstico Científico/Biomimético para la
+Fractaloteca Territorial y Natural de SIHCLI-POTER.
 
-Diseñado sin dependencias de Streamlit para permitir:
-- Pruebas unitarias locales (CLI / PowerShell / WSL).
-- Caché eficiente desde la capa UI (@st.cache_data).
-- Inyección de métricas exactas hacia la capa multimodal (Paso 2)
-  y hacia el simulador ecohidrológico Bosque a PTAP.
+Soporta 9 tipologías (vegetacion, hidrologia, urbano, relieve, suelos,
+atmosfera, paisaje, biologia, calibracion), 4 modos de extracción
+(contraluz, campo_vegetacion, red_lineal/Sato-Frangi, bordes_estructurales/Canny),
+calibración física de escala (mm, cm, m, km) y vectorización directa de redes.
+
+Retrocompatible al 100% con `fractal_ui.py` y `fractal_db.py`.
+Sin dependencias de Streamlit.
 """
 
 from __future__ import annotations
@@ -19,11 +22,16 @@ import networkx as nx
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage, stats
-from skimage import color, filters, morphology
+from skimage import color, feature, filters, morphology
+
+try:
+    from modules import fractal_taxonomy as ft
+except ImportError:
+    import fractal_taxonomy as ft
 
 
 # ==============================================================================
-# 1. PREPROCESAMIENTO Y SEGMENTACIÓN DUAL (CONTRALUZ Y CAMPO)
+# 1. PREPROCESAMIENTO Y SEGMENTACIÓN MULTITIPOLOGÍA (4 MODOS)
 # ==============================================================================
 def segmentar_imagen_vegetal(
     image_pil: Image.Image,
@@ -37,18 +45,20 @@ def segmentar_imagen_vegetal(
     incluir_tronco_oscuro: bool = True,
     min_tamano_objeto: int = 64,
     recorte_relativo: Optional[Tuple[float, float, float, float]] = None,
+    sigma_ridge_max: float = 4.0,
+    canny_sigma: float = 1.6,
 ) -> Dict[str, Any]:
     """
-    Aísla la silueta vegetal de la fotografía mediante dos modos:
-      - 'contraluz': Otsu o umbral manual sobre luminancia perceptual (Rec. 709).
-      - 'campo_vegetacion': Índice Excess Green (ExG) + filtro HSV + corteza oscura.
-
-    Parámetros:
-        recorte_relativo: tupla opcional (x0, y0, x1, y1) en [0.0, 1.0] para ROI.
+    Extrae la máscara binaria de la estructura de interés mediante 4 modos:
+      - 'contraluz'           : Otsu o umbral manual sobre luminancia perceptual (Rec. 709).
+      - 'campo_vegetacion'    : Índice Excess Green (ExG) + filtro HSV + corteza oscura.
+      - 'red_lineal'          : Filtro multiescala Sato/Ridge (ideal para nervaduras foliares,
+                                redes de drenaje, tramas viales, diaclasas, grietas y micelio).
+      - 'bordes_estructurales': Detector de bordes Canny suavizado (ideal para fallas,
+                                lineamientos geológicos, geoformas, deslizamientos y bordes).
     """
     img_rgb = image_pil.convert("RGB")
 
-    # Recorte opcional de región de interés (ROI)
     if recorte_relativo is not None:
         x0, y0, x1, y1 = recorte_relativo
         w0, h0 = img_rgb.size
@@ -80,7 +90,6 @@ def segmentar_imagen_vegetal(
         hsv = color.rgb2hsv(arr_f)
         hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-        # Follaje verde-amarillento a verde oscuro (rango estándar en HSV)
         mask_verde = (
             (exg > sensibilidad_verde)
             & (sat >= saturacion_min)
@@ -89,7 +98,6 @@ def segmentar_imagen_vegetal(
         )
 
         if incluir_tronco_oscuro:
-            # Exclusión de tonos azulados de cielo/neblina y captura de fuste/ramas leñosas
             no_cielo = ~((hue >= 0.50) & (hue <= 0.73) & (val > 0.30))
             mask_madera = no_cielo & (val < 0.42) & (val > 0.02) & (r >= b * 0.92)
             mask = mask_verde | mask_madera
@@ -98,17 +106,53 @@ def segmentar_imagen_vegetal(
 
         mask = morphology.binary_closing(mask, morphology.disk(1))
         umbral_usado = float(sensibilidad_verde)
+
+    elif modo == "red_lineal":
+        # Filtro multiescala de crestas/filamentos (Sato) — captura redes finas oscuras o claras
+        s_max = max(2.0, min(8.0, float(sigma_ridge_max)))
+        sigmas = np.linspace(1.0, s_max, 4)
+        ridge = filters.sato(gray, sigmas=sigmas, black_ridges=bool(invertir_mascara))
+        r_max = float(np.max(ridge))
+        if r_max > 1e-8:
+            ridge_norm = ridge / r_max
+        else:
+            ridge_norm = np.zeros_like(gray)
+
+        if usar_otsu:
+            vals_pos = ridge_norm[ridge_norm > 0.01]
+            umbral_usado = float(filters.threshold_otsu(vals_pos)) if vals_pos.size > 64 else 0.18
+            umbral_usado = max(0.06, min(0.55, umbral_usado * 0.80))
+        else:
+            umbral_usado = float(np.clip(umbral_manual, 0.03, 0.90))
+
+        mask = ridge_norm >= umbral_usado
+        mask = morphology.binary_closing(mask, morphology.disk(1))
+
+    elif modo == "bordes_estructurales":
+        # Detector Canny para lineamientos geológicos, fallas, curvas y bordes urbano-rurales
+        sig_c = max(0.6, min(4.0, float(canny_sigma)))
+        if usar_otsu:
+            edges = feature.canny(gray, sigma=sig_c)
+            umbral_usado = round(sig_c, 3)
+        else:
+            hi = float(np.clip(umbral_manual, 0.05, 0.90))
+            lo = max(0.02, hi * 0.45)
+            edges = feature.canny(gray, sigma=sig_c, low_threshold=lo, high_threshold=hi)
+            umbral_usado = hi
+        # Engrosamiento ligero (1 px) para continuidad topológica y Box-Counting robusto
+        mask = morphology.binary_dilation(edges, morphology.disk(1))
+
     else:
         umbral_usado = (
             float(filters.threshold_otsu(gray)) if usar_otsu else float(umbral_manual)
         )
         mask = (gray < umbral_usado) if invertir_mascara else (gray > umbral_usado)
 
-    # Limpieza morfológica de artefactos diminutos
-    mask = morphology.remove_small_objects(
-        mask.astype(bool), min_size=max(16, int(min_tamano_objeto))
-    )
-    mask = morphology.remove_small_holes(mask, area_threshold=32)
+    # Limpieza morfológica adaptada (en redes finas permitimos trazos menores)
+    min_sz = max(8, int(min_tamano_objeto) // 2) if modo in ("red_lineal", "bordes_estructurales") else max(16, int(min_tamano_objeto))
+    mask = morphology.remove_small_objects(mask.astype(bool), min_size=min_sz)
+    if modo not in ("red_lineal", "bordes_estructurales"):
+        mask = morphology.remove_small_holes(mask, area_threshold=32)
 
     cobertura_pct = float(np.mean(mask) * 100.0)
     return {
@@ -121,6 +165,9 @@ def segmentar_imagen_vegetal(
     }
 
 
+segmentar_imagen_multitipologia = segmentar_imagen_vegetal
+
+
 # ==============================================================================
 # 2. DIMENSIÓN FRACTAL (BOX-COUNTING) Y LACUNARIDAD EN CAJA AJUSTADA
 # ==============================================================================
@@ -128,13 +175,12 @@ def calcular_box_counting_y_lacunaridad(mask: np.ndarray) -> Dict[str, Any]:
     """
     Calcula la dimensión fractal proyectada (D_2D), el R^2 del ajuste log-log,
     el error estándar y la lacunaridad multiescala (Lambda) sobre el bounding box
-    estricto de la silueta vegetal (invariante al margen de fondo).
+    estricto de la estructura (invariante al margen de fondo).
     """
     ys, xs = np.where(mask)
     if len(ys) < 64:
         return _resultado_fractal_vacio()
 
-    # Recorte estricto a la silueta para evitar sesgo por cielo vacío
     mask_tight = mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     h, w = mask_tight.shape
     min_side = min(h, w)
@@ -201,12 +247,19 @@ def _resultado_fractal_vacio() -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 3. ESQUELETO, GRAFO TOPOLÓGICO, HORTON-STRAHLER, DA VINCI Y AERODINÁMICA
+# 3. ESQUELETO, GRAFO TOPOLÓGICO, ORIENTACIÓN, SINUOSIDAD, BUCLES Y STRAHLER
 # ==============================================================================
 def _construir_grafo_esqueleto_limpio(
-    skel: np.ndarray, min_espolon_px: int = 5
+    skel: np.ndarray,
+    min_espolon_px: int = 5,
+    conservar_multicomponentes: bool = False,
+    min_nodos_componente: int = 12,
 ) -> nx.Graph:
-    """Construye el grafo 8-conexo del esqueleto principal y poda espolones de ruido."""
+    """
+    Construye el grafo 8-conexo del esqueleto y poda espolones de ruido.
+    En redes discontinuas (fallas, diaclasas, parques urbanos) puede conservar
+    todas las componentes significativas en lugar de solo la mayor.
+    """
     coords = np.argwhere(skel)
     G = nx.Graph()
     h, w = skel.shape
@@ -225,10 +278,19 @@ def _construir_grafo_esqueleto_limpio(
     if G.number_of_nodes() == 0:
         return G
 
-    comp_mayor = max(nx.connected_components(G), key=len)
-    G_main = G.subgraph(comp_mayor).copy()
+    if conservar_multicomponentes:
+        nodos_keep = set()
+        for comp in nx.connected_components(G):
+            if len(comp) >= min_nodos_componente:
+                nodos_keep.update(comp)
+        if not nodos_keep:
+            comp_mayor = max(nx.connected_components(G), key=len)
+            nodos_keep.update(comp_mayor)
+        G_main = G.subgraph(nodos_keep).copy()
+    else:
+        comp_mayor = max(nx.connected_components(G), key=len)
+        G_main = G.subgraph(comp_mayor).copy()
 
-    # Poda iterativa de ramas terminales diminutas causadas por pixelación de borde
     for _ in range(3):
         extremos = [n for n, d in list(G_main.degree()) if d == 1]
         a_eliminar: List[Tuple[int, int]] = []
@@ -253,18 +315,21 @@ def _construir_grafo_esqueleto_limpio(
         G_main.remove_nodes_from(set(a_eliminar))
         if G_main.number_of_nodes() == 0:
             break
-        comp_mayor = max(nx.connected_components(G_main), key=len)
-        G_main = G_main.subgraph(comp_mayor).copy()
+        if not conservar_multicomponentes:
+            comp_mayor = max(nx.connected_components(G_main), key=len)
+            G_main = G_main.subgraph(comp_mayor).copy()
 
     return G_main
 
 
 def _reducir_a_grafo_topologico(
-    G_pix: nx.Graph, dist_map: np.ndarray
+    G_pix: nx.Graph,
+    dist_map: np.ndarray,
+    solo_componente_principal: bool = True,
 ) -> nx.Graph:
     """
-    Contrae grupos adyacentes de píxeles de bifurcación (grado >= 3) en un único
-    supernodo topológico y almacena longitud, radio y trazado de cada rama real.
+    Contrae grupos adyacentes de píxeles de bifurcación (grado >= 3) en supernodos
+    topológicos y almacena longitud, radio y trazado de cada segmento real.
     """
     deg_dict = dict(G_pix.degree())
     pix_bif = [n for n, d in deg_dict.items() if d >= 3]
@@ -287,6 +352,16 @@ def _reducir_a_grafo_topologico(
         pixel_to_super[p] = p
         super_nodes.add(p)
 
+    # Si una componente es un anillo cerrado puro (todos los grados == 2), elegir 2 anclas
+    for comp in nx.connected_components(G_pix):
+        if not any(p in pixel_to_super for p in comp) and len(comp) >= 8:
+            pts = sorted(comp)
+            p_a, p_b = pts[0], pts[len(pts) // 2]
+            pixel_to_super[p_a] = p_a
+            pixel_to_super[p_b] = p_b
+            super_nodes.add(p_a)
+            super_nodes.add(p_b)
+
     G_topo = nx.Graph()
     for sn in super_nodes:
         G_topo.add_node(sn, radio=float(dist_map[sn[0], sn[1]]))
@@ -301,16 +376,8 @@ def _reducir_a_grafo_topologico(
                         sn_start,
                         sn_end,
                         camino=[sn_start, sn_end],
-                        longitud=float(
-                            math.hypot(sn_end[0] - sn_start[0], sn_end[1] - sn_start[1])
-                        ),
-                        radio=float(
-                            0.5
-                            * (
-                                dist_map[sn_start[0], sn_start[1]]
-                                + dist_map[sn_end[0], sn_end[1]]
-                            )
-                        ),
+                        longitud=float(math.hypot(sn_end[0] - sn_start[0], sn_end[1] - sn_start[1])),
+                        radio=float(0.5 * (dist_map[sn_start[0], sn_start[1]] + dist_map[sn_end[0], sn_end[1]])),
                     )
                 continue
 
@@ -338,21 +405,15 @@ def _reducir_a_grafo_topologico(
                 if sn_end != sn_start:
                     n_c = len(camino)
                     i0, i1 = max(1, n_c // 4), max(2, (3 * n_c) // 4)
-                    radios_seg = [
-                        float(dist_map[p[0], p[1]]) for p in camino[i0:i1]
-                    ] or [float(dist_map[p[0], p[1]]) for p in camino]
+                    radios_seg = [float(dist_map[p[0], p[1]]) for p in camino[i0:i1]] or [
+                        float(dist_map[p[0], p[1]]) for p in camino
+                    ]
                     r_med = float(np.median(radios_seg))
                     long_px = sum(
-                        math.hypot(
-                            camino[i + 1][0] - camino[i][0],
-                            camino[i + 1][1] - camino[i][1],
-                        )
+                        math.hypot(camino[i + 1][0] - camino[i][0], camino[i + 1][1] - camino[i][1])
                         for i in range(n_c - 1)
                     )
-                    if (
-                        not G_topo.has_edge(sn_start, sn_end)
-                        or long_px < G_topo[sn_start][sn_end]["longitud"]
-                    ):
+                    if not G_topo.has_edge(sn_start, sn_end) or long_px < G_topo[sn_start][sn_end]["longitud"]:
                         G_topo.add_edge(
                             sn_start,
                             sn_end,
@@ -364,17 +425,16 @@ def _reducir_a_grafo_topologico(
     if G_topo.number_of_nodes() == 0:
         return G_topo
 
-    comp_t = max(nx.connected_components(G_topo), key=len)
-    return G_topo.subgraph(comp_t).copy()
+    if solo_componente_principal:
+        comp_t = max(nx.connected_components(G_topo), key=len)
+        return G_topo.subgraph(comp_t).copy()
+    return G_topo
 
 
 def _encontrar_raiz_y_asimetria(
     G_topo: nx.Graph, mask: np.ndarray
 ) -> Tuple[Tuple[int, int], float]:
-    """
-    Ubica la base del tronco a partir del 12% inferior de la silueta vegetal
-    y calcula la asimetría lateral de la copa (indicador de efecto bandera por viento).
-    """
+    """Ubica la base/desembocadura y calcula la asimetría lateral."""
     ys_m, xs_m = np.where(mask)
     if len(ys_m) == 0 or G_topo.number_of_nodes() == 0:
         return (0, 0), 0.0
@@ -386,8 +446,10 @@ def _encontrar_raiz_y_asimetria(
     franja_base = ys_m >= (y_max - 0.12 * altura)
     x_eje_tronco = float(np.median(xs_m[franja_base]))
 
+    # Si hay varias componentes, buscar la raíz dentro de la componente más grande
+    comp_mayor = max(nx.connected_components(G_topo), key=len)
     raiz = min(
-        G_topo.nodes(),
+        comp_mayor,
         key=lambda p: ((y_max - p[0]) / altura) * 2.0 + (abs(p[1] - x_eje_tronco) / x_span),
     )
 
@@ -401,8 +463,8 @@ def _encontrar_raiz_y_asimetria(
 
 def _calcular_horton_strahler(
     arbol: nx.DiGraph,
-) -> Tuple[int, Optional[float], Dict[int, int]]:
-    """Aplica el ordenamiento fluvial de Horton-Strahler al árbol de ramificación."""
+) -> Tuple[int, Optional[float], Dict[int, int], Dict[Tuple[int, int], int]]:
+    """Aplica el ordenamiento de Horton-Strahler y devuelve también el diccionario por nodo."""
     ordenes: Dict[Tuple[int, int], int] = {}
     for nodo in reversed(list(nx.topological_sort(arbol))):
         hijos = list(arbol.successors(nodo))
@@ -427,69 +489,175 @@ def _calcular_horton_strahler(
         if conteo_ord.get(k + 1, 0) > 0 and conteo_ord.get(k, 0) > 0
     ]
     rb = round(float(np.mean(razones)), 3) if razones else None
-    return orden_max, rb, conteo_ord
+    return orden_max, rb, conteo_ord, ordenes
+
+
+def _calcular_orientacion_y_sinuosidad_grafo(G_topo: nx.Graph) -> Dict[str, Any]:
+    """
+    Calcula estadística direccional axial (0°–180° respecto al Norte) ponderada por
+    longitud de segmento:
+      - rosa_orientaciones: 12 bins de 15° (ideal para fallas, diaclasas y calles).
+      - azimut_dominante_deg: orientación principal de la red/lineamientos.
+      - anisotropia_direccional (R ∈ [0, 1]): 0 = isotrópico, 1 = unidireccional puro.
+      - entropia_orientacion (H_norm ∈ [0, 1], Boeing 2019): 0 = trama muy ordenada, 1 = caótica.
+      - sinuosidad_media / mediana: relación L_curva / L_recta de todos los segmentos.
+    """
+    n_bins = 12  # Bins de 15° cubriendo [0°, 180°)
+    bins_pesos = np.zeros(n_bins, dtype=float)
+    sinuosidades: List[float] = []
+    azimuts: List[float] = []
+    pesos: List[float] = []
+
+    for u, v, data in G_topo.edges(data=True):
+        cam = data.get("camino") or [u, v]
+        long_px = float(data.get("longitud", 0.0))
+        if len(cam) < 2 or long_px < 2.0:
+            continue
+        y0, x0 = cam[0]
+        y1, x1 = cam[-1]
+        dx = float(x1 - x0)
+        dy_norte = float(y0 - y1)
+        dist_recta = math.hypot(dx, dy_norte)
+        if dist_recta > 1e-6:
+            sinu = max(1.0, long_px / dist_recta)
+            sinuosidades.append(float(sinu))
+            az = (math.degrees(math.atan2(dx, dy_norte)) + 180.0) % 180.0
+            azimuts.append(float(az))
+            pesos.append(long_px)
+            b_idx = min(n_bins - 1, int(az // (180.0 / n_bins)))
+            bins_pesos[b_idx] += long_px
+
+    total_w = float(np.sum(bins_pesos))
+    if total_w <= 0.0:
+        return {
+            "sinuosidad_media": None,
+            "sinuosidad_mediana": None,
+            "azimut_dominante_deg": None,
+            "anisotropia_direccional": None,
+            "entropia_orientacion": None,
+            "rosa_orientaciones": [],
+        }
+
+    # Estadística circular axial (doble ángulo 2*theta)
+    ang_rad2 = np.radians(np.array(azimuts) * 2.0)
+    w_arr = np.array(pesos)
+    c_sum = float(np.sum(w_arr * np.cos(ang_rad2)))
+    s_sum = float(np.sum(w_arr * np.sin(ang_rad2)))
+    anisotropia = math.hypot(c_sum, s_sum) / total_w
+    az_dom = (math.degrees(0.5 * math.atan2(s_sum, c_sum)) + 180.0) % 180.0
+
+    # Entropía normalizada de Shannon sobre los 12 bins (0 = orden máximo, 1 = uniforme)
+    probs = bins_pesos / total_w
+    probs_pos = probs[probs > 0]
+    h_shannon = float(-np.sum(probs_pos * np.log(probs_pos)))
+    h_norm = h_shannon / math.log(float(n_bins))
+
+    rosa = [
+        {
+            "bin_inicio_deg": int(i * 15),
+            "bin_fin_deg": int((i + 1) * 15),
+            "bin_centro_deg": float(i * 15 + 7.5),
+            "pct_longitud": round(float(probs[i] * 100.0), 2),
+        }
+        for i in range(n_bins)
+    ]
+
+    return {
+        "sinuosidad_media": round(float(np.mean(sinuosidades)), 3) if sinuosidades else None,
+        "sinuosidad_mediana": round(float(np.median(sinuosidades)), 3) if sinuosidades else None,
+        "azimut_dominante_deg": round(float(az_dom), 1),
+        "anisotropia_direccional": round(float(anisotropia), 3),
+        "entropia_orientacion": round(float(h_norm), 3),
+        "rosa_orientaciones": rosa,
+    }
 
 
 def analizar_topologia_ramificacion(
-    mask: np.ndarray, min_espolon_px: int = 5
+    mask: np.ndarray,
+    min_espolon_px: int = 5,
+    conservar_multicomponentes: bool = False,
 ) -> Tuple[np.ndarray, List[Tuple[int, int]], Dict[str, Any]]:
     """
-    Extrae esqueleto medial, nodos de bifurcación, porosidad óptica, rugosidad de borde,
-    asimetría de copa, Horton-Strahler (Rb), ángulos entre ramas y regla de Da Vinci.
+    Extrae esqueleto medial, grafo topológico, porosidad, rugosidad, asimetría,
+    Horton-Strahler, Da Vinci, orientación direccional, sinuosidad y bucles cerrados.
+    Incluye en el dict de retorno `_grafo_data` para exportación directa a GIS/GraphML.
     """
     area_veg = int(np.count_nonzero(mask))
     if area_veg < 64:
         return np.zeros_like(mask, dtype=bool), [], _resultado_topologia_vacio()
 
-    # Porosidad óptica dentro de la envolvente convexa
     hull = morphology.convex_hull_image(mask)
     area_hull = int(np.count_nonzero(hull))
-    porosidad_optica = (
-        round((1.0 - (area_veg / area_hull)) * 100.0, 2) if area_hull > 0 else 0.0
-    )
+    porosidad_optica = round((1.0 - (area_veg / area_hull)) * 100.0, 2) if area_hull > 0 else 0.0
 
-    # Rugosidad perimetral normalizada (indicador de intercepción de niebla y contorno)
     borde = mask ^ morphology.binary_erosion(mask)
     perimetro_px = int(np.count_nonzero(borde))
-    rugosidad_borde = round(
-        float(perimetro_px / (2.0 * math.sqrt(math.pi * area_veg))), 3
-    )
+    rugosidad_borde = round(float(perimetro_px / (2.0 * math.sqrt(math.pi * area_veg))), 3)
 
-    # Transformada de distancia euclidiana (radio local de cada rama en px)
     dist_map = ndimage.distance_transform_edt(mask)
     skel = morphology.skeletonize(mask)
 
-    G_pix = _construir_grafo_esqueleto_limpio(skel, min_espolon_px=min_espolon_px)
+    G_pix = _construir_grafo_esqueleto_limpio(
+        skel,
+        min_espolon_px=min_espolon_px,
+        conservar_multicomponentes=conservar_multicomponentes,
+    )
     if G_pix.number_of_nodes() < 10:
         return skel, [], {
             **_resultado_topologia_vacio(),
             "porosidad_optica_pct": porosidad_optica,
             "rugosidad_borde": rugosidad_borde,
+            "area_mascara_px": area_veg,
+            "area_hull_px": area_hull,
+            "perimetro_px": perimetro_px,
         }
 
-    G_topo = _reducir_a_grafo_topologico(G_pix, dist_map)
+    G_topo = _reducir_a_grafo_topologico(
+        G_pix,
+        dist_map,
+        solo_componente_principal=not conservar_multicomponentes,
+    )
     if G_topo.number_of_nodes() < 2:
         return skel, [], {
             **_resultado_topologia_vacio(),
             "porosidad_optica_pct": porosidad_optica,
             "rugosidad_borde": rugosidad_borde,
+            "area_mascara_px": area_veg,
+            "area_hull_px": area_hull,
+            "perimetro_px": perimetro_px,
         }
 
     raiz, asimetria_copa = _encontrar_raiz_y_asimetria(G_topo, mask)
     arbol = nx.bfs_tree(G_topo, source=raiz)
+    orden_max, rb, conteo_ordenes, ordenes_nodos = _calcular_horton_strahler(arbol)
 
-    orden_max, rb, conteo_ordenes = _calcular_horton_strahler(arbol)
+    # Métricas de red general: ciclos cerrados (anastomosis / manzanas), grado medio y longitud
+    n_v = G_topo.number_of_nodes()
+    n_e = G_topo.number_of_edges()
+    n_comp = nx.number_connected_components(G_topo)
+    n_ciclos = max(0, n_e - n_v + n_comp)
+    indice_anastomosis = round(float(n_ciclos) / max(1.0, float(n_e)), 3)
+    grado_medio = round(float(2.0 * n_e) / max(1.0, float(n_v)), 3)
+    longitud_red_px = float(sum(float(d.get("longitud", 0.0)) for _, _, d in G_topo.edges(data=True)))
+    radio_basal_px = float(G_topo.nodes[raiz].get("radio", 0.0)) if raiz in G_topo else None
 
-    # Ángulos de bifurcación y razón de Da Vinci en nodos bifurcados
+    # Orientación direccional (Rosa de Orientaciones) y Sinuosidad
+    orient_res = _calcular_orientacion_y_sinuosidad_grafo(G_topo)
+
+    # Ángulos de bifurcación y razón de Da Vinci
     angulos: List[float] = []
     razones_dv: List[float] = []
     nodos_bif_coords: List[Tuple[int, int]] = []
+    nodos_metricas: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
     for nodo in arbol.nodes():
         padres = list(arbol.predecessors(nodo))
         hijos = list(arbol.successors(nodo))
         if len(hijos) >= 2:
             nodos_bif_coords.append(nodo)
+
+        ang_n: Optional[float] = None
+        dv_n: Optional[float] = None
 
         if len(padres) == 1 and len(hijos) >= 2:
             p = padres[0]
@@ -499,6 +667,7 @@ def analizar_topologia_ramificacion(
             if r0 > 1.2:
                 rho_dv = sum(r**2 for r in r_hijos) / (r0**2)
                 if 0.25 <= rho_dv <= 2.5:
+                    dv_n = round(float(rho_dv), 3)
                     razones_dv.append(float(rho_dv))
 
             if len(hijos) == 2:
@@ -512,10 +681,7 @@ def analizar_topologia_ramificacion(
                         i_start = min(2, len(pts) - 2)
                         i_end = min(len(pts) - 1, max(i_start + 3, int(len(pts) * 0.75)))
                         v = np.array(
-                            [
-                                pts[i_end][1] - pts[i_start][1],
-                                pts[i_end][0] - pts[i_start][0],
-                            ],
+                            [pts[i_end][1] - pts[i_start][1], pts[i_end][0] - pts[i_start][0]],
                             dtype=float,
                         )
                         nm = np.linalg.norm(v)
@@ -525,9 +691,12 @@ def analizar_topologia_ramificacion(
                     cos_t = float(np.clip(np.dot(vecs[0], vecs[1]), -1.0, 1.0))
                     theta_deg = math.degrees(math.acos(cos_t))
                     if 5.0 <= theta_deg <= 170.0:
+                        ang_n = round(float(theta_deg), 1)
                         angulos.append(theta_deg)
 
-    # Reconstruir máscara del esqueleto limpio tras poda
+        if ang_n is not None or dv_n is not None:
+            nodos_metricas[nodo] = {"angulo_bif_deg": ang_n, "razon_davinci": dv_n}
+
     skel_limpio = np.zeros_like(mask, dtype=bool)
     for y, x in G_pix.nodes():
         skel_limpio[y, x] = True
@@ -538,18 +707,33 @@ def analizar_topologia_ramificacion(
         "asimetria_copa": asimetria_copa,
         "nodos_bifurcacion": int(len(nodos_bif_coords)),
         "extremos_terminales": int(sum(1 for _, d in G_topo.degree() if d == 1)),
+        "n_segmentos_red": int(n_e),
+        "n_componentes_red": int(n_comp),
+        "n_ciclos_cerrados": int(n_ciclos),
+        "indice_anastomosis": indice_anastomosis,
+        "grado_medio_nodos": grado_medio,
         "orden_strahler_max": int(orden_max),
         "relacion_bifurcacion_rb": rb,
         "conteo_ordenes_strahler": conteo_ordenes,
         "angulo_mediano_deg": round(float(np.median(angulos)), 1) if angulos else None,
         "angulo_medio_deg": round(float(np.mean(angulos)), 1) if angulos else None,
         "angulos_lista": [round(a, 1) for a in angulos],
-        "razon_davinci_mediana": (
-            round(float(np.median(razones_dv)), 3) if razones_dv else None
-        ),
+        "razon_davinci_mediana": round(float(np.median(razones_dv)), 3) if razones_dv else None,
         "n_mediciones_dv": int(len(razones_dv)),
         "longitud_esqueleto_px": int(G_pix.number_of_nodes()),
+        "longitud_red_px": round(longitud_red_px, 2),
+        "area_mascara_px": area_veg,
+        "area_hull_px": area_hull,
+        "perimetro_px": perimetro_px,
+        "radio_basal_px": round(radio_basal_px, 2) if radio_basal_px is not None else None,
         "raiz_detectada_yx": raiz,
+        **orient_res,
+        "_grafo_data": {
+            "G_topo": G_topo,
+            "arbol_dir": arbol,
+            "ordenes_nodos": ordenes_nodos,
+            "nodos_metricas": nodos_metricas,
+        },
     }
 
 
@@ -560,6 +744,11 @@ def _resultado_topologia_vacio() -> Dict[str, Any]:
         "asimetria_copa": 0.0,
         "nodos_bifurcacion": 0,
         "extremos_terminales": 0,
+        "n_segmentos_red": 0,
+        "n_componentes_red": 0,
+        "n_ciclos_cerrados": 0,
+        "indice_anastomosis": 0.0,
+        "grado_medio_nodos": 0.0,
         "orden_strahler_max": 0,
         "relacion_bifurcacion_rb": None,
         "conteo_ordenes_strahler": {},
@@ -569,282 +758,377 @@ def _resultado_topologia_vacio() -> Dict[str, Any]:
         "razon_davinci_mediana": None,
         "n_mediciones_dv": 0,
         "longitud_esqueleto_px": 0,
+        "longitud_red_px": 0.0,
+        "area_mascara_px": 0,
+        "area_hull_px": 0,
+        "perimetro_px": 0,
+        "radio_basal_px": None,
         "raiz_detectada_yx": None,
+        "sinuosidad_media": None,
+        "sinuosidad_mediana": None,
+        "azimut_dominante_deg": None,
+        "anisotropia_direccional": None,
+        "entropia_orientacion": None,
+        "rosa_orientaciones": [],
+        "_grafo_data": None,
     }
 
 
 # ==============================================================================
-# 4. MATRIZ ECOFISIOLÓGICA Y BIOMIMÉTICA (ANDINA / TROPICAL)
+# 4. MATRIZ DE DIAGNÓSTICO DETERMINÍSTICO MULTITIPOLOGÍA (9 DOMINIOS)
 # ==============================================================================
-def evaluar_matriz_ecofisiologica(metricas: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Traduce las métricas geométricas medidas en un diagnóstico ecofisiológico
-    estructurado con reglas combinatorias, principios biomiméticos y alertas de calidad.
-    """
-    df = metricas.get("dimension_fractal_2d")
+def _evaluar_alertas_comunes(metricas: Dict[str, Any], tipologia: str) -> Tuple[str, List[str]]:
     r2 = metricas.get("r2_ajuste")
-    lac = metricas.get("lacunaridad_media")
-    por = metricas.get("porosidad_optica_pct", 0.0)
-    rug = metricas.get("rugosidad_borde", 0.0)
-    asim = metricas.get("asimetria_copa", 0.0)
-    ang = metricas.get("angulo_mediano_deg")
-    dv = metricas.get("razon_davinci_mediana")
-    n_dv = metricas.get("n_mediciones_dv", 0)
-    rb = metricas.get("relacion_bifurcacion_rb")
     cob = metricas.get("cobertura_mascara_pct", 0.0)
     n_bif = metricas.get("nodos_bifurcacion", 0)
+    dv = metricas.get("razon_davinci_mediana")
+    n_dv = metricas.get("n_mediciones_dv", 0)
 
-    # --- A. Alertas de calidad metodológica ---
     alertas: List[str] = []
     if r2 is None or r2 < 0.96:
         alertas.append(
             f"Ajuste fractal limitado (R² = {r2 if r2 is not None else 'N/D'}). "
             "Ajusta el umbral, cambia el modo de segmentación o recorta el fondo."
         )
-    if cob < 2.0 or cob > 85.0:
+    if cob < 1.5 or cob > 85.0:
         alertas.append(
             f"Cobertura de máscara extrema ({cob:.1f}% del encuadre). "
             "Verifica si la silueta está invertida o contaminada por el fondo."
         )
-    if n_bif < 3:
+    if tipologia in ("vegetacion", "hidrologia") and n_bif < 3:
         alertas.append(
-            f"Se detectaron solo {n_bif} nodos de bifurcación limpios. "
-            "Las métricas de Horton-Strahler y ángulos tienen baja potencia estadística "
-            "(habitual en copas muy cerradas que ocultan las ramas internas)."
+            f"Se detectaron solo {n_bif} nodos de bifurcación limpios; "
+            "Horton-Strahler y ángulos tienen baja potencia estadística."
         )
-    if n_dv < 3 and dv is not None:
+    if tipologia == "vegetacion" and n_dv < 3 and dv is not None:
         alertas.append(
             f"La razón de Da Vinci se estimó con solo {n_dv} nodos visibles; "
-            "puede existir solapamiento foliar sobre los diámetros de las ramas."
+            "puede existir solapamiento foliar sobre las bifurcaciones."
         )
+    calidad = "alta" if not alertas else ("media" if len(alertas) <= 2 else "baja")
+    return calidad, alertas
 
-    calidad_global = "alta" if not alertas else ("media" if len(alertas) <= 2 else "baja")
 
-    # --- B. Evaluación por dimensión evolutiva ---
-    # 1. Fotosíntesis y arquitectura lumínica
-    if df is None:
-        foto_cat = "Indeterminada"
-        foto_txt = "No fue posible estimar la dimensión fractal proyectada."
-    elif df >= 1.71:
-        foto_cat = "Captura intensiva (alta ocupación espacial)"
-        foto_txt = (
-            f"Dimensión fractal alta (D₂D = {df:.3f}). Maximiza la superficie proyectada "
-            "para interceptar radiación difusa (característico de doseles maduros o "
-            "bosques de niebla andinos como Quercus humboldtii o Ficus)."
-        )
-    elif df >= 1.46:
-        foto_cat = "Balance luz-autosombreado"
-        foto_txt = (
-            f"Dimensión fractal intermedia (D₂D = {df:.3f}). Equilibra captación solar "
-            "periférica con penetración de luz hacia estratos internos de la copa."
-        )
-    else:
-        foto_cat = "Arquitectura abierta / entramado leñoso"
-        foto_txt = (
-            f"Dimensión fractal baja (D₂D = {df:.3f}). Minimiza el autosombreado bajo "
-            "radiación directa intensa (p. ej. pioneras heliófitas como Cecropia) o "
-            "corresponde a una estructura de ramas sin follaje denso."
-        )
+def evaluar_matriz_ecofisiologica(
+    metricas: Dict[str, Any],
+    tipologia: str = "vegetacion",
+    subtipo: Optional[str] = None,
+    metricas_escaladas: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Traduce las métricas medidas en un diagnóstico científico/biomimético
+    adaptado a cada una de las 9 tipologías de la Fractaloteca.
+    Para 'vegetacion' preserva las 4 llaves clásicas (fotosintesis, agua, viento, niebla).
+    """
+    tip = str(tipologia or "vegetacion").lower()
+    calidad_global, alertas = _evaluar_alertas_comunes(metricas, tip)
 
-    # 2. Hidráulica y economía del agua
-    partes_agua: List[str] = []
-    if dv is not None:
-        if 0.85 <= dv <= 1.15:
-            partes_agua.append(
-                f"Conservación de área transversal coherente con la regla de Da Vinci "
-                f"(ρ_DV = {dv:.2f}), consistente con conductancia hidráulica continua del xilema."
-            )
-        elif dv < 0.85:
-            partes_agua.append(
-                f"Fuste o rama madre hiperreforzada respecto a las hijas (ρ_DV = {dv:.2f}), "
-                "típico de árboles en crestas ventosas o especies con alto soporte mecánico."
-            )
-        else:
-            partes_agua.append(
-                f"Expansión aparente de área hacia ramas distales (ρ_DV = {dv:.2f}), "
-                "posiblemente influenciada por agrupamiento foliar sobre las bifurcaciones."
-            )
-    if ang is not None:
-        if ang < 48.0:
-            partes_agua.append(
-                f"Ángulo mediano agudo ({ang:.1f}°): favorece la arquitectura en embudo "
-                "y el flujo cortical (stemflow), concentrando lluvia hacia la rizosfera."
-            )
-        elif ang <= 75.0:
-            partes_agua.append(
-                f"Ángulo mediano intermedio ({ang:.1f}°): reparte equilibradamente el "
-                "escurrimiento cortical y el goteo periférico (throughfall)."
-            )
-        else:
-            partes_agua.append(
-                f"Ángulo mediano abierto ({ang:.1f}°): promueve copa extendida y "
-                "distribución lateral del agua lluvia (efecto paraguas)."
-            )
-    if rb is not None:
-        partes_agua.append(
-            f"Relación de bifurcación Horton-Strahler R_b = {rb:.2f} "
-            "(análogo topológico a la eficiencia de redes fluviales de drenaje)."
-        )
+    df = metricas.get("dimension_fractal_2d")
+    lac = metricas.get("lacunaridad_media")
+    por = metricas.get("porosidad_optica_pct", 0.0)
+    rug = metricas.get("rugosidad_borde", 0.0)
+    asim = metricas.get("asimetria_copa", 0.0)
+    ang = metricas.get("angulo_mediano_deg")
+    dv = metricas.get("razon_davinci_mediana")
+    rb = metricas.get("relacion_bifurcacion_rb")
+    orden = metricas.get("orden_strahler_max", 0)
+    sinu = metricas.get("sinuosidad_media")
+    az = metricas.get("azimut_dominante_deg")
+    aniso = metricas.get("anisotropia_direccional")
+    entrop = metricas.get("entropia_orientacion")
+    anast = metricas.get("indice_anastomosis", 0.0)
+    n_ciclos = metricas.get("n_ciclos_cerrados", 0)
+    grado_m = metricas.get("grado_medio_nodos", 0.0)
 
-    agua_cat = (
-        "Embudo hidráulico (stemflow)"
-        if (ang is not None and ang < 48.0)
-        else ("Hidráulica balanceada" if (dv is not None and 0.85 <= dv <= 1.15) else "Distribución periférica / dosel")
-    )
-    agua_txt = (
-        " ".join(partes_agua)
-        if partes_agua
-        else "No se aislaron suficientes bifurcaciones leñosas visibles para inferir la hidráulica interna."
+    me = metricas_escaladas or {}
+    esc_ok = bool(me.get("escala_calibrada"))
+    dens_str = (
+        f"{me['densidad_red_dominio']:.2f} {me['unidad_densidad']} (L={me['longitud_total_red']:.2f} {me['unidad']} en {me['area_dominio_hull']:.2f} {me['unidad_area']})"
+        if esc_ok
+        else "sin calibración física (activar escala para densidad real)"
     )
 
-    # 3. Adaptación al viento y aerodinámica
-    partes_viento: List[str] = []
-    if por >= 45.0:
-        viento_cat = "Alta permeabilidad aerodinámica"
-        partes_viento.append(
-            f"Porosidad óptica elevada ({por:.1f}%): permite el paso fluido del aire "
-            "reduciendo drásticamente el coeficiente de arrastre ante ráfagas."
-        )
-    elif por >= 20.0:
-        viento_cat = "Cortavientos semipermeable óptimo"
-        partes_viento.append(
-            f"Porosidad óptica intermedia ({por:.1f}%): rango óptimo para disipar "
-            "energía del viento sin generar vórtices severos a sotavento."
-        )
-    else:
-        viento_cat = "Copa compacta de alta resistencia frontal"
-        partes_viento.append(
-            f"Copa densa (porosidad {por:.1f}%): presenta mayor área frontal al viento; "
-            "su resiliencia depende de la flexibilidad de ramas/peciolos o anclaje radicular."
-        )
-
-    if lac is not None:
-        if lac <= 1.35:
-            partes_viento.append(f"Lacunaridad baja (Λ = {lac:.2f}): distribución muy homogénea de masa.")
-        elif lac <= 2.20:
-            partes_viento.append(f"Lacunaridad media (Λ = {lac:.2f}): claros internos que ventilan la copa.")
+    # ------------------------------------------------------------------
+    # DOMINIO 1: VEGETACIÓN Y BOTÁNICA (retrocompatible 100%)
+    # ------------------------------------------------------------------
+    if tip == "vegetacion":
+        if df is None:
+            foto_cat, foto_txt = "Indeterminada", "No fue posible estimar la dimensión fractal proyectada."
+        elif df >= 1.71:
+            foto_cat = "Captura intensiva (alta ocupación espacial)"
+            foto_txt = (
+                f"Dimensión fractal alta (D₂D = {df:.3f}). Maximiza la superficie proyectada "
+                "para interceptar radiación difusa (característico de doseles maduros o bosques de niebla andinos)."
+            )
+        elif df >= 1.46:
+            foto_cat = "Balance luz-autosombreado"
+            foto_txt = (
+                f"Dimensión fractal intermedia (D₂D = {df:.3f}). Equilibra captación solar "
+                "periférica con penetración de luz hacia estratos internos de la copa."
+            )
         else:
-            partes_viento.append(f"Lacunaridad alta (Λ = {lac:.2f}): estructura muy abierta con grandes vacíos.")
+            foto_cat = "Arquitectura abierta / entramado leñoso"
+            foto_txt = (
+                f"Dimensión fractal baja (D₂D = {df:.3f}). Minimiza el autosombreado bajo "
+                "radiación directa intensa o corresponde a una estructura ramificada/nervadura abierta."
+            )
+        if esc_ok:
+            foto_txt += f" Escala física calibrada: densidad = {dens_str}."
 
-    if asim >= 0.25:
+        partes_agua: List[str] = []
+        if dv is not None:
+            if 0.85 <= dv <= 1.15:
+                partes_agua.append(f"Conservación de área transversal coherente con la regla de Da Vinci (ρ_DV = {dv:.2f}), consistente con conductancia hidráulica continua del xilema.")
+            elif dv < 0.85:
+                partes_agua.append(f"Fuste o rama madre hiperreforzada respecto a las hijas (ρ_DV = {dv:.2f}), típico de soporte mecánico alto.")
+            else:
+                partes_agua.append(f"Expansión aparente hacia ramas distales (ρ_DV = {dv:.2f}), posible efecto de agrupamiento foliar.")
+        if ang is not None:
+            if ang < 48.0:
+                partes_agua.append(f"Ángulo mediano agudo ({ang:.1f}°): favorece flujo cortical (stemflow) hacia la rizosfera.")
+            elif ang <= 75.0:
+                partes_agua.append(f"Ángulo mediano intermedio ({ang:.1f}°): reparte equilibradamente escurrimiento cortical y goteo periférico.")
+            else:
+                partes_agua.append(f"Ángulo mediano abierto ({ang:.1f}°): promueve distribución lateral tipo paraguas.")
+        if rb is not None:
+            partes_agua.append(f"Relación de bifurcación Horton-Strahler R_b = {rb:.2f} (Orden {orden}).")
+        if n_ciclos >= 3 and subtipo == "hoja_nervaduras":
+            partes_agua.append(f"Se detectan {n_ciclos} bucles cerrados (anastomosis = {anast:.2f}), característica clave de redundancia hidráulica frente a herbivoría/embolismo foliar.")
+
+        agua_cat = "Red redundante (anastomosis)" if (n_ciclos >= 5 and subtipo == "hoja_nervaduras") else (
+            "Embudo hidráulico (stemflow)" if (ang is not None and ang < 48.0) else (
+                "Hidráulica balanceada" if (dv is not None and 0.85 <= dv <= 1.15) else "Distribución periférica / dosel"
+            )
+        )
+        agua_txt = " ".join(partes_agua) if partes_agua else "No se aislaron suficientes bifurcaciones visibles para inferir la hidráulica interna."
+
+        partes_viento: List[str] = []
+        if por >= 45.0:
+            viento_cat = "Alta permeabilidad aerodinámica"
+            partes_viento.append(f"Porosidad óptica elevada ({por:.1f}%): paso fluido del aire con bajo coeficiente de arrastre.")
+        elif por >= 20.0:
+            viento_cat = "Cortavientos semipermeable óptimo"
+            partes_viento.append(f"Porosidad óptica intermedia ({por:.1f}%): rango óptimo para disipar viento sin vórtices severos.")
+        else:
+            viento_cat = "Copa compacta de alta resistencia frontal"
+            partes_viento.append(f"Copa densa (porosidad {por:.1f}%): mayor área frontal frente a ráfagas.")
+        if lac is not None:
+            partes_viento.append(f"Lacunaridad Λ = {lac:.2f}.")
         partes_viento.append(
-            f"Asimetría lateral marcada ({asim:.2f}): sugiere posible efecto bandera "
-            "por vientos dominantes, pendiente pronunciada o fototropismo lateral."
+            f"Asimetría lateral marcada ({asim:.2f})." if asim >= 0.25 else f"Silueta balanceada respecto al eje (asimetría = {asim:.2f})."
         )
-    else:
-        partes_viento.append(f"Silueta balanceada respecto al eje del fuste (asimetría = {asim:.2f}).")
+        viento_txt = " ".join(partes_viento)
 
-    viento_txt = " ".join(partes_viento)
+        if df is not None and df >= 1.60 and 20.0 <= por <= 50.0:
+            niebla_cat = "Alto potencial de intercepción de niebla"
+            niebla_txt = f"Alta complejidad fractal (D₂D = {df:.2f}), porosidad intermedia ({por:.1f}%) y rugosidad ({rug:.2f}): perfil sobresaliente para precipitación horizontal."
+        elif rug >= 3.5:
+            niebla_cat = "Alta rugosidad perimetral de captura"
+            niebla_txt = f"Borde muy recortado (rugosidad = {rug:.2f}): incrementa contacto aire-vegetación para condensación y enfriamiento."
+        else:
+            niebla_cat = "Regulación microclimática moderada"
+            niebla_txt = f"Rugosidad ({rug:.2f}) y porosidad ({por:.1f}%) sugieren intercepción moderada en proyección 2D."
 
-    # 4. Intercepción de niebla y amortiguación microclimática
-    if df is not None and df >= 1.60 and 20.0 <= por <= 50.0:
-        niebla_cat = "Alto potencial de intercepción de niebla"
-        niebla_txt = (
-            f"Combinación de alta complejidad fractal (D₂D = {df:.2f}), porosidad "
-            f"intermedia ({por:.1f}%) y rugosidad perimetral ({rug:.2f}): perfil "
-            "sobresaliente para capturar precipitación horizontal en bosques de niebla "
-            "y amortiguar la energía cinética de la lluvia."
-        )
-    elif rug >= 3.5:
-        niebla_cat = "Alta rugosidad perimetral de captura"
-        niebla_txt = (
-            f"Borde muy recortado (rugosidad = {rug:.2f}): incrementa la superficie "
-            "de contacto aire-vegetación para condensación de neblina y enfriamiento microclimático."
-        )
-    else:
-        niebla_cat = "Regulación microclimática moderada"
-        niebla_txt = (
-            f"Rugosidad de contorno ({rug:.2f}) y porosidad ({por:.1f}%) sugieren "
-            "intercepción moderada en proyección 2D; la retención real dependerá de "
-            "la microtextura foliar (pubescencia, cera y acúmenes)."
-        )
+        reglas, principios = [], []
+        if df is not None and df >= 1.65 and 20.0 <= por <= 48.0:
+            reglas.append("Sinergia Niebla-Aerodinámica (D₂D ≥ 1.65 y Porosidad 20–48%): óptimo para atrapanieblas y amortiguación pluvial.")
+            principios.append({"principio": "Malla fractal semipermeable de captura hídrica", "aplicacion": "Colectores de niebla andinos y barreras rompevientos de baja turbulencia."})
+        if dv is not None and 0.85 <= dv <= 1.15:
+            reglas.append("Conservación Hidráulico-Mecánica de Da Vinci (0.85 ≤ ρ_DV ≤ 1.15): mínimo costo energético en transporte.")
+            principios.append({"principio": "Red jerárquica de conservación de sección (Da Vinci / Murray)", "aplicacion": "Redes de distribución hídrica, drenaje urbano sostenible (SUDS) y estructuras ramificadas ligeras."})
+        if ang is not None and ang < 48.0 and (rb is not None and 2.5 <= rb <= 4.5):
+            reglas.append("Embudo de Recarga Localizada (Ángulo < 48° y R_b 2.5–4.5): canalización preferencial de stemflow.")
+            principios.append({"principio": "Colector dendrítico de flujo cortical", "aplicacion": "Cosecha pasiva de agua lluvia hacia zanjas de infiltración y recarga local."})
+        if not principios:
+            principios.append({"principio": "Ramificación fractal jerárquica", "aplicacion": "Disipación multiescala de energía de viento y precipitación."})
 
-    # --- C. Reglas combinatorias y principios biomiméticos ---
-    reglas_activadas: List[str] = []
-    principios_biomimeticos: List[Dict[str, str]] = []
+        return {
+            "tipologia": tip,
+            "calidad_global": calidad_global,
+            "alertas_calidad": alertas,
+            "dimensiones": {
+                "fotosintesis": {"titulo": "Eficiencia fotosintética", "acento": "#15803d", "categoria": foto_cat, "interpretacion": foto_txt},
+                "agua": {"titulo": "Hidráulica y economía del agua", "acento": "#0369a1", "categoria": agua_cat, "interpretacion": agua_txt},
+                "viento": {"titulo": "Adaptación al viento y aerodinámica", "acento": "#b45309", "categoria": viento_cat, "interpretacion": viento_txt},
+                "niebla": {"titulo": "Intercepción de niebla y microclima", "acento": "#0f766e", "categoria": niebla_cat, "interpretacion": niebla_txt},
+            },
+            "reglas_combinatorias": reglas,
+            "principios_biomimeticos": principios,
+        }
 
-    if df is not None and df >= 1.65 and 20.0 <= por <= 48.0:
-        reglas_activadas.append(
-            "Sinergia Niebla-Aerodinámica (D₂D ≥ 1.65 y Porosidad 20–48%): "
-            "estructura ideal para atrapanieblas y barreras de amortiguación pluvial."
+    # ------------------------------------------------------------------
+    # DOMINIO 2: HIDROLOGÍA Y REDES FLUVIALES
+    # ------------------------------------------------------------------
+    if tip == "hidrologia":
+        pat_cat = "Red dendrítica ramificada"
+        if aniso is not None and aniso >= 0.45:
+            pat_cat = "Red con fuerte control estructural (paralela / enrejada)"
+        elif df is not None and df >= 1.75:
+            pat_cat = "Red de drenaje muy densa (alta disección)"
+        d1_txt = (
+            f"Dimensión fractal de red D₂D = {df if df is not None else 'N/D'} y lacunaridad Λ = {lac if lac is not None else 'N/D'}. "
+            f"Jerarquía Horton–Strahler de Orden {orden} con relación de bifurcación R_b = {rb if rb is not None else 'N/D'} "
+            "(valores entre 3.0 y 5.0 son típicos de cuencas naturales sin control estructural extremo)."
         )
-        principios_biomimeticos.append(
-            {
-                "principio": "Malla fractal semipermeable de captura hídrica",
-                "aplicacion": (
-                    "Diseño de colectores de niebla (atrapanieblas) en cuencas altas "
-                    "andinas y barreras vivas rompevientos de mínima turbulencia."
-                ),
-            }
+        d2_cat = "Respuesta hidrológica rápida" if (esc_ok and me["densidad_red_dominio"] >= 2.5) else "Densidad de drenaje y escala"
+        d2_txt = f"Densidad de drenaje D_d: {dens_str}. "
+        if esc_ok:
+            dd = me["densidad_red_dominio"]
+            d2_txt += (
+                "Textura fina (alta disección, suelos menos permeables o pendientes fuertes, picos de crecida rápidos)."
+                if dd >= 3.0 else (
+                    "Textura media (equilibrio entre infiltración y escorrentía superficial)."
+                    if dd >= 1.2 else "Textura gruesa (alta infiltración / baja disección superficial)."
+                )
+            )
+        d3_cat = "Alta sinuosidad / meandros" if (sinu and sinu >= 1.35) else ("Sinuosidad moderada" if (sinu and sinu >= 1.12) else "Cauces rectilíneos / encajonados")
+        d3_txt = (
+            f"Sinuosidad media = {sinu if sinu is not None else 'N/D'}; ángulo mediano de confluencia = {ang if ang is not None else 'N/D'}° "
+            "(ángulos cercanos a 60°–75° indican equilibrio energético tipo Howard; ángulos ~90° sugieren control por fracturas)."
         )
-
-    if dv is not None and 0.85 <= dv <= 1.15:
-        reglas_activadas.append(
-            "Conservación Hidráulico-Mecánica de Da Vinci (0.85 ≤ ρ_DV ≤ 1.15): "
-            "mínimo costo energético en transporte de fluido y esfuerzos cortantes uniformes."
-        )
-        principios_biomimeticos.append(
-            {
-                "principio": "Red jerárquica de conservación de sección (Ley de Murray / Da Vinci)",
-                "aplicacion": (
-                    "Optimización de redes de distribución hídrica, drenaje urbano "
-                    "sostenible (SUDS) y estructuras ramificadas ligeras."
-                ),
-            }
-        )
-
-    if ang is not None and ang < 48.0 and (rb is not None and 2.5 <= rb <= 4.5):
-        reglas_activadas.append(
-            "Embudo de Recarga Localizada (Ángulo < 48° y R_b 2.5–4.5): "
-            "canalización preferencial de lluvia hacia el tronco y recarga de humedad edáfica."
-        )
-        principios_biomimeticos.append(
-            {
-                "principio": "Colector dendrítico de flujo cortical (Stemflow)",
-                "aplicacion": (
-                    "Sistemas pasivos de cosecha de agua lluvia hacia zanjas de "
-                    "infiltración y recarga de acuíferos locales."
-                ),
-            }
+        d4_cat = "Alineamiento tectónico marcado" if (aniso and aniso >= 0.40) else "Drenaje isotrópico (litología homogénea)"
+        d4_txt = (
+            f"Azimut dominante = {az if az is not None else 'N/D'}°, anisotropía R = {aniso if aniso is not None else 'N/D'}, "
+            f"entropía direccional H = {entrop if entrop is not None else 'N/D'}."
         )
 
-    if df is not None and df >= 1.70 and (lac is not None and lac <= 1.35):
-        reglas_activadas.append(
-            "Dosel Sombrilla Compacto (D₂D ≥ 1.70 y Λ ≤ 1.35): "
-            "máxima intercepción solar y sombra térmica, pero mayor carga de viento."
-        )
-        principios_biomimeticos.append(
-            {
-                "principio": "Cubierta bioclimática de máxima sombra",
-                "aplicacion": (
-                    "Sombreado pasivo en infraestructura urbana y reducción de "
-                    "evaporación en cuerpos de agua o reservorios."
-                ),
-            }
-        )
+        reglas = []
+        if rb is not None and 3.0 <= rb <= 5.0:
+            reglas.append(f"Ley de Horton-Strahler verificada (R_b = {rb:.2f}): red fluvial en equilibrio dinámico (Optimal Channel Network).")
+        if aniso is not None and aniso >= 0.40:
+            reglas.append(f"Control Estructural del Drenaje (R = {aniso:.2f}, Azimut {az}°): los cauces siguen lineamientos o fracturas preferenciales.")
+        principios = [
+            {"principio": "Red Óptima de Canales (Rodríguez-Iturbe & Rinaldo)", "aplicacion": "Diseño de sistemas de drenaje urbano sostenible (SUDS) y recolección pluvial con mínima disipación de energía."},
+            {"principio": "Jerarquía de amortiguación multiescala", "aplicacion": "Zonificación de restauración riparia priorizando cauces de Orden 1 y 2 (cabeceras de mayor densidad de aporte)."},
+        ]
+        return {
+            "tipologia": tip,
+            "calidad_global": calidad_global,
+            "alertas_calidad": alertas,
+            "dimensiones": {
+                "patron_drenaje": {"titulo": "Patrón de drenaje y jerarquía Horton", "acento": "#0284c7", "categoria": pat_cat, "interpretacion": d1_txt},
+                "densidad_respuesta": {"titulo": "Densidad de drenaje y respuesta hídrica", "acento": "#0f766e", "categoria": d2_cat, "interpretacion": d2_txt},
+                "geometria_cauces": {"titulo": "Sinuosidad y ángulos de confluencia", "acento": "#2563eb", "categoria": d3_cat, "interpretacion": d3_txt},
+                "control_estructural": {"titulo": "Control estructural y anisotropía", "acento": "#b45309", "categoria": d4_cat, "interpretacion": d4_txt},
+            },
+            "reglas_combinatorias": reglas,
+            "principios_biomimeticos": principios,
+        }
 
-    if not principios_biomimeticos:
-        principios_biomimeticos.append(
-            {
-                "principio": "Ramificación fractal jerárquica",
-                "aplicacion": (
-                    "Disipación gradual de energía de viento y lluvia mediante "
-                    "múltiples escalas de bifurcación."
-                ),
-            }
+    # ------------------------------------------------------------------
+    # DOMINIO 3: MORFOLOGÍA URBANA E INFRAESTRUCTURA
+    # ------------------------------------------------------------------
+    if tip == "urbano":
+        d1_cat = "Tejido urbano compacto" if (df and df >= 1.72) else ("Tejido urbano intermedio" if (df and df >= 1.48) else "Tejido disperso / corredores")
+        d1_txt = f"Dimensión fractal urbana D₂D = {df if df is not None else 'N/D'} (Batty & Longley: ciudades consolidadas ~1.65–1.85), lacunaridad Λ = {lac if lac is not None else 'N/D'} y porosidad de vacíos/espacio abierto = {por:.1f}%."
+        d2_cat = "Retícula ortogonal ordenada" if (entrop is not None and entrop <= 0.65) else ("Trama semiorgánica / ladera" if (entrop is not None and entrop <= 0.85) else "Trama orgánica / alta entropía")
+        d2_txt = f"Entropía direccional vial H = {entrop if entrop is not None else 'N/D'} (0 = damero perfecto, 1 = orientaciones aleatorias), azimut dominante = {az if az is not None else 'N/D'}°, anisotropía R = {aniso if aniso is not None else 'N/D'}."
+        d3_cat = "Alta conectividad / malla cerrada" if (n_ciclos >= 5 or grado_m >= 2.6) else "Estructura dendrítica / cul-de-sac"
+        d3_txt = f"Grado medio de intersecciones k = {grado_m:.2f}, ciclos/manzanas cerradas detectadas = {n_ciclos} (índice de conectividad cíclica = {anast:.2f})."
+        d4_cat = "Densidad de infraestructura y permeabilidad"
+        d4_txt = f"Densidad vial/infraestructura: {dens_str}. Rugosidad de borde = {rug:.2f} (mide la complejidad de la interfase urbano-verde o urbano-rural)."
+
+        reglas = []
+        if entrop is not None and entrop <= 0.65:
+            reglas.append(f"Alta Ortogonalidad Vial (H = {entrop:.2f}): patrón planificado tipo cuadrícula (fácil orientación y trazado de corredores verdes lineales).")
+        if por < 25.0 and df is not None and df >= 1.72:
+            reglas.append("Alta Impermeabilización / Baja Porosidad (<25%): riesgo elevado de isla de calor urbana y escorrentía pico; priorizar acupuntura verde y SUDS.")
+        principios = [
+            {"principio": "Ciudad Esponja Fractal (Frankhauser / Batty)", "aplicacion": "Insertar parques de bolsillo y corredores verdes multiescala para elevar la lacunaridad verde sin romper la compacidad urbana."},
+            {"principio": "Conectividad multimodal redundante", "aplicacion": "Evaluar intersecciones y ciclos cerrados para optimizar rutas peatonales, ciclorrutas y drenaje pluvial."},
+        ]
+        return {
+            "tipologia": tip,
+            "calidad_global": calidad_global,
+            "alertas_calidad": alertas,
+            "dimensiones": {
+                "compacidad_urbana": {"titulo": "Compacidad y ocupación espacial", "acento": "#7c3aed", "categoria": d1_cat, "interpretacion": d1_txt},
+                "orden_vial": {"titulo": "Orden direccional (Entropía de Boeing)", "acento": "#2563eb", "categoria": d2_cat, "interpretacion": d2_txt},
+                "conectividad_malla": {"titulo": "Conectividad de nodos y manzanas", "acento": "#0f766e", "categoria": d3_cat, "interpretacion": d3_txt},
+                "escala_permeabilidad": {"titulo": "Densidad vial e interfase verde-gris", "acento": "#15803d", "categoria": d4_cat, "interpretacion": d4_txt},
+            },
+            "reglas_combinatorias": reglas,
+            "principios_biomimeticos": principios,
+        }
+
+    # ------------------------------------------------------------------
+    # DOMINIO 4: RELIEVE, GEOMORFOLOGÍA Y GEOLOGÍA ESTRUCTURAL
+    # ------------------------------------------------------------------
+    if tip == "relieve":
+        d1_cat = "Fracturamiento / relieve altamente complejo" if (df and df >= 1.60) else "Trazas estructurales definidas"
+        d1_txt = f"Dimensión fractal estructural D₂D = {df if df is not None else 'N/D'} (Turcotte: redes de fallas suelen variar entre 1.2 y 1.7), lacunaridad Λ = {lac if lac is not None else 'N/D'}."
+        d2_cat = "Fuerte familia direccional preferente" if (aniso and aniso >= 0.45) else "Familias conjugadas / multidireccionales"
+        d2_txt = f"Azimut principal = {az if az is not None else 'N/D'}° (N-E), anisotropía R = {aniso if aniso is not None else 'N/D'}, entropía direccional H = {entrop if entrop is not None else 'N/D'}."
+        d3_cat = "Alta intensidad de fracturamiento (P21)" if (esc_ok and me["densidad_red_dominio"] >= 1.5) else "Intensidad lineal P21 y conectividad"
+        d3_txt = f"Intensidad lineal P21: {dens_str}. Intersecciones/cruces detectados = {metricas.get('nodos_bifurcacion', 0)}, bucles/bloques cerrados = {n_ciclos}."
+        d4_cat = "Implicaciones hidrogeológicas y geotécnicas"
+        d4_txt = (
+            f"Ángulo mediano de intersección = {ang if ang is not None else 'N/D'}°, sinuosidad = {sinu if sinu is not None else 'N/D'}. "
+            "Mayor intersección de diaclasas (grado medio = "
+            f"{grado_m:.2f}) incrementa la permeabilidad secundaria en macizos fracturados y controla planos potenciales de deslizamiento."
         )
+        reglas = []
+        if aniso is not None and aniso >= 0.45:
+            reglas.append(f"Anisotropía Estructural Dominante (Azimut {az}°, R={aniso:.2f}): dirección preferencial de esfuerzo tectónico o conductividad hidráulica fracturada.")
+        if n_ciclos >= 3:
+            reglas.append(f"Red Percolante de Bloques ({n_ciclos} polígonos/ciclos cerrados): alta conectividad hidráulica en roca fracturada.")
+        principios = [
+            {"principio": "Caracterización de Acuíferos Fracturados (P21 + Rosa)", "aplicacion": "Parametrizar anisotropía de transmisividad en modelos hidrogeológicos de laderas y rocas cristalinas andinas."},
+            {"principio": "Geotecnia y estabilidad de macizos", "aplicacion": "Identificar familias de diaclasas y lineamientos para priorizar monitoreo de movimientos en masa."},
+        ]
+        return {
+            "tipologia": tip,
+            "calidad_global": calidad_global,
+            "alertas_calidad": alertas,
+            "dimensiones": {
+                "complejidad_geologica": {"titulo": "Complejidad fractal estructural", "acento": "#b45309", "categoria": d1_cat, "interpretacion": d1_txt},
+                "orientacion_tectonica": {"titulo": "Rosa de orientaciones y anisotropía", "acento": "#dc2626", "categoria": d2_cat, "interpretacion": d2_txt},
+                "intensidad_p21": {"titulo": "Intensidad de fracturamiento (P21)", "acento": "#0f766e", "categoria": d3_cat, "interpretacion": d3_txt},
+                "hidrogeologia_geotecnia": {"titulo": "Permeabilidad secundaria y geotecnia", "acento": "#0369a1", "categoria": d4_cat, "interpretacion": d4_txt},
+            },
+            "reglas_combinatorias": reglas,
+            "principios_biomimeticos": principios,
+        }
+
+    # ------------------------------------------------------------------
+    # DOMINIOS 5–9: SUELOS, ATMÓSFERA, PAISAJE, BIOLOGÍA Y CALIBRACIÓN
+    # ------------------------------------------------------------------
+    tip_info = ft.obtener_tipologia(tip)
+    c_acc = tip_info["color_hex"]
+
+    d1_txt = f"Dimensión fractal D₂D = {df if df is not None else 'N/D'} (R² = {metricas.get('r2_ajuste')}), lacunaridad Λ = {lac if lac is not None else 'N/D'} y porosidad de vacíos = {por:.1f}%."
+    d2_txt = f"Métrica física ({tip_info['metrica_densidad_nombre']}): {dens_str}. Rugosidad de contorno = {rug:.2f}."
+    d3_txt = f"Topología de red: Orden Strahler {orden} (R_b = {rb if rb is not None else 'N/D'}), {metricas.get('nodos_bifurcacion', 0)} nodos, {n_ciclos} bucles cerrados (anastomosis = {anast:.2f}), grado medio k = {grado_m:.2f}."
+    d4_txt = f"Direccionalidad y forma: azimut dominante = {az if az is not None else 'N/D'}°, anisotropía R = {aniso if aniso is not None else 'N/D'}, entropía H = {entrop if entrop is not None else 'N/D'}, sinuosidad = {sinu if sinu is not None else 'N/D'}."
+
+    titulos_dom = {
+        "suelos": ("Estructura porosa / agrietamiento", "Densidad de fisuras e infiltración", "Conectividad de percolación (bucles)", "Anisotropía del medio poroso"),
+        "atmosfera": ("Geometría fractal de nubes / lluvia", "Escala y densidad de filamentos", "Jerarquía de celdas y vórtices", "Alineamiento y turbulencia"),
+        "paisaje": ("Complejidad del mosaico espacial", "Densidad de borde y corredores", "Continuidad y parches (red)", "Orientación de gradientes del paisaje"),
+        "biologia": ("Arquitectura orgánica / crecimiento", "Densidad de hifas o venación", "Anastomosis y redundancia biológica", "Simetría y orientación estructural"),
+        "calibracion": ("Exactitud fractal (Box-Counting)", "Verificación de escala física", "Topología teórica vs. medida", "Simetría y direccionalidad patrón"),
+    }.get(tip, ("Dimensión fractal", "Escala física", "Topología de red", "Orientación y forma"))
+
+    principios_dom = {
+        "suelos": [{"principio": "Percolación y flujo preferencial multiescala", "aplicacion": "Evaluar capacidad de infiltración, estabilidad estructural de suelos restaurados y manejo de biosólidos."}],
+        "atmosfera": [{"principio": "Cascada multifractal de energía y lluvia", "aplicacion": "Interpretar organización espacial de tormentas (SIATA / PIRAGUA) y turbulencia en canales."}],
+        "paisaje": [{"principio": "Geometría de bordes y conectividad ecológica", "aplicacion": "Complementar las cuentas SEEA-EA (Pilar 5) con lacunaridad y complejidad perimetral de hábitats."}],
+        "biologia": [{"principio": "Redes resilientes con anastomosis (Micelio / Murray)", "aplicacion": "Diseño de redes descentralizadas tolerantes a fallos y bioinspiración en transporte de nutrientes."}],
+        "calibracion": [{"principio": "Auditoría determinística de instrumentos", "aplicacion": "Control de calidad del motor morfométrico y demostración pedagógica en Escuela Taller del Agua."}],
+    }.get(tip, [{"principio": "Autosimilitud multiescala", "aplicacion": "Transferencia biomimética general."}])
 
     return {
+        "tipologia": tip,
         "calidad_global": calidad_global,
         "alertas_calidad": alertas,
         "dimensiones": {
-            "fotosintesis": {"categoria": foto_cat, "interpretacion": foto_txt},
-            "agua": {"categoria": agua_cat, "interpretacion": agua_txt},
-            "viento": {"categoria": viento_cat, "interpretacion": viento_txt},
-            "niebla": {"categoria": niebla_cat, "interpretacion": niebla_txt},
+            "dim_1": {"titulo": titulos_dom[0], "acento": c_acc, "categoria": f"D₂D = {df:.3f}" if df is not None else "N/D", "interpretacion": d1_txt},
+            "dim_2": {"titulo": titulos_dom[1], "acento": "#0f766e", "categoria": "Escala calibrada" if esc_ok else "Escala en píxeles", "interpretacion": d2_txt},
+            "dim_3": {"titulo": titulos_dom[2], "acento": "#2563eb", "categoria": f"Orden {orden} · {n_ciclos} ciclos", "interpretacion": d3_txt},
+            "dim_4": {"titulo": titulos_dom[3], "acento": "#b45309", "categoria": f"Azimut {az}°" if az is not None else "Isotrópico", "interpretacion": d4_txt},
         },
-        "reglas_combinatorias": reglas_activadas,
-        "principios_biomimeticos": principios_biomimeticos,
+        "reglas_combinatorias": [],
+        "principios_biomimeticos": principios_dom,
     }
 
 
@@ -852,24 +1136,15 @@ def evaluar_matriz_ecofisiologica(metricas: Dict[str, Any]) -> Dict[str, Any]:
 # 5. PUENTE ECOHIDROLÓGICO (CONEXIÓN CON RETENCIÓN DEL DOSEL Y BOSQUE A PTAP)
 # ==============================================================================
 def estimar_puente_ecohidrologico(metricas: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Convierte las métricas medidas de la fotografía en parámetros sugeridos
-    compatibles con los controles de 'Retención del Dosel' y 'Bosque a PTAP'
-    en 04_🍃_Biodiversidad.py.
-    """
     df = metricas.get("dimension_fractal_2d") or 1.55
     por = metricas.get("porosidad_optica_pct", 35.0)
     ang = metricas.get("angulo_mediano_deg")
     orden = metricas.get("orden_strahler_max", 4)
 
-    # Densidad efectiva del dosel (10% a 100%) inversamente ligada a porosidad
     densidad_dosel_pct = float(np.clip(round((100.0 - por) / 5.0) * 5.0, 15.0, 100.0))
-
-    # Nivel de ramificación equivalente (slider 2..15 en Bosque a PTAP)
     norm_df = np.clip((df - 1.15) / (1.90 - 1.15), 0.0, 1.0)
     iteraciones_ramas = int(np.clip(round(3 + norm_df * 8 + min(orden, 6) * 0.5), 2, 15))
 
-    # Etiqueta exacta del select_slider de ángulo en tab_micro
     if ang is None:
         angulo_label = "Medio (60° - Copa Redonda)"
     elif ang < 45.0:
@@ -881,7 +1156,6 @@ def estimar_puente_ecohidrologico(metricas: Dict[str, Any]) -> Dict[str, Any]:
     else:
         angulo_label = "Llorón (120° - Hacia abajo)"
 
-    # Proxy de LAI efectivo (1.0 a 6.5) combinando D_2D y llenado de copa
     lai_proxy = round(float(np.clip(1.2 + norm_df * 3.8 + (densidad_dosel_pct / 100.0) * 1.5, 1.0, 6.5)), 2)
 
     return {
@@ -893,7 +1167,7 @@ def estimar_puente_ecohidrologico(metricas: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 6. VISUALIZACIÓN OVERLAY Y ORQUESTADOR PRINCIPAL
+# 6. VISUALIZACIÓN OVERLAY Y ORQUESTADOR PRINCIPAL MULTITIPOLOGÍA
 # ==============================================================================
 def generar_overlay_esqueleto(
     arr_rgb: np.ndarray,
@@ -901,10 +1175,6 @@ def generar_overlay_esqueleto(
     skel: np.ndarray,
     nodos_bif: List[Tuple[int, int]],
 ) -> np.ndarray:
-    """
-    Genera imagen compuesta: fondo atenuado, silueta vegetal real,
-    esqueleto medial en cian y nodos de bifurcación resaltados en ámbar.
-    """
     overlay = arr_rgb.copy()
     overlay[~mask] = (overlay[~mask] * 0.18).astype(np.uint8)
 
@@ -933,10 +1203,16 @@ def ejecutar_analisis_fractal_completo(
     min_tamano_objeto: int = 64,
     min_espolon_px: int = 5,
     recorte_relativo: Optional[Tuple[float, float, float, float]] = None,
+    tipologia: str = "vegetacion",
+    subtipo: Optional[str] = None,
+    calibracion_escala: Optional[Dict[str, Any]] = None,
+    sigma_ridge_max: float = 4.0,
+    canny_sigma: float = 1.6,
 ) -> Dict[str, Any]:
     """
-    Orquestador de alto nivel: ejecuta segmentación, Box-Counting, topología,
-    matriz ecofisiológica, puente ecohidrológico y genera el overlay visual.
+    Orquestador multitipología: ejecuta segmentación (4 modos), Box-Counting,
+    topología completa (Strahler, Da Vinci, orientación, sinuosidad, bucles),
+    calibración física de escala, diagnóstico específico por dominio y overlay visual.
     """
     seg = segmentar_imagen_vegetal(
         image_pil=image_pil,
@@ -950,27 +1226,53 @@ def ejecutar_analisis_fractal_completo(
         incluir_tronco_oscuro=incluir_tronco_oscuro,
         min_tamano_objeto=min_tamano_objeto,
         recorte_relativo=recorte_relativo,
+        sigma_ridge_max=sigma_ridge_max,
+        canny_sigma=canny_sigma,
     )
 
     res_fractal = calcular_box_counting_y_lacunaridad(seg["mask"])
+    conservar_multi = str(tipologia).lower() in ("relieve", "urbano", "suelos", "paisaje") or modo_segmentacion == "bordes_estructurales"
     skel, nodos_bif, res_topo = analizar_topologia_ramificacion(
-        seg["mask"], min_espolon_px=min_espolon_px
+        seg["mask"],
+        min_espolon_px=min_espolon_px,
+        conservar_multicomponentes=conservar_multi,
+    )
+    grafo_data = res_topo.pop("_grafo_data", None)
+
+    cal_eff = calibracion_escala or ft.construir_calibracion_escala(seg["dimensiones_px"], modo_calibracion="sin_escala")
+    metricas_escaladas = ft.calcular_metricas_escaladas(
+        calibracion=cal_eff,
+        longitud_red_px=float(res_topo.get("longitud_red_px", 0.0)),
+        area_mascara_px=int(res_topo.get("area_mascara_px", 0)),
+        area_hull_px=int(res_topo.get("area_hull_px", 0)),
+        perimetro_px=int(res_topo.get("perimetro_px", 0)),
+        n_segmentos=int(res_topo.get("n_segmentos_red", 0)),
+        n_nodos_bif=int(res_topo.get("nodos_bifurcacion", 0)),
+        radio_basal_px=res_topo.get("radio_basal_px"),
+        tipologia_id=tipologia,
     )
 
     metricas: Dict[str, Any] = {
+        "tipologia": str(tipologia),
+        "subtipo": subtipo or ft.obtener_subtipo(tipologia)["id"],
         "modo_segmentacion": seg["modo_usado"],
         "umbral_segmentacion": seg["umbral_usado"],
         "cobertura_mascara_pct": seg["cobertura_mascara_pct"],
         "dimensiones_px": seg["dimensiones_px"],
         **res_fractal,
         **res_topo,
+        "metricas_escaladas": metricas_escaladas,
     }
 
-    diagnostico = evaluar_matriz_ecofisiologica(metricas)
+    diagnostico = evaluar_matriz_ecofisiologica(
+        metricas,
+        tipologia=tipologia,
+        subtipo=subtipo,
+        metricas_escaladas=metricas_escaladas,
+    )
     puente_eco = estimar_puente_ecohidrologico(metricas)
     overlay = generar_overlay_esqueleto(seg["arr_rgb"], seg["mask"], skel, nodos_bif)
 
-    # Resumen compacto sin vectores largos (ideal para JSON e inyección a IA en Paso 2)
     claves_largas = {
         "escalas",
         "conteos",
@@ -981,6 +1283,7 @@ def ejecutar_analisis_fractal_completo(
         "pendiente",
         "intercepto",
         "raiz_detectada_yx",
+        "rosa_orientaciones",
     }
     metricas_compactas = {k: v for k, v in metricas.items() if k not in claves_largas}
 
@@ -991,18 +1294,21 @@ def ejecutar_analisis_fractal_completo(
         "overlay": overlay,
         "metricas": metricas,
         "metricas_compactas": metricas_compactas,
+        "metricas_escaladas": metricas_escaladas,
+        "calibracion_escala": cal_eff,
         "diagnostico": diagnostico,
         "puente_ecohidrologico": puente_eco,
+        "grafo_data": grafo_data,
     }
 
 
 # ==============================================================================
-# 7. AUTODIAGNÓSTICO LOCAL (BENCHMARK CON ÁRBOL SINTÉTICO DE DA VINCI)
+# 7. PATRONES SINTÉTICOS DE CALIBRACIÓN (4 DOMINIOS) + BENCHMARK CLI
 # ==============================================================================
 def _crear_arbol_sintetico_benchmark(
     size: int = 512, depth: int = 6, angle_deg: float = 28.0
 ) -> Image.Image:
-    """Genera un árbol fractal sintético que cumple exactamente r1² + r2² = r0²."""
+    """Patrón 1: Árbol de Da Vinci exacto (r1² + r2² = r0²)."""
     img = Image.new("RGB", (size, size), (242, 248, 255))
     draw = ImageDraw.Draw(img)
 
@@ -1020,18 +1326,92 @@ def _crear_arbol_sintetico_benchmark(
     return img
 
 
-if __name__ == "__main__":
-    print("Ejecutando benchmark matemático de fractal_engine.py...")
-    img_demo = _crear_arbol_sintetico_benchmark(size=512, depth=6, angle_deg=28.0)
-    res = ejecutar_analisis_fractal_completo(img_demo, modo_segmentacion="contraluz")
+def crear_patron_calibracion(tipo: str = "arbol_davinci", size: int = 512) -> Image.Image:
+    """Genera 4 patrones de calibración sintéticos: árbol, cuenca fluvial, malla urbana y diaclasas."""
+    t = str(tipo or "arbol_davinci").lower()
+    if t == "red_drenaje_sintetica":
+        img = Image.new("RGB", (size, size), (245, 247, 250))
+        draw = ImageDraw.Draw(img)
+        rng = np.random.default_rng(42)
 
-    m = res["metricas_compactas"]
-    print(f"  D_2D           : {m['dimension_fractal_2d']} (R² = {m['r2_ajuste']})")
-    print(f"  Lacunaridad    : {m['lacunaridad_media']}")
-    print(f"  Porosidad      : {m['porosidad_optica_pct']}%")
-    print(f"  Asimetría copa : {m['asimetria_copa']} (esperado ≈ 0.00)")
-    print(f"  Horton-Strahler: Orden {m['orden_strahler_max']} | Rb = {m['relacion_bifurcacion_rb']}")
-    print(f"  Ángulo mediano : {m['angulo_mediano_deg']}° (teórico = 56.0°)")
-    print(f"  Regla Da Vinci : ρ = {m['razon_davinci_mediana']} (teórico = 1.00)")
-    print(f"  Puente Ecohidr.: {res['puente_ecohidrologico']}")
-    print(f"  Calidad global : {res['diagnostico']['calidad_global']}")
+        def _cauce(x: float, y: float, length: float, ang: float, width: float, lvl: int) -> None:
+            if lvl == 0 or length < 6:
+                return
+            xm = x + length * 0.5 * math.cos(ang + float(rng.uniform(-0.18, 0.18)))
+            ym = y - length * 0.5 * math.sin(ang + float(rng.uniform(-0.18, 0.18)))
+            x2 = x + length * math.cos(ang)
+            y2 = y - length * math.sin(ang)
+            w_i = max(2, int(round(width)))
+            draw.line([(x, y), (xm, ym), (x2, y2)], fill=(12, 74, 110), width=w_i)
+            _cauce(x2, y2, length * 0.74, ang - math.radians(31.0), width * 0.74, lvl - 1)
+            _cauce(x2, y2, length * 0.68, ang + math.radians(34.0), width * 0.70, lvl - 1)
+            if lvl >= 3:
+                _cauce(xm, ym, length * 0.52, ang + math.radians(52.0 if lvl % 2 == 0 else -52.0), width * 0.58, lvl - 2)
+
+        _cauce(size * 0.50, size - 18, size * 0.20, math.pi / 2, 12.0, 5)
+        return img
+
+    if t == "malla_urbana_sintetica":
+        img = Image.new("RGB", (size, size), (248, 250, 252))
+        draw = ImageDraw.Draw(img)
+        # Calles y carreras ortogonales con una diagonal (parque central vacío)
+        for x in range(44, size - 36, 48):
+            draw.line([(x, 36), (x, size - 36)], fill=(30, 41, 59), width=5)
+        for y in range(44, size - 36, 56):
+            draw.line([(36, y), (size - 36, y)], fill=(30, 41, 59), width=5)
+        # Avenida diagonal
+        draw.line([(44, size - 44), (size - 44, 44)], fill=(30, 41, 59), width=6)
+        # Parque central (vacío en la malla)
+        draw.rectangle([size // 2 - 42, size // 2 - 42, size // 2 + 42, size // 2 + 42], fill=(248, 250, 252))
+        return img
+
+    if t == "red_fracturas_sintetica":
+        img = Image.new("RGB", (size, size), (246, 244, 238))
+        draw = ImageDraw.Draw(img)
+        # Dos familias conjugadas de diaclasas (~30° y ~115°)
+        for offset in range(-size, size * 2, 54):
+            x0, y0 = offset, size - 10
+            x1 = x0 + int((size - 20) * math.tan(math.radians(30.0)))
+            draw.line([(x0, y0), (x1, 10)], fill=(68, 52, 38), width=4)
+        for offset in range(-size, size * 2, 78):
+            x0, y0 = 10, offset
+            y1 = y0 + int((size - 20) * math.tan(math.radians(25.0)))
+            draw.line([(x0, y0), (size - 10, y1)], fill=(68, 52, 38), width=3)
+        return img
+
+    return _crear_arbol_sintetico_benchmark(size=size, depth=6, angle_deg=28.0)
+
+
+def _ejecutar_benchmark_multitipologia() -> None:
+    print("Ejecutando benchmark multitipología de fractal_engine.py (Fase 2)...")
+    pruebas = [
+        ("vegetacion", "arbol_completo", "arbol_davinci", "contraluz", "m", 15.0),
+        ("hidrologia", "cuenca_dendritica", "red_drenaje_sintetica", "red_lineal", "km", 12.0),
+        ("urbano", "trama_vial", "malla_urbana_sintetica", "contraluz", "km", 2.0),
+        ("relieve", "diaclasas_afloramiento", "red_fracturas_sintetica", "contraluz", "m", 6.0),
+    ]
+    for tip, sub, pat, modo, u, ancho in pruebas:
+        img = crear_patron_calibracion(pat, size=512)
+        cal = ft.construir_calibracion_escala((512, 512), unidad=u, ancho_escena_val=ancho)
+        res = ejecutar_analisis_fractal_completo(
+            img,
+            modo_segmentacion=modo,
+            tipologia=tip,
+            subtipo=sub,
+            calibracion_escala=cal,
+        )
+        m = res["metricas_compactas"]
+        me = res["metricas_escaladas"]
+        assert m["dimension_fractal_2d"] is not None and m["r2_ajuste"] >= 0.95
+        assert res["grafo_data"] is not None
+        print(
+            f"  [{tip.upper():10s} · {modo:10s}] D2D={m['dimension_fractal_2d']:.3f} (R²={m['r2_ajuste']:.4f}) | "
+            f"Ord={m['orden_strahler_max']} | Ciclos={m['n_ciclos_cerrados']} | "
+            f"Az={m['azimut_dominante_deg']}° (H={m['entropia_orientacion']}) | "
+            f"Dens={me['densidad_red_dominio']:.2f} {me['unidad_densidad']}"
+        )
+    print("Benchmark Fase 2 completado y verificado con éxito.")
+
+
+if __name__ == "__main__":
+    _ejecutar_benchmark_multitipologia()

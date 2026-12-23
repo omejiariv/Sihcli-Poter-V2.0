@@ -857,9 +857,19 @@ def resumir_fichas_fractales_en_uea(
         from shapely.geometry import Point
         from modules.fractal_db import listar_fichas_fractales_postgis
 
-        df_cat, err = listar_fichas_fractales_postgis(territorio=None, limite=500)
+        try:
+            df_cat, err = listar_fichas_fractales_postgis(
+                territorio=None, limite=500, tipologia="vegetacion"
+            )
+        except TypeError:
+            df_cat, err = listar_fichas_fractales_postgis(territorio=None, limite=500)
         if err or df_cat.empty:
             return None
+        if "tipologia" in df_cat.columns:
+            tip_s = df_cat["tipologia"].fillna("vegetacion").astype(str).str.strip().str.lower()
+            df_cat = df_cat[(tip_s == "") | (tip_s == "vegetacion")].copy()
+            if df_cat.empty:
+                return None
 
         df_val = df_cat.dropna(subset=["latitud", "longitud"]).copy()
         if df_val.empty:
