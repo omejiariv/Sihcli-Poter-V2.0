@@ -1710,6 +1710,9 @@ elif pilar_activo == PILAR_ECOHIDRO:
         render_tab_morfometria_fractal(
             nombre_territorio=str(nombre_seleccion),
             zona_vida_dominante=zona_vida_dom,
+            gdf_aleph=gdf_zona,
+            url_cov=URL_COB_2026,
+            url_dem=Config.DEM_FILE_PATH,
         )
 
     # --- SUB-TAB 2: RETENCIÓN HÍDRICA DEL DOSEL ---

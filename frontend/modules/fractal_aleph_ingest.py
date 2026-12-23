@@ -16,13 +16,14 @@ Sin dependencias de Streamlit para pruebas unitarias y reutilización CLI.
 from __future__ import annotations
 
 import glob
+import heapq
 import io
 import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy import ndimage
 from skimage import morphology
 
@@ -124,37 +125,76 @@ def localizar_rasters_sihcli(
 
 
 # ==============================================================================
-# 2. EXTRACCIÓN HIDROLÓGICA D8 Y RELIEVE DESDE ARRAYS DEM (NUMPY/SCIPY PURO)
+# 2. EXTRACCIÓN HIDROLÓGICA D8 (PRIORITY-FLOOD) Y RELIEVE DESDE ARRAYS DEM
 # ==============================================================================
+def _suavizar_dem_con_mascara(
+    dem_arr: np.ndarray,
+    valid_mask: np.ndarray,
+    sigma: float = 0.6,
+) -> np.ndarray:
+    """
+    Convolución Gaussiana normalizada estrictamente dentro de `valid_mask`.
+    Evita contaminar la salida (desembocadura) con valores altos del exterior/mediana
+    que crearían diques artificiales.
+    """
+    mask = valid_mask & np.isfinite(dem_arr)
+    if not np.any(mask) or sigma <= 0:
+        return dem_arr.astype(np.float64)
+    w_arr = mask.astype(np.float64)
+    z_arr = np.where(mask, dem_arr.astype(np.float64), 0.0)
+    num = ndimage.gaussian_filter(z_arr, sigma=sigma)
+    den = ndimage.gaussian_filter(w_arr, sigma=sigma)
+    return np.where(mask & (den > 1e-9), num / np.maximum(den, 1e-9), dem_arr.astype(np.float64))
+
+
 def _rellenar_depresiones_dem(dem_clean: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
     """
-    Rellena sumideros/depresiones espurias del DEM mediante reconstrucción morfológica
-    por erosión desde los bordes de la máscara válida (rápido y exacto en C).
+    Algoritmo Priority-Flood exacto con gradiente epsilon (Barnes, Lehman & Mulla 2014).
+    Garantiza CERO depresiones internas y drenaje continuo 8-conectado hacia el borde/salida
+    de la cuenca incluso sobre zonas planas, terrazas o DEMs cuantizados en enteros (SRTM/ALOS).
     """
-    if not np.any(valid_mask):
-        return dem_clean.copy()
+    h, w = dem_clean.shape
+    mask = valid_mask & np.isfinite(dem_clean)
+    filled = np.full((h, w), np.nan, dtype=np.float64)
+    if not np.any(mask):
+        return filled
 
-    z_min = float(np.nanmin(dem_clean[valid_mask]))
-    z_max = float(np.nanmax(dem_clean[valid_mask]))
-    if z_max <= z_min:
-        return dem_clean.copy()
+    borde = mask & (~morphology.binary_erosion(mask))
+    borde[0, :] |= mask[0, :]
+    borde[-1, :] |= mask[-1, :]
+    borde[:, 0] |= mask[:, 0]
+    borde[:, -1] |= mask[:, -1]
 
-    dem_work = np.where(valid_mask, dem_clean, z_max + 50.0).astype(np.float64)
+    closed = np.zeros((h, w), dtype=bool)
+    heap: List[Tuple[float, int, int]] = []
 
-    # Identificar borde de salida de la máscara válida
-    borde_mask = valid_mask & (~morphology.binary_erosion(valid_mask))
-    borde_mask[0, :] |= valid_mask[0, :]
-    borde_mask[-1, :] |= valid_mask[-1, :]
-    borde_mask[:, 0] |= valid_mask[:, 0]
-    borde_mask[:, -1] |= valid_mask[:, -1]
+    ys, xs = np.nonzero(borde)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        z = float(dem_clean[y, x])
+        filled[y, x] = z
+        closed[y, x] = True
+        heapq.heappush(heap, (z, y, x))
 
-    seed = np.full_like(dem_work, z_max + 50.0)
-    seed[borde_mask] = dem_work[borde_mask]
+    eps = 1e-4
+    nb_offsets = (
+        (-1, 0), (1, 0), (0, -1), (0, 1),
+        (-1, -1), (-1, 1), (1, -1), (1, 1),
+    )
+    heappop = heapq.heappop
+    heappush = heapq.heappush
 
-    filled = morphology.reconstruction(seed, dem_work, method="erosion")
-    # Gradiente infinitesimal de desempate sobre zonas planas hacia el borde más cercano
-    dist_borde = ndimage.distance_transform_edt(valid_mask)
-    filled = filled + dist_borde * 1e-4
+    while heap:
+        z_cur, y, x = heappop(heap)
+        for dy, dx in nb_offsets:
+            ny = y + dy
+            nx = x + dx
+            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not closed[ny, nx]:
+                closed[ny, nx] = True
+                z_nb = float(dem_clean[ny, nx])
+                z_new = z_nb if z_nb > z_cur + eps else (z_cur + eps)
+                filled[ny, nx] = z_new
+                heappush(heap, (z_new, ny, nx))
+
     return filled
 
 
@@ -165,8 +205,8 @@ def calcular_red_drenaje_d8_desde_dem(
     percentil_umbral: float = 95.0,
 ) -> Dict[str, Any]:
     """
-    Calcula dirección de flujo D8 y acumulación de flujo aguas arriba sobre un DEM
-    recortado (<= 512×512 px) en <0.5 s sin librerías pesadas externas.
+    Calcula dirección de flujo D8 (8-conectada) y acumulación de flujo aguas arriba
+    sobre un DEM recortado (<= 512×512 px) con Priority-Flood exacto.
     """
     h, w = dem_arr.shape
     mask = valid_mask & np.isfinite(dem_arr)
@@ -174,17 +214,15 @@ def calcular_red_drenaje_d8_desde_dem(
     if n_valid < 64:
         return {
             "acc": np.zeros((h, w), dtype=np.float32),
+            "recv_idx": np.full((h, w), -1, dtype=np.int32),
             "stream_mask": np.zeros((h, w), dtype=bool),
             "umbral_celdas": 0.0,
+            "area_drenaje_umbral_ha": 0.0,
         }
 
-    # Suavizado ligero para reducir ruido de cuantización del DEM
-    z_med = float(np.nanmedian(dem_arr[mask]))
-    dem_tmp = np.where(mask, dem_arr, z_med).astype(np.float64)
-    dem_smooth = ndimage.gaussian_filter(dem_tmp, sigma=0.7)
+    dem_smooth = _suavizar_dem_con_mascara(dem_arr, mask, sigma=0.6)
     dem_fill = _rellenar_depresiones_dem(dem_smooth, mask)
 
-    # Vecindad D8: (dy, dx, distancia relativa)
     vecinos = [
         (-1, 0, 1.0),
         (1, 0, 1.0),
@@ -196,12 +234,10 @@ def calcular_red_drenaje_d8_desde_dem(
         (1, 1, math.sqrt(2.0)),
     ]
 
-    # Encontrar el vecino de máxima pendiente descendente para cada píxel (vectorizado)
     best_slope = np.zeros((h, w), dtype=np.float64)
     recv_idx = np.full((h, w), -1, dtype=np.int32)
     z_pad = np.pad(dem_fill, 1, mode="constant", constant_values=np.nan)
     m_pad = np.pad(mask, 1, mode="constant", constant_values=False)
-
     idx_grid = np.arange(h * w, dtype=np.int32).reshape(h, w)
     idx_pad = np.pad(idx_grid, 1, mode="constant", constant_values=-1)
 
@@ -216,9 +252,8 @@ def calcular_red_drenaje_d8_desde_dem(
 
     # Acumulación exacta recorriendo celdas válidas de mayor a menor elevación
     flat_z = dem_fill.ravel()
-    flat_mask = mask.ravel()
     flat_recv = recv_idx.ravel()
-    valid_indices = np.flatnonzero(flat_mask)
+    valid_indices = np.flatnonzero(mask.ravel())
     orden = valid_indices[np.argsort(flat_z[valid_indices])[::-1]]
 
     acc = np.zeros(h * w, dtype=np.float64)
@@ -230,13 +265,15 @@ def calcular_red_drenaje_d8_desde_dem(
 
     acc_2d = acc.reshape(h, w)
     vals_acc = acc_2d[mask]
-    pct = float(np.clip(percentil_umbral, 85.0, 99.2))
-    thr = max(6.0, float(np.percentile(vals_acc, pct)))
+    pct = float(np.clip(percentil_umbral, 82.0, 99.0))
+    thr = max(5.0, float(np.percentile(vals_acc, pct)))
     stream_mask = mask & (acc_2d >= thr)
-    stream_mask = morphology.remove_small_objects(stream_mask, min_size=12)
+    # CRÍTICO: connectivity=2 (8-conectividad) para preservar cauces diagonales D8
+    stream_mask = morphology.remove_small_objects(stream_mask, min_size=5, connectivity=2)
 
     return {
         "acc": acc_2d.astype(np.float32),
+        "recv_idx": recv_idx,
         "stream_mask": stream_mask,
         "umbral_celdas": round(thr, 1),
         "area_drenaje_umbral_ha": round(thr * (pixel_size_m ** 2) / 10000.0, 2),
@@ -248,41 +285,74 @@ def renderizar_capa_hidrografia_png(
     valid_mask: np.ndarray,
     pixel_size_m: float = 30.0,
     percentil_umbral: float = 95.0,
+    target_max_dim: int = 512,
 ) -> Tuple[bytes, Dict[str, Any]]:
-    """Renderiza una imagen nítida de red de drenaje D8 (azul oscuro sobre fondo claro)."""
+    """
+    Renderiza la red de drenaje D8 conectando vectorialmente cada celda de cauce con su
+    celda receptora aguas abajo (`u -> recv[u]`), escalando microcuencas pequeñas a `512 px`
+    para lograr conectividad continua y resolución óptima en Box-Counting y Horton-Strahler.
+    """
     res_d8 = calcular_red_drenaje_d8_desde_dem(
         dem_arr, valid_mask, pixel_size_m=pixel_size_m, percentil_umbral=percentil_umbral
     )
     h, w = dem_arr.shape
     acc = res_d8["acc"]
+    recv_idx = res_d8["recv_idx"]
     st_mask = res_d8["stream_mask"]
 
-    # Fondo muy claro (óptimo para segmentación contraluz/red_lineal)
-    img_rgb = np.full((h, w, 3), 248, dtype=np.uint8)
-    # Silueta tenue del territorio para referencia visual (sin activar umbral Otsu)
-    img_rgb[valid_mask] = [238, 244, 248]
+    scale = max(1.0, float(target_max_dim) / float(max(h, w, 1)))
+    out_w = max(w, int(round(w * scale)))
+    out_h = max(h, int(round(h * scale)))
 
+    # Fondo muy claro + silueta tenue del territorio (sin activar umbral Otsu)
+    bg_rgb = np.full((h, w, 3), 248, dtype=np.uint8)
+    bg_rgb[valid_mask] = [238, 244, 248]
+    img = Image.fromarray(bg_rgb).resize((out_w, out_h), Image.NEAREST)
+    draw = ImageDraw.Draw(img)
+
+    n_links = 0
     if np.any(st_mask):
-        # Escalonar el grosor del cauce según log(acumulación) (jerarquía fluvial real)
         log_acc = np.log1p(np.where(st_mask, acc, 0.0))
         v_pos = log_acc[st_mask]
-        q65 = float(np.percentile(v_pos, 65))
-        q90 = float(np.percentile(v_pos, 90))
+        q50 = float(np.percentile(v_pos, 50))
+        q82 = float(np.percentile(v_pos, 82))
+        q95 = float(np.percentile(v_pos, 95))
 
-        cauce_fino = st_mask
-        cauce_medio = morphology.binary_dilation(st_mask & (log_acc >= q65), morphology.disk(1))
-        cauce_ppal = morphology.binary_dilation(st_mask & (log_acc >= q90), morphology.disk(2))
+        ys, xs = np.nonzero(st_mask)
+        orden_dibujo = np.argsort(acc[ys, xs])
+        for k in orden_dibujo:
+            y = int(ys[k])
+            x = int(xs[k])
+            r = int(recv_idx[y, x])
+            if r < 0:
+                continue
+            ry, rx = divmod(r, w)
+            la = float(log_acc[y, x])
+            if la >= q95:
+                lw, col = max(3, int(round(2.4 * scale))), (6, 38, 72)
+            elif la >= q82:
+                lw, col = max(2, int(round(1.7 * scale))), (10, 62, 102)
+            elif la >= q50:
+                lw, col = max(2, int(round(1.25 * scale))), (16, 84, 128)
+            else:
+                lw, col = max(1, int(round(0.95 * scale))), (24, 104, 148)
 
-        img_rgb[cauce_fino] = [18, 86, 130]
-        img_rgb[cauce_medio] = [10, 62, 102]
-        img_rgb[cauce_ppal] = [6, 38, 72]
+            draw.line(
+                [((x + 0.5) * scale, (y + 0.5) * scale), ((rx + 0.5) * scale, (ry + 0.5) * scale)],
+                fill=col,
+                width=lw,
+            )
+            n_links += 1
 
     buf = io.BytesIO()
-    Image.fromarray(img_rgb).save(buf, format="PNG", optimize=True)
+    img.save(buf, format="PNG", optimize=True)
     meta = {
         "n_px_red": int(np.count_nonzero(st_mask)),
+        "n_links_d8": n_links,
         "umbral_celdas": res_d8["umbral_celdas"],
         "area_drenaje_umbral_ha": res_d8.get("area_drenaje_umbral_ha"),
+        "out_size": (out_w, out_h),
+        "scale_render": round(scale, 2),
     }
     return buf.getvalue(), meta
 
@@ -292,27 +362,43 @@ def renderizar_capa_relieve_png(
     valid_mask: np.ndarray,
     pixel_size_m: float = 30.0,
     estilo: str = "lineamientos_crestas",
+    target_max_dim: int = 512,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """
-    Renderiza el relieve del territorio desde el DEM:
-      - 'lineamientos_crestas': extrae crestas topográficas, cambios bruscos de pendiente
-        y curvas de nivel (óptimo para D₂D, P21 y Rosa de Orientaciones estructurales).
+    Renderiza el relieve del territorio desde el DEM (escalando microcuencas a ~512 px):
+      - 'lineamientos_crestas': extrae crestas topográficas y curvas de nivel equidistantes.
       - 'sombreado_hillshade': mapa de sombreado analítico clásico (azimut 315°, alt 45°).
     """
     h, w = dem_arr.shape
     mask = valid_mask & np.isfinite(dem_arr)
-    img_rgb = np.full((h, w, 3), 246, dtype=np.uint8)
     if np.count_nonzero(mask) < 64:
+        img_empty = Image.fromarray(np.full((h, w, 3), 246, dtype=np.uint8))
         buf = io.BytesIO()
-        Image.fromarray(img_rgb).save(buf, format="PNG")
+        img_empty.save(buf, format="PNG")
         return buf.getvalue(), {"z_min_m": None, "z_max_m": None}
 
     z_min = float(np.nanmin(dem_arr[mask]))
     z_max = float(np.nanmax(dem_arr[mask]))
-    z_med = float(np.nanmedian(dem_arr[mask]))
-    dem_s = ndimage.gaussian_filter(np.where(mask, dem_arr, z_med).astype(np.float64), sigma=1.0)
-    gy, gx = np.gradient(dem_s, max(1.0, float(pixel_size_m)))
+    dem_s = _suavizar_dem_con_mascara(dem_arr, mask, sigma=0.9)
+
+    # Remuestreo bilineal suave para microcuencas pequeñas (< 380 px)
+    scale = max(1.0, float(target_max_dim) / float(max(h, w, 1)))
+    if scale > 1.15:
+        out_w = max(w, int(round(w * scale)))
+        out_h = max(h, int(round(h * scale)))
+        dem_f32 = np.where(mask, dem_s, z_min).astype(np.float32)
+        dem_hi = np.asarray(Image.fromarray(dem_f32).resize((out_w, out_h), Image.BILINEAR), dtype=np.float64)
+        mask_hi = np.asarray(Image.fromarray((mask.astype(np.uint8) * 255)).resize((out_w, out_h), Image.NEAREST)) > 127
+        px_eff = max(1.0, float(pixel_size_m) / scale)
+    else:
+        out_h, out_w = h, w
+        dem_hi = dem_s
+        mask_hi = mask
+        px_eff = max(1.0, float(pixel_size_m))
+
+    gy, gx = np.gradient(dem_hi, px_eff)
     slope_rad = np.arctan(np.hypot(gx, gy))
+    img_rgb = np.full((out_h, out_w, 3), 248, dtype=np.uint8)
 
     if estilo == "sombreado_hillshade":
         az = math.radians(315.0)
@@ -324,35 +410,34 @@ def renderizar_capa_relieve_png(
         )
         hs_u8 = np.clip((hs + 1.0) * 127.5, 15, 245).astype(np.uint8)
         for ch in range(3):
-            img_rgb[:, :, ch] = np.where(mask, hs_u8, 248)
+            img_rgb[:, :, ch] = np.where(mask_hi, hs_u8, 248)
     else:
-        # Extracción de crestas/escarpes (curvatura Laplaciana + rupturas de pendiente + curvas)
-        img_rgb[mask] = [242, 239, 232]
-        lap = ndimage.laplace(dem_s)
+        img_rgb[mask_hi] = [242, 239, 232]
+        interior = morphology.binary_erosion(mask_hi, morphology.disk(2))
+        lap = ndimage.laplace(dem_hi)
         abs_lap = np.abs(lap)
-        thr_lap = float(np.percentile(abs_lap[mask], 88)) if np.any(mask) else 1.0
-        crestas = mask & (abs_lap >= max(1e-4, thr_lap))
+        thr_lap = float(np.percentile(abs_lap[interior], 89)) if np.any(interior) else 1.0
+        crestas = interior & (abs_lap >= max(1e-4, thr_lap))
+        crestas = morphology.remove_small_objects(crestas, min_size=12, connectivity=2)
 
-        # Curvas de nivel discretas (~12 niveles equidistantes)
         rango_z = max(10.0, z_max - z_min)
         paso_c = rango_z / 12.0
-        niveles = np.floor((dem_s - z_min) / paso_c)
-        curvas = mask & (
+        niveles = np.floor((dem_hi - z_min) / paso_c)
+        curvas = interior & (
             (niveles != np.roll(niveles, 1, axis=0)) | (niveles != np.roll(niveles, 1, axis=1))
         )
-        # Limpiar borde del polígono
-        interior = morphology.binary_erosion(mask, morphology.disk(2))
-        trazas = (crestas | curvas) & interior
-        trazas = morphology.remove_small_objects(trazas, min_size=10)
-        img_rgb[curvas & interior] = [110, 82, 52]
-        img_rgb[crestas & interior] = [52, 36, 22]
+        curvas = morphology.binary_dilation(curvas, morphology.disk(1)) & interior
+
+        img_rgb[curvas] = [110, 82, 52]
+        img_rgb[crestas] = [48, 32, 18]
 
     buf = io.BytesIO()
     Image.fromarray(img_rgb).save(buf, format="PNG", optimize=True)
     return buf.getvalue(), {
         "z_min_m": round(z_min, 1),
         "z_max_m": round(z_max, 1),
-        "pendiente_media_pct": round(float(np.nanmean(np.tan(slope_rad[mask]) * 100.0)), 1),
+        "pendiente_media_pct": round(float(np.nanmean(np.tan(slope_rad[mask_hi]) * 100.0)), 1),
+        "out_size": (out_w, out_h),
     }
 
 
@@ -382,6 +467,239 @@ def renderizar_capa_cobertura_png(
 # ==============================================================================
 # 3. ORQUESTADOR DE RECORTE RASTER SOBRE POLÍGONO ALEPH (CON BBOX WGS84 EXACTO)
 # ==============================================================================
+# Definiciones PROJ4 explícitas (inmunes a versiones de proj.db y a headers ArcGIS LOCAL_CS)
+_PROJ4_WGS84 = "+proj=longlat +datum=WGS84 +no_defs"
+_PROJ4_CANDIDATOS_COLOMBIA: List[Tuple[str, str, Tuple[str, ...]]] = [
+    (
+        "MAGNA_SIRGAS_Origen_Nacional (EPSG:9377 / CTM12)",
+        "+proj=tmerc +lat_0=4.0 +lon_0=-73.0 +k=0.9992 +x_0=5000000 +y_0=2000000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+        ("origen_nacional", "origen-nacional", "ctm12", "9377"),
+    ),
+    (
+        "MAGNA_SIRGAS_Colombia_Bogota (EPSG:3116)",
+        "+proj=tmerc +lat_0=4.596200416666666 +lon_0=-74.07750791666666 +k=1.0 +x_0=1000000 +y_0=1000000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+        ("bogota", "3116", "colombia_bogota"),
+    ),
+    (
+        "MAGNA_SIRGAS_Colombia_West (EPSG:3115)",
+        "+proj=tmerc +lat_0=4.596200416666666 +lon_0=-77.07750791666666 +k=1.0 +x_0=1000000 +y_0=1000000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs",
+        ("west", "oeste", "3115"),
+    ),
+    (
+        "WGS84_UTM_18N (EPSG:32618)",
+        "+proj=utm +zone=18 +datum=WGS84 +units=m +no_defs",
+        ("utm", "32618", "18n"),
+    ),
+    (
+        "WGS84_Web_Mercator (EPSG:3857)",
+        "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs",
+        ("3857", "pseudo-mercator", "web_mercator", "mercator"),
+    ),
+    (
+        "WGS84_Geografico (EPSG:4326)",
+        _PROJ4_WGS84,
+        ("4326", "wgs 84", "wgs84"),
+    ),
+]
+
+
+def _bounds_se_intersectan(b1: Tuple[float, float, float, float], b2: Tuple[float, float, float, float]) -> bool:
+    """Verifica si dos bounding boxes (xmin, ymin, xmax, ymax) se solapan."""
+    return not (b1[2] < b2[0] or b1[0] > b2[2] or b1[3] < b2[1] or b1[1] > b2[3])
+
+
+def _extraer_crs_2d_seguro(crs_obj: Any) -> Any:
+    """
+    Normaliza un CRS (rasterio, pyproj o texto) a un pyproj.CRS 2D limpio.
+    Resuelve explícitamente headers rotos tipo ArcGIS `LOCAL_CS["MAGNA_SIRGAS_Origen_Nacional", ...]`
+    y elimina datums verticales en CRS compuestos (3D -> 2D).
+    """
+    import pyproj
+
+    if crs_obj is None:
+        return None
+
+    def _strip_compound(c_in: Any) -> Any:
+        if getattr(c_in, "is_compound", False) and getattr(c_in, "sub_crs_list", None):
+            return c_in.sub_crs_list[0]
+        if hasattr(c_in, "to_2d"):
+            try:
+                return c_in.to_2d()
+            except Exception:
+                pass
+        return c_in
+
+    # 0. Detectar CRS de ingeniería / LOCAL_CS rotos (típico de GeoTIFFs ArcGIS en Colombia)
+    try:
+        crs_txt = (crs_obj.to_wkt() if hasattr(crs_obj, "to_wkt") else str(crs_obj)).lower()
+    except Exception:
+        crs_txt = str(crs_obj).lower()
+
+    es_local_roto = (
+        "local_cs" in crs_txt
+        or "engcrs" in crs_txt
+        or "unknown engineering datum" in crs_txt
+    )
+    if es_local_roto:
+        for _, p4, kws in _PROJ4_CANDIDATOS_COLOMBIA:
+            if any(kw in crs_txt for kw in kws):
+                return pyproj.CRS.from_proj4(p4)
+        return None
+
+    # 1. Si ya es un CRS compuesto, tomar su componente horizontal 2D primero
+    if getattr(crs_obj, "is_compound", False) and getattr(crs_obj, "sub_crs_list", None):
+        crs_obj = crs_obj.sub_crs_list[0]
+
+    # 2. Código EPSG directo (el más estable entre proj.db de rasterio y pyproj)
+    try:
+        epsg = crs_obj.to_epsg()
+        if epsg:
+            return _strip_compound(pyproj.CRS.from_epsg(int(epsg)))
+    except Exception:
+        pass
+
+    # 3. WKT + extracción horizontal 2D
+    try:
+        wkt = crs_obj.to_wkt() if hasattr(crs_obj, "to_wkt") else str(crs_obj)
+        c = _strip_compound(pyproj.CRS.from_user_input(wkt))
+        if c is not None and not getattr(c, "is_engineering", False):
+            return c
+    except Exception:
+        pass
+
+    # 4. String PROJ4
+    try:
+        p4 = crs_obj.to_proj4()
+        if p4 and str(p4).strip():
+            return _strip_compound(pyproj.CRS.from_proj4(str(p4)))
+    except Exception:
+        pass
+
+    # 5. Coincidencia por nombre oficial colombiano si todo lo anterior falló
+    for _, p4, kws in _PROJ4_CANDIDATOS_COLOMBIA:
+        if any(kw in crs_txt for kw in kws):
+            return pyproj.CRS.from_proj4(p4)
+
+    return None
+
+
+def _inferir_epsg_por_coordenadas(bounds: Tuple[float, float, float, float]) -> int:
+    """Inferencia defensiva para Colombia cuando un GeoDataFrame/raster carece de CRS válido."""
+    xmin, ymin, xmax, ymax = bounds
+    if -85.0 <= xmin <= -65.0 and -6.0 <= ymin <= 16.0 and -85.0 <= xmax <= -65.0 and -6.0 <= ymax <= 16.0:
+        return 4326
+    if 3_500_000.0 <= xmin <= 6_000_000.0 and 800_000.0 <= ymin <= 3_500_000.0:
+        return 9377
+    if 300_000.0 <= xmin <= 2_000_000.0 and 0.0 <= ymin <= 2_100_000.0:
+        return 3116
+    return 4326
+
+
+def _reproyectar_geometrias_a_raster(gdf_poligono: Any, src: Any) -> Tuple[List[Any], Any, Tuple[float, float, float, float]]:
+    """
+    Reproyecta las geometrías del polígono al CRS del raster con respaldo total para:
+      - Headers ArcGIS `LOCAL_CS["MAGNA_SIRGAS_Origen_Nacional", ...]` (CTM12 / EPSG:9377).
+      - CRS compuestos (3D/verticales en DEMs).
+      - Diferencias de versión entre proj.db de rasterio y pyproj.
+
+    Retorna: (lista_geometrias_en_crs_raster, pyproj_crs_efectivo, bounds_wgs84_poligono).
+    """
+    import pyproj
+    from rasterio.warp import transform_geom
+    from shapely.geometry import mapping, shape
+
+    crs_wgs84 = pyproj.CRS.from_proj4(_PROJ4_WGS84)
+
+    z = gdf_poligono.copy()
+    z["geometry"] = z.geometry.buffer(0)
+
+    # Normalizar CRS del polígono de entrada
+    z_bounds_raw = tuple(float(v) for v in z.total_bounds)
+    if z.crs is None:
+        z = z.set_crs(epsg=_inferir_epsg_por_coordenadas(z_bounds_raw))
+    else:
+        c_z = _extraer_crs_2d_seguro(z.crs)
+        if c_z is not None:
+            z = z.set_crs(c_z, allow_override=True)
+        else:
+            z = z.set_crs(epsg=_inferir_epsg_por_coordenadas(z_bounds_raw), allow_override=True)
+
+    # Bounds del polígono en WGS84 como respaldo exacto para BBox
+    try:
+        z_wgs = z.to_crs(crs_wgs84)
+        bounds_wgs84_poly = tuple(float(v) for v in z_wgs.total_bounds)
+    except Exception:
+        bounds_wgs84_poly = z_bounds_raw
+
+    crs_src = src.crs
+    src_bounds = (float(src.bounds.left), float(src.bounds.bottom), float(src.bounds.right), float(src.bounds.top))
+    try:
+        crs_src_txt = (crs_src.to_wkt() if hasattr(crs_src, "to_wkt") else str(crs_src or "")).lower()
+    except Exception:
+        crs_src_txt = str(crs_src or "").lower()
+
+    # Capa 0: si ambos comparten EPSG o ambos son geográficos y se solapan, usar directo
+    if crs_src is not None:
+        try:
+            epsg_z = z.crs.to_epsg()
+            epsg_s = crs_src.to_epsg()
+            if (epsg_z and epsg_s and int(epsg_z) == int(epsg_s)) or (
+                getattr(z.crs, "is_geographic", False)
+                and getattr(crs_src, "is_geographic", False)
+                and _bounds_se_intersectan(z_bounds_raw, src_bounds)
+            ):
+                return list(z.geometry), _extraer_crs_2d_seguro(crs_src) or crs_wgs84, bounds_wgs84_poly
+        except Exception:
+            pass
+
+    # Capa 1: CRS 2D limpio (ya mapea `LOCAL_CS["MAGNA_SIRGAS_Origen_Nacional"]` -> CTM12 PROJ4)
+    crs_2d = _extraer_crs_2d_seguro(crs_src)
+    if crs_2d is not None:
+        try:
+            z_out = z.to_crs(crs_2d)
+            if _bounds_se_intersectan(tuple(float(v) for v in z_out.total_bounds), src_bounds):
+                return list(z_out.geometry), crs_2d, bounds_wgs84_poly
+        except Exception:
+            pass
+
+    # Capa 2: probar la lista completa de proyecciones PROJ4 de Colombia verificando solapamiento real con src.bounds
+    candidatos_ordenados = sorted(
+        _PROJ4_CANDIDATOS_COLOMBIA,
+        key=lambda item: (0 if any(kw in crs_src_txt for kw in item[2]) else 1),
+    )
+    for _, p4_cand, _ in candidatos_ordenados:
+        try:
+            c_cand = pyproj.CRS.from_proj4(p4_cand)
+            z_cand = z.to_crs(c_cand)
+            if _bounds_se_intersectan(tuple(float(v) for v in z_cand.total_bounds), src_bounds):
+                return list(z_cand.geometry), c_cand, bounds_wgs84_poly
+        except Exception:
+            continue
+
+    # Capa 3: reproyección directa con GDAL/rasterio (omite pyproj.Transformer)
+    if crs_src is not None:
+        try:
+            src_crs_in = f"EPSG:{z.crs.to_epsg()}" if z.crs.to_epsg() else z.crs.to_proj4()
+            geoms_tr = [
+                shape(transform_geom(src_crs_in, crs_src, mapping(g)))
+                for g in z.geometry
+                if g is not None and not g.is_empty
+            ]
+            if geoms_tr:
+                return geoms_tr, crs_2d or crs_src, bounds_wgs84_poly
+        except Exception:
+            pass
+
+    # Último recurso si ya solapaban en coordenadas crudas
+    if _bounds_se_intersectan(z_bounds_raw, src_bounds):
+        return list(z.geometry), crs_2d or crs_wgs84, bounds_wgs84_poly
+
+    raise RuntimeError(
+        f"El polígono (WGS84={tuple(round(v, 4) for v in bounds_wgs84_poly)}) no solapa "
+        f"el raster (bounds={tuple(round(v, 2) for v in src_bounds)}, CRS={crs_src})."
+    )
+
+
 def _leer_y_recortar_raster_a_poligono(
     path_raster: str,
     gdf_poligono: Any,
@@ -392,27 +710,21 @@ def _leer_y_recortar_raster_a_poligono(
     Abre un GeoTIFF, lo recorta exactamente al polígono Aleph, submuestrea a <= max_dim
     para proteger RAM en Streamlit Cloud y calcula el BBox exacto en WGS84 (EPSG:4326).
     """
+    import pyproj
     import rasterio
     from rasterio.features import geometry_mask
     from rasterio.mask import mask as rio_mask
-    from rasterio.warp import transform_bounds
-
-    z = gdf_poligono.copy()
-    if z.crs is None:
-        z = z.set_crs(epsg=4326)
-    z["geometry"] = z.geometry.buffer(0)
 
     with rasterio.open(path_raster) as src:
-        crs_src = src.crs if src.crs else rasterio.crs.CRS.from_string("EPSG:3116")
-        z_src = z.to_crs(crs_src)
+        geoms_src, crs_eff, bounds_wgs84_poly = _reproyectar_geometrias_a_raster(gdf_poligono, src)
         nodata_src = src.nodata if src.nodata is not None else (255 if es_cobertura else -9999.0)
 
-        out_img, out_tf = rio_mask(src, z_src.geometry, crop=True, filled=True, nodata=nodata_src)
+        out_img, out_tf = rio_mask(src, geoms_src, crop=True, filled=True, nodata=nodata_src)
         arr_raw = out_img[0]
         h0, w0 = arr_raw.shape
 
         poly_mask_full = ~geometry_mask(
-            z_src.geometry,
+            geoms_src,
             out_shape=(h0, w0),
             transform=out_tf,
             invert=False,
@@ -430,19 +742,28 @@ def _leer_y_recortar_raster_a_poligono(
                 pass
             arr_raw = np.where(valid_full, arr_raw, 0)
 
-        # Calcular bounds exactos de la ventana recortada en WGS84
+        # Calcular bounds exactos de la ventana recortada en WGS84 usando pyproj PROJ4 (inmune a LOCAL_CS)
         left = float(out_tf[2])
         top = float(out_tf[5])
         right = left + float(out_tf[0]) * w0
         bottom = top + float(out_tf[4]) * h0
-        lon_min, lat_min, lon_max, lat_max = transform_bounds(
-            crs_src, "EPSG:4326", min(left, right), min(bottom, top), max(left, right), max(bottom, top)
-        )
+        b_win = (min(left, right), min(bottom, top), max(left, right), max(bottom, top))
+
+        es_geo = bool(getattr(crs_eff, "is_geographic", False))
+        if es_geo:
+            lon_min, lat_min, lon_max, lat_max = b_win
+        else:
+            try:
+                crs_wgs84 = pyproj.CRS.from_proj4(_PROJ4_WGS84)
+                tr = pyproj.Transformer.from_crs(crs_eff, crs_wgs84, always_xy=True)
+                lon_min, lat_min, lon_max, lat_max = tr.transform_bounds(*b_win)
+            except Exception:
+                lon_min, lat_min, lon_max, lat_max = bounds_wgs84_poly
 
         # Tamaño de píxel en metros
         res_x = abs(float(out_tf[0]))
         res_y = abs(float(out_tf[4]))
-        if crs_src.is_geographic:
+        if es_geo or res_x < 0.1:
             lat_mid = 0.5 * (lat_min + lat_max)
             px_m = math.sqrt((res_x * 111320.0 * max(0.2, math.cos(math.radians(lat_mid)))) * (res_y * 110574.0))
         else:
@@ -575,14 +896,17 @@ def extraer_capa_aleph_para_fractal(
     else:
         raise ValueError(f"Tipo de extracción no soportado: {tipo_extraccion}")
 
+    out_dims = meta_ext.get("out_size") or rec["dimensiones_px"]
+    px_m_out = round(float(rec["ancho_km"]) * 1000.0 / max(1, int(out_dims[0])), 2) if rec["ancho_km"] > 0 else rec["pixel_size_m"]
+
     return {
         "image_bytes": png_bytes,
         "bbox_wgs84": rec["bbox_wgs84"],
         "centroide_latlon": rec["centroide_latlon"],
         "ancho_km": rec["ancho_km"],
         "alto_km": rec["alto_km"],
-        "pixel_size_m": rec["pixel_size_m"],
-        "dimensiones_px": rec["dimensiones_px"],
+        "pixel_size_m": px_m_out,
+        "dimensiones_px": out_dims,
         "meta_extraccion": meta_ext,
         "fuente_captura": "mapa_sig",
         **cfg,

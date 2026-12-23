@@ -630,6 +630,7 @@ def _activar_patron_demo(pat_key: str) -> None:
     st.session_state["ft_cal_ancho"] = float(cfg["ancho"])
     st.session_state["ft_last_fuente"] = "sintetico"
     st.session_state["ft_etiqueta_sugerida_ingesta"] = ""
+    st.session_state["fractal_roi_chk"] = False
 
 
 def _activar_patron_desde_taller(pat_key: str) -> None:
@@ -639,6 +640,64 @@ def _activar_patron_desde_taller(pat_key: str) -> None:
 
 def _cambiar_vista_fractaloteca(nombre_vista: str) -> None:
     st.session_state["fractaloteca_vista_activa"] = nombre_vista
+
+
+def _aplicar_sugerencia_subtipo(tip_id: str, sub_id: str) -> None:
+    """Aplica el modo de segmentación y escala típica sugeridos para la sub-escala elegida."""
+    sub_info = ft.obtener_subtipo(tip_id, sub_id)
+    st.session_state["fractal_modo_sel"] = sub_info["segmentacion_sugerida"]
+    if st.session_state.get("ft_cal_modo") != "BBox georreferenciado (WGS84)":
+        st.session_state["ft_cal_modo"] = "Ancho real de la escena"
+        st.session_state["ft_cal_unidad"] = sub_info["unidad_default"]
+        st.session_state["ft_cal_ancho"] = float(sub_info["ancho_tipico"])
+
+
+def _construir_nota_subescala(tip_id: str, sub_info: Dict[str, Any], m: Dict[str, Any], me: Dict[str, Any]) -> str:
+    """Genera una síntesis determinística contextualizada específicamente a la Sub-escala elegida."""
+    sub_id = sub_info["id"]
+    d2 = m.get("dimension_fractal_2d")
+    sinu = m.get("sinuosidad_media")
+    rb = m.get("relacion_bifurcacion_rb")
+    cic = int(m.get("n_ciclos_cerrados", 0) or 0)
+    aniso = m.get("anisotropia_direccional")
+    ent = m.get("entropia_orientacion")
+    dd = me.get("densidad_red_dominio") if me.get("escala_calibrada") else None
+    u_dd = me.get("unidad_densidad", "")
+
+    notas = {
+        "cuenca_dendritica": (
+            f"En cuencas dendríticas típicas (litología homogénea) se espera anisotropía baja (R<0.30; medida: {_fmt_val(aniso, 2)}) "
+            f"y Rb entre 3.0 y 5.0 (medido: {_fmt_val(rb, 2)})."
+        ),
+        "red_paralela_enrejada": (
+            f"En redes paralelas o enrejadas por control estructural/pendiente fuerte se espera anisotropía elevada (R>0.35; medida: {_fmt_val(aniso, 2)}), "
+            f"entropía direccional baja (H={_fmt_val(ent, 2)}) y cauces rectilíneos (sinuosidad={_fmt_val(sinu, 3)})."
+        ),
+        "microcuenca_quebrada": (
+            f"En microcuencas y quebradas andinas de alta pendiente predominan cauces encajonados de baja sinuosidad (<1.15; medida: {_fmt_val(sinu, 3)}) "
+            f"y respuesta torrencial rápida"
+            + (f" (Dd medida: {dd:.2f} {u_dd})." if dd is not None else ".")
+        ),
+        "meandro_cauce": (
+            f"En cauces meándricos o trenzados el indicador diagnóstico clave es la sinuosidad (>1.25; medida: {_fmt_val(sinu, 3)}) "
+            f"y la presencia de islas/barras cerradas ({cic} ciclos detectados)."
+        ),
+        "delta_humedal": (
+            f"En deltas y complejos de humedales destacan los canales distributarios anastomosados (ciclos cerrados={cic}) "
+            f"y alta ocupación fractal del plano (D₂D={_fmt_val(d2, 3)})."
+        ),
+    }
+    if sub_id in notas:
+        return notas[sub_id]
+
+    dens_txt = f" · {me.get('nombre_metrica_densidad', 'Densidad')}: {dd:.2f} {u_dd}" if dd is not None else ""
+    return (
+        f"Contexto activo: {sub_info['nombre']} (escala típica {sub_info['ancho_tipico']} {sub_info['unidad_default']}, "
+        f"modo sugerido `{sub_info['segmentacion_sugerida']}`). Métricas medidas sobre la imagen actual: "
+        f"D₂D={_fmt_val(d2, 3)}, R={_fmt_val(aniso, 2)}, H={_fmt_val(ent, 2)}, ciclos={cic}{dens_txt}. "
+        "Nota: los índices geométricos son invariantes de los píxeles; la sub-escala ajusta este encuadre científico, "
+        "la ficha PDF/PostGIS y el rol especialista de Gemini Vision."
+    )
 
 
 def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
@@ -651,6 +710,8 @@ def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
     st.session_state["fractal_modo_sel"] = res_ing["modo_seg"]
     st.session_state["fractal_otsu_chk"] = True
     st.session_state["fractal_inv_chk"] = True
+    st.session_state["fractal_roi_chk"] = False
+    st.session_state["fractal_min_obj"] = 16
     st.session_state["ft_cal_modo"] = "BBox georreferenciado (WGS84)"
     st.session_state["ft_cal_unidad"] = "km"
     lon_min, lat_min, lon_max, lat_max = res_ing["bbox_wgs84"]
@@ -676,8 +737,11 @@ def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
 def render_tab_morfometria_fractal(
     nombre_territorio: str = "Territorio Activo",
     zona_vida_dominante: str = "No determinada",
+    gdf_aleph: Any = None,
     path_cov: Optional[str] = None,
     path_dem: Optional[str] = None,
+    url_cov: Optional[str] = None,
+    url_dem: Optional[str] = None,
 ) -> None:
     """
     Renderiza la Fractaloteca Territorial y Natural completa en 4 sub-vistas:
@@ -751,27 +815,55 @@ def render_tab_morfometria_fractal(
         )
 
     # --- Panel de Ingesta Directa en 1 Clic desde el Polígono Activo de Aleph ---
-    gdf_aleph_act = st.session_state.get("aleph_poligono")
+    gdf_aleph_act = (
+        gdf_aleph
+        if (gdf_aleph is not None and not getattr(gdf_aleph, "empty", True))
+        else st.session_state.get("aleph_poligono")
+    )
     rasters_det = fai.localizar_rasters_sihcli(
-        path_cov_hint=path_cov,
-        path_dem_hint=path_dem,
+        path_cov_hint=path_cov or st.session_state.get("path_cov_fractal_cache"),
+        path_dem_hint=path_dem or st.session_state.get("path_dem_fractal_cache"),
         session_state=dict(st.session_state),
     )
+    url_dem_eff = url_dem
+    if not url_dem_eff:
+        try:
+            from modules.config import Config
+            url_dem_eff = getattr(Config, "DEM_FILE_PATH", None)
+        except Exception:
+            url_dem_eff = None
+
+    puede_cloud_cache = False
+    try:
+        from modules.hydro_physics import download_raster_secure  # noqa: F401
+        puede_cloud_cache = True
+    except Exception:
+        puede_cloud_cache = False
+
     tiene_poly = gdf_aleph_act is not None and not getattr(gdf_aleph_act, "empty", True)
-    tiene_dem = bool(rasters_det.get("path_dem"))
-    tiene_cov = bool(rasters_det.get("path_cov"))
+    tiene_dem = bool(rasters_det.get("path_dem")) or (puede_cloud_cache and bool(url_dem_eff))
+    tiene_cov = bool(rasters_det.get("path_cov")) or (puede_cloud_cache and bool(url_cov))
+
+    lbl_dem = (
+        "Caché local (" + os.path.basename(rasters_det["path_dem"]) + ")"
+        if rasters_det.get("path_dem")
+        else ("Smart Cache Cloud listo" if (puede_cloud_cache and url_dem_eff) else "No encontrado")
+    )
+    lbl_cov = (
+        "Caché local (" + os.path.basename(rasters_det["path_cov"]) + ")"
+        if rasters_det.get("path_cov")
+        else ("Smart Cache Cloud listo" if (puede_cloud_cache and url_cov) else "No encontrado")
+    )
 
     with st.expander(
         f"🛰️ Ingesta Directa desde Aleph en 1 Clic — Territorio activo: {nombre_territorio}",
-        expanded=False,
+        expanded=tiene_poly,
     ):
         if not tiene_poly:
             st.info("Selecciona un municipio, cuenca, vereda o barrio en la barra lateral de **El Aleph** para habilitar la extracción directa.")
         else:
             st.caption(
-                f"Rasters detectados automáticamente: "
-                f"**DEM:** `{'OK (' + os.path.basename(rasters_det['path_dem']) + ')' if tiene_dem else 'No encontrado'}` · "
-                f"**Coberturas:** `{'OK (' + os.path.basename(rasters_det['path_cov']) + ')' if tiene_cov else 'No encontrado'}`. "
+                f"Fuentes raster: **DEM:** `{lbl_dem}` · **Coberturas:** `{lbl_cov}`. "
                 "La capa se recorta al polígono exacto y se calibra automáticamente en **km** con **BBox WGS84 (EPSG:4326)**."
             )
             opc_aleph = [
@@ -811,14 +903,27 @@ def render_tab_morfometria_fractal(
                 disabled=deshab,
                 width="stretch",
             ):
-                with st.spinner(f"Recortando y procesando capa de {nombre_territorio}..."):
+                with st.spinner(f"☁️ Sincronizando raster y procesando capa de {nombre_territorio}..."):
                     try:
+                        p_dem_use = rasters_det.get("path_dem")
+                        p_cov_use = rasters_det.get("path_cov")
+                        if capa_al in ("hidrologia_dem", "relieve_dem") and not p_dem_use and puede_cloud_cache and url_dem_eff:
+                            from modules.hydro_physics import download_raster_secure
+                            p_dem_use = download_raster_secure(url_dem_eff)
+                            if p_dem_use:
+                                st.session_state["path_dem_fractal_cache"] = p_dem_use
+                        if capa_al in ("mosaico_bosque", "huella_urbana") and not p_cov_use and puede_cloud_cache and url_cov:
+                            from modules.hydro_physics import download_raster_secure
+                            p_cov_use = download_raster_secure(url_cov)
+                            if p_cov_use:
+                                st.session_state["path_cov_fractal_cache"] = p_cov_use
+
                         res_ing = fai.extraer_capa_aleph_para_fractal(
                             gdf_poligono=gdf_aleph_act,
                             nombre_territorio=nombre_territorio,
                             tipo_extraccion=capa_al,
-                            path_cov=rasters_det["path_cov"],
-                            path_dem=rasters_det["path_dem"],
+                            path_cov=p_cov_use,
+                            path_dem=p_dem_use,
                             percentil_drenaje=float(pct_dren),
                             max_dim=512,
                         )
@@ -876,7 +981,7 @@ def render_tab_morfometria_fractal(
     tip_ids = [t["id"] for t in tips_list]
     tip_lbls = {t["id"]: t["label"] for t in tips_list}
 
-    c_t1, c_t2 = st.columns([1.25, 1.45])
+    c_t1, c_t2, c_t3 = st.columns([1.15, 1.25, 0.85], vertical_alignment="bottom")
     with c_t1:
         tip_sel = st.selectbox(
             "Tipología de la Fractaloteca:",
@@ -896,8 +1001,18 @@ def render_tab_morfometria_fractal(
             options=sub_ids,
             format_func=lambda sid: next((s["nombre"] for s in subs if s["id"] == sid), sid),
             key=sub_key_state,
+            help="Define el encuadre científico, el rol de Gemini Vision y la etiqueta de la Fractaloteca (las métricas D₂D/Λ miden la imagen sin alterarla).",
         )
     sub_info = ft.obtener_subtipo(tip_sel, sub_sel)
+    with c_t3:
+        st.button(
+            "🎯 Aplicar sugerencia",
+            key="ft_btn_apply_subtipo",
+            on_click=_aplicar_sugerencia_subtipo,
+            args=(tip_sel, sub_sel),
+            help=f"Aplica modo `{sub_info['segmentacion_sugerida']}` y escala típica ({sub_info['ancho_tipico']} {sub_info['unidad_default']}) si no hay BBox WGS84.",
+            width="stretch",
+        )
 
     badge_seea = " · 🧭 *Alimenta SEEA-EA (Pilar 5)*" if tip_info.get("alimenta_seea_ea") else ""
     st.caption(
@@ -932,12 +1047,16 @@ def render_tab_morfometria_fractal(
     min_obj = 64
 
     if modo_seg == "contraluz":
+        st.session_state.setdefault("fractal_otsu_chk", True)
+        st.session_state.setdefault("fractal_umbral_sld", 0.50)
+        st.session_state.setdefault("fractal_inv_chk", True)
+        st.session_state.setdefault("fractal_min_obj", 32)
         with c_mod2:
-            usar_otsu = st.checkbox("Umbral automático (Otsu)", value=True, key="fractal_otsu_chk")
-            umbral_manual = st.slider("Umbral manual", 0.05, 0.95, 0.50, 0.01, disabled=usar_otsu, key="fractal_umbral_sld")
+            usar_otsu = st.checkbox("Umbral automático (Otsu)", key="fractal_otsu_chk")
+            umbral_manual = st.slider("Umbral manual", 0.05, 0.95, step=0.01, disabled=usar_otsu, key="fractal_umbral_sld")
         with c_mod3:
-            invertir_mascara = st.checkbox("Trazos oscuros / fondo claro", value=True, key="fractal_inv_chk")
-            min_obj = st.slider("Filtro ruido (px mín.)", 16, 256, 64, 16, key="fractal_min_obj")
+            invertir_mascara = st.checkbox("Trazos oscuros / fondo claro", key="fractal_inv_chk")
+            min_obj = st.slider("Filtro ruido (px mín.)", 16, 256, step=16, key="fractal_min_obj")
     elif modo_seg == "campo_vegetacion":
         with c_mod2:
             sensibilidad_verde = st.slider("Sensibilidad verde (ExG)", -0.05, 0.25, 0.06, 0.01, key="fractal_exg_sld")
@@ -982,24 +1101,21 @@ def render_tab_morfometria_fractal(
             horizontal=True,
             key="ft_cal_modo",
         )
+        if st.session_state.get("ft_cal_unidad") not in ("mm", "cm", "m", "km"):
+            st.session_state["ft_cal_unidad"] = sub_info["unidad_default"]
         cal_unidad = cs2.selectbox(
             "Unidad física:",
             options=["mm", "cm", "m", "km"],
-            index=["mm", "cm", "m", "km"].index(
-                st.session_state.get("ft_cal_unidad", sub_info["unidad_default"])
-                if st.session_state.get("ft_cal_unidad") in ("mm", "cm", "m", "km")
-                else sub_info["unidad_default"]
-            ),
             key="ft_cal_unidad",
         )
 
         if cal_modo_lbl == "Ancho real de la escena":
             cal_modo_id = "ancho_escena"
+            st.session_state.setdefault("ft_cal_ancho", float(sub_info["ancho_tipico"]))
             cal_ancho_val = st.number_input(
                 f"Ancho físico total que cubre la imagen ({cal_unidad}):",
                 min_value=0.001,
                 max_value=100000.0,
-                value=float(st.session_state.get("ft_cal_ancho", sub_info["ancho_tipico"])),
                 step=0.5,
                 key="ft_cal_ancho",
             )
@@ -1011,11 +1127,15 @@ def render_tab_morfometria_fractal(
             cal_ref_frac = float(frac_pct) / 100.0
         elif cal_modo_lbl == "BBox georreferenciado (WGS84)":
             cal_modo_id = "georreferencia_bbox"
+            st.session_state.setdefault("ft_bb_xmin", -75.6500)
+            st.session_state.setdefault("ft_bb_ymin", 6.2000)
+            st.session_state.setdefault("ft_bb_xmax", -75.5500)
+            st.session_state.setdefault("ft_bb_ymax", 6.3000)
             b1, b2, b3, b4 = st.columns(4)
-            lon_min = b1.number_input("Lon mín. (Oeste):", value=-75.6500, format="%.5f", key="ft_bb_xmin")
-            lat_min = b2.number_input("Lat mín. (Sur):", value=6.2000, format="%.5f", key="ft_bb_ymin")
-            lon_max = b3.number_input("Lon máx. (Este):", value=-75.5500, format="%.5f", key="ft_bb_xmax")
-            lat_max = b4.number_input("Lat máx. (Norte):", value=6.3000, format="%.5f", key="ft_bb_ymax")
+            lon_min = b1.number_input("Lon mín. (Oeste):", format="%.5f", key="ft_bb_xmin")
+            lat_min = b2.number_input("Lat mín. (Sur):", format="%.5f", key="ft_bb_ymin")
+            lon_max = b3.number_input("Lon máx. (Este):", format="%.5f", key="ft_bb_xmax")
+            lat_max = b4.number_input("Lat máx. (Norte):", format="%.5f", key="ft_bb_ymax")
             if lon_max > lon_min and lat_max > lat_min:
                 cal_bbox_wgs84 = (float(lon_min), float(lat_min), float(lon_max), float(lat_max))
             else:
@@ -1024,7 +1144,8 @@ def render_tab_morfometria_fractal(
     # --- Recorte opcional (ROI) ---
     recorte_rel: Optional[Tuple[float, float, float, float]] = None
     with st.expander("✂️ Recorte de encuadre opcional (ROI)", expanded=False):
-        usar_roi = st.checkbox("Activar recorte de región de interés", value=False, key="fractal_roi_chk")
+        st.session_state.setdefault("fractal_roi_chk", False)
+        usar_roi = st.checkbox("Activar recorte de región de interés", key="fractal_roi_chk")
         if usar_roi:
             r1, r2 = st.columns(2)
             rx = r1.slider("Rango horizontal (izq → der)", 0.0, 1.0, (0.05, 0.95), 0.02, key="fractal_roi_x")
@@ -1171,6 +1292,16 @@ def render_tab_morfometria_fractal(
     # BLOQUE 2: DIAGNÓSTICO DETERMINÍSTICO MULTITIPOLOGÍA (9 DOMINIOS)
     # ==========================================================================
     st.markdown("### 2. Lectura Científica y Biomimética (Matriz Determinística)")
+    nota_sub = _construir_nota_subescala(tip_sel, sub_info, m, me)
+    st.markdown(
+        _tarjeta_html(
+            f"Encuadre de Sub-escala — {sub_info['nombre']}",
+            f"{tip_info['icono']} {tip_info['nombre']} · {sub_info['nombre']}",
+            nota_sub,
+            acento=color_dom,
+        ),
+        unsafe_allow_html=True,
+    )
     dims = diag.get("dimensiones", {})
     d_c1, d_c2 = st.columns(2)
     titulos_leg = {
@@ -1281,7 +1412,7 @@ def render_tab_morfometria_fractal(
     from modules.fractal_db import extraer_gps_exif, obtener_centroide_territorio
 
     gps_exif = extraer_gps_exif(image_bytes)
-    lat_cent, lon_cent = obtener_centroide_territorio(st.session_state.get("aleph_poligono"))
+    lat_cent, lon_cent = obtener_centroide_territorio(gdf_aleph_act)
     cal_export = dict(cal_eff)
 
     if cal_eff.get("calibrada") and not cal_eff.get("georref") and cal_eff.get("unidad") in ("m", "km"):
