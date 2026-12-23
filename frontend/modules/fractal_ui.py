@@ -47,6 +47,8 @@ from modules.fractal_engine import (
 from modules import fractal_exporter as fx
 from modules import fractal_taxonomy as ft
 from modules import fractaloteca_ui as ft_ui
+from modules import fractal_aleph_ingest as fai
+from modules import fractal_manual_ui as fman
 
 # Compatibilidad segura con versiones de Streamlit anteriores a 1.37
 _fragment_compat = getattr(st, "fragment", lambda fn: fn)
@@ -619,6 +621,7 @@ def _activar_patron_demo(pat_key: str) -> None:
     img_demo = crear_patron_calibracion(pat_key, size=512)
     st.session_state["fractal_demo_bytes"] = _pil_a_bytes_png(img_demo)
     st.session_state["fractal_demo_name"] = cfg["archivo"]
+    st.session_state["fractal_active_source"] = "demo"
     st.session_state["ft_lab_tipologia"] = cfg["tipologia"]
     st.session_state[f"ft_lab_subtipo_{cfg['tipologia']}"] = cfg["subtipo"]
     st.session_state["fractal_modo_sel"] = cfg["modo_seg"]
@@ -626,6 +629,44 @@ def _activar_patron_demo(pat_key: str) -> None:
     st.session_state["ft_cal_unidad"] = cfg["unidad"]
     st.session_state["ft_cal_ancho"] = float(cfg["ancho"])
     st.session_state["ft_last_fuente"] = "sintetico"
+    st.session_state["ft_etiqueta_sugerida_ingesta"] = ""
+
+
+def _activar_patron_desde_taller(pat_key: str) -> None:
+    _activar_patron_demo(pat_key)
+    st.session_state["fractaloteca_vista_activa"] = "🔬 Laboratorio de Análisis"
+
+
+def _cambiar_vista_fractaloteca(nombre_vista: str) -> None:
+    st.session_state["fractaloteca_vista_activa"] = nombre_vista
+
+
+def _aplicar_ingesta_aleph_a_estado(res_ing: Dict[str, Any]) -> None:
+    """Inyecta el PNG recortado y el BBox WGS84 exacto de Aleph en el estado del Laboratorio."""
+    st.session_state["fractal_aleph_bytes"] = res_ing["image_bytes"]
+    st.session_state["fractal_aleph_name"] = res_ing["nombre_archivo"]
+    st.session_state["fractal_active_source"] = "aleph"
+    st.session_state["ft_lab_tipologia"] = res_ing["tipologia"]
+    st.session_state[f"ft_lab_subtipo_{res_ing['tipologia']}"] = res_ing["subtipo"]
+    st.session_state["fractal_modo_sel"] = res_ing["modo_seg"]
+    st.session_state["fractal_otsu_chk"] = True
+    st.session_state["fractal_inv_chk"] = True
+    st.session_state["ft_cal_modo"] = "BBox georreferenciado (WGS84)"
+    st.session_state["ft_cal_unidad"] = "km"
+    lon_min, lat_min, lon_max, lat_max = res_ing["bbox_wgs84"]
+    st.session_state["ft_bb_xmin"] = float(lon_min)
+    st.session_state["ft_bb_ymin"] = float(lat_min)
+    st.session_state["ft_bb_xmax"] = float(lon_max)
+    st.session_state["ft_bb_ymax"] = float(lat_max)
+    st.session_state["ft_last_fuente"] = "mapa_sig"
+    st.session_state["ft_etiqueta_sugerida_ingesta"] = res_ing.get("etiqueta_sugerida", "")
+    st.session_state["ft_aleph_last_meta"] = {
+        "ancho_km": res_ing["ancho_km"],
+        "alto_km": res_ing["alto_km"],
+        "pixel_size_m": res_ing["pixel_size_m"],
+        "bbox_wgs84": res_ing["bbox_wgs84"],
+        "meta_extraccion": res_ing.get("meta_extraccion", {}),
+    }
 
 
 # ==============================================================================
@@ -635,6 +676,8 @@ def _activar_patron_demo(pat_key: str) -> None:
 def render_tab_morfometria_fractal(
     nombre_territorio: str = "Territorio Activo",
     zona_vida_dominante: str = "No determinada",
+    path_cov: Optional[str] = None,
+    path_dem: Optional[str] = None,
 ) -> None:
     """
     Renderiza la Fractaloteca Territorial y Natural completa en 4 sub-vistas:
@@ -650,6 +693,7 @@ def render_tab_morfometria_fractal(
             "🗂️ Explorador Fractaloteca",
             "📊 Atlas Comparativo",
             "📓 Cuadernos de Sesión",
+            "📚 Manual y Taller (8 Pasos)",
         ],
         horizontal=True,
         key="fractaloteca_vista_activa",
@@ -664,6 +708,12 @@ def render_tab_morfometria_fractal(
         return
     if vista.startswith("📓"):
         ft_ui.render_cuadernos_sesion(nombre_territorio=nombre_territorio)
+        return
+    if vista.startswith("📚"):
+        fman.render_manual_y_taller(
+            on_cargar_patron_fn=_activar_patron_desde_taller,
+            on_cambiar_vista_fn=_cambiar_vista_fractaloteca,
+        )
         return
 
     # ------------------------------------------------------------------
@@ -700,16 +750,122 @@ def render_tab_morfometria_fractal(
             width="stretch",
         )
 
+    # --- Panel de Ingesta Directa en 1 Clic desde el Polígono Activo de Aleph ---
+    gdf_aleph_act = st.session_state.get("aleph_poligono")
+    rasters_det = fai.localizar_rasters_sihcli(
+        path_cov_hint=path_cov,
+        path_dem_hint=path_dem,
+        session_state=dict(st.session_state),
+    )
+    tiene_poly = gdf_aleph_act is not None and not getattr(gdf_aleph_act, "empty", True)
+    tiene_dem = bool(rasters_det.get("path_dem"))
+    tiene_cov = bool(rasters_det.get("path_cov"))
+
+    with st.expander(
+        f"🛰️ Ingesta Directa desde Aleph en 1 Clic — Territorio activo: {nombre_territorio}",
+        expanded=False,
+    ):
+        if not tiene_poly:
+            st.info("Selecciona un municipio, cuenca, vereda o barrio en la barra lateral de **El Aleph** para habilitar la extracción directa.")
+        else:
+            st.caption(
+                f"Rasters detectados automáticamente: "
+                f"**DEM:** `{'OK (' + os.path.basename(rasters_det['path_dem']) + ')' if tiene_dem else 'No encontrado'}` · "
+                f"**Coberturas:** `{'OK (' + os.path.basename(rasters_det['path_cov']) + ')' if tiene_cov else 'No encontrado'}`. "
+                "La capa se recorta al polígono exacto y se calibra automáticamente en **km** con **BBox WGS84 (EPSG:4326)**."
+            )
+            opc_aleph = [
+                ("hidrologia_dem", "🌊 Red Hídrica D8 (desde DEM)"),
+                ("relieve_dem", "🏔️ Relieve, Curvas y Lineamientos (desde DEM)"),
+                ("mosaico_bosque", "🗺️ Mosaico Bosque / Natural (desde Cob2026)"),
+                ("huella_urbana", "🏙️ Huella Urbana / Construida (desde Cob2026)"),
+            ]
+            ia1, ia2, ia3 = st.columns([1.8, 1.1, 1.0], vertical_alignment="bottom")
+            capa_al = ia1.selectbox(
+                "Capa territorial a extraer:",
+                options=[o[0] for o in opc_aleph],
+                format_func=lambda k: dict(opc_aleph)[k],
+                key="ft_aleph_capa_sel",
+            )
+            pct_dren = 95.0
+            if capa_al == "hidrologia_dem":
+                pct_dren = ia2.slider(
+                    "Densidad red D8 (percentil umbral):",
+                    min_value=88.0,
+                    max_value=98.5,
+                    value=95.0,
+                    step=0.5,
+                    key="ft_aleph_d8_pct",
+                    help="Menor percentil = red más densa (incluye quebradas de orden menor).",
+                )
+            else:
+                ia2.caption("Recorte directo a 512 px con máscara vectorial exacta.")
+
+            deshab = (capa_al in ("hidrologia_dem", "relieve_dem") and not tiene_dem) or (
+                capa_al in ("mosaico_bosque", "huella_urbana") and not tiene_cov
+            )
+            if ia3.button(
+                "🚀 Extraer y analizar",
+                key="ft_btn_aleph_ingest",
+                type="primary",
+                disabled=deshab,
+                width="stretch",
+            ):
+                with st.spinner(f"Recortando y procesando capa de {nombre_territorio}..."):
+                    try:
+                        res_ing = fai.extraer_capa_aleph_para_fractal(
+                            gdf_poligono=gdf_aleph_act,
+                            nombre_territorio=nombre_territorio,
+                            tipo_extraccion=capa_al,
+                            path_cov=rasters_det["path_cov"],
+                            path_dem=rasters_det["path_dem"],
+                            percentil_drenaje=float(pct_dren),
+                            max_dim=512,
+                        )
+                        _aplicar_ingesta_aleph_a_estado(res_ing)
+                        st.success(
+                            f"✅ Capa **{res_ing['etiqueta_sugerida']}** extraída "
+                            f"({res_ing['ancho_km']:.2f} × {res_ing['alto_km']:.2f} km · "
+                            f"1 px ≈ {res_ing['pixel_size_m']:.0f} m · BBox WGS84 calibrado)."
+                        )
+                    except Exception as exc:
+                        st.error(f"No se pudo extraer la capa desde Aleph: {exc}")
+
+    # Arbitraje limpio de fuente activa (Upload nuevo vs Ingesta Aleph vs Patrón Demo)
     if archivo is not None:
+        up_bytes = archivo.getvalue()
+        up_hash = hashlib.md5(up_bytes).hexdigest()[:12]
+        if st.session_state.get("ft_last_upload_hash") != up_hash:
+            prev_src = st.session_state.get("fractal_active_source")
+            st.session_state["ft_last_upload_hash"] = up_hash
+            st.session_state["fractal_active_source"] = "upload"
+            st.session_state["ft_etiqueta_sugerida_ingesta"] = ""
+            # Evitar heredar escala artificial (ej. 15 m de un demo) al subir una foto/mapa nuevo
+            if prev_src in ("demo", "aleph"):
+                st.session_state["ft_cal_modo"] = "Sin escala (solo píxeles)"
+                st.session_state["ft_last_fuente"] = "campo_foto"
+
+    fuente_act = st.session_state.get("fractal_active_source")
+    if fuente_act == "aleph" and st.session_state.get("fractal_aleph_bytes"):
+        image_bytes = st.session_state["fractal_aleph_bytes"]
+        nombre_muestra = st.session_state.get("fractal_aleph_name", "Aleph_Capa.png")
+    elif fuente_act == "demo" and st.session_state.get("fractal_demo_bytes"):
+        image_bytes = st.session_state["fractal_demo_bytes"]
+        nombre_muestra = st.session_state.get("fractal_demo_name", "Muestra_Calibracion.png")
+    elif archivo is not None:
         image_bytes = archivo.getvalue()
         nombre_muestra = archivo.name
+    elif st.session_state.get("fractal_aleph_bytes"):
+        image_bytes = st.session_state["fractal_aleph_bytes"]
+        nombre_muestra = st.session_state.get("fractal_aleph_name", "Aleph_Capa.png")
     elif st.session_state.get("fractal_demo_bytes"):
         image_bytes = st.session_state["fractal_demo_bytes"]
         nombre_muestra = st.session_state.get("fractal_demo_name", "Muestra_Calibracion.png")
     else:
         st.info(
-            "Sube una fotografía/mapa o elige un **Patrón de calibración rápida** y pulsa "
-            "**Cargar patrón** para probar el motor multitipología de inmediato."
+            "Sube una fotografía/mapa, usa **🛰️ Ingesta Directa desde Aleph (1 Clic)** o elige un "
+            "**Patrón de calibración rápida** y pulsa **Cargar patrón** para comenzar. "
+            "También puedes abrir **📚 Manual y Taller (8 Pasos)** para una guía interactiva."
         )
         return
 
@@ -1331,7 +1487,7 @@ def _render_bloque_supabase_postgis(
         f1, f2, f3 = st.columns([1.4, 1.0, 1.0])
         especie_lbl = f1.text_input(
             "Etiqueta / Especie / Lugar:",
-            value=tax_sugerida or os.path.splitext(nombre_muestra)[0],
+            value=st.session_state.get("ft_etiqueta_sugerida_ingesta") or tax_sugerida or os.path.splitext(nombre_muestra)[0],
             placeholder="Ej. Quercus humboldtii | Quebrada La Honda | Laureles",
         )
         lat_in = f2.number_input("Latitud (WGS84):", value=lat_init, format="%.6f", step=0.0005)
