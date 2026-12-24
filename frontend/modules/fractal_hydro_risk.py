@@ -1487,8 +1487,42 @@ def exportar_matriz_maestra_excel_bytes(df_matriz: pd.DataFrame) -> bytes:
         c.font = font_hdr
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
+    import datetime as _dt
+    import decimal as _dec
+
+    def _sanitizar_celda_excel(v: Any) -> Any:
+        if v is None:
+            return None
+        try:
+            if pd.isna(v):
+                return None
+        except Exception:
+            pass
+        if isinstance(v, pd.Timestamp):
+            if v.tzinfo is not None:
+                try:
+                    v = v.tz_convert("America/Bogota").tz_localize(None)
+                except Exception:
+                    v = v.tz_localize(None)
+            return v.to_pydatetime()
+        if isinstance(v, (_dt.datetime, _dt.time)):
+            if v.tzinfo is not None:
+                return v.replace(tzinfo=None)
+            return v
+        if isinstance(v, _dec.Decimal):
+            return float(v)
+        if isinstance(v, np.integer):
+            return int(v)
+        if isinstance(v, np.floating):
+            return None if (math.isnan(float(v)) or math.isinf(float(v))) else float(v)
+        if isinstance(v, np.bool_):
+            return bool(v)
+        if isinstance(v, (dict, list, tuple, set)):
+            return str(v)
+        return v
+
     for _, row in df_matriz.iterrows():
-        ws.append([None if pd.isna(v) else v for v in row.tolist()])
+        ws.append([_sanitizar_celda_excel(v) for v in row.tolist()])
 
     ws.freeze_panes = "B2"
     for col_i, col_name in enumerate(cols, 1):

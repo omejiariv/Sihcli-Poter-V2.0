@@ -1266,17 +1266,27 @@ def render_hidrorriesgo_y_matriz_maestra(
             "Power BI, SQL o con `public.territorio_unidades`."
         )
 
-        cs1, cs2 = st.columns([1.2, 2.2], vertical_alignment="center")
+        cs1, cs2 = st.columns([1.35, 2.05], vertical_alignment="center")
         with cs1:
-            if st.button("🔧 Crear / Verificar tabla SQL en Supabase", key="fhr_btn_ensure_sql", width="stretch"):
+            if st.button("🔧 Crear / Verificar Tabla y Vista GIS SQL (QGIS)", key="fhr_btn_ensure_sql", width="stretch"):
                 ok_t, msg_t = fmdb.asegurar_tabla_matriz_maestra()
                 if ok_t:
                     st.success(f"✅ {msg_t}")
+                    ok_v, msg_v = fmdb.asegurar_vista_gis_matriz_maestra()
+                    if ok_v:
+                        st.info(f"🗺️ {msg_v}")
+                    else:
+                        st.warning(msg_v)
                 else:
                     st.error(msg_t)
         with cs2:
-            with st.expander("📋 Ver / Copiar SQL DDL de `public.matriz_maestra_fractal` (para Supabase SQL Editor)"):
-                st.code(fmdb.obtener_ddl_matriz_maestra_sql("extensions"), language="sql")
+            with st.expander("📋 Ver / Copiar SQL DDL completo (Tabla + Vista GIS `vw_matriz_maestra_fractal_geom`)"):
+                ddl_completo = (
+                    fmdb.obtener_ddl_matriz_maestra_sql("extensions")
+                    + "\n\n"
+                    + fmdb.obtener_ddl_vista_gis_sql("")
+                )
+                st.code(ddl_completo, language="sql")
 
         df_resumen_sql, err_res_sql = fmdb.listar_resumen_niveles_matriz_supabase()
         if err_res_sql:
@@ -1305,3 +1315,39 @@ def render_hidrorriesgo_y_matriz_maestra(
                     key_prefix=f"Supabase_Matriz_Maestra_{niv_q.replace(' ', '_').replace('(', '').replace(')', '')}",
                     titulo_reporte=f"Matriz Maestra Acumulada Supabase — {niv_q}",
                 )
+                st.divider()
+                st.markdown("##### 🗺️ Conexión Poligonal en Vivo para QGIS (`public.vw_matriz_maestra_fractal_geom`)")
+                vq1, vq2 = st.columns([1.3, 2.0], vertical_alignment="center")
+                with vq1:
+                    if st.button("📦 Preparar GeoJSON Poligonal desde Vista SQL", key=f"fhr_btn_gj_view_{niv_q}", width="stretch"):
+                        with st.spinner("Consultando polígonos en `public.vw_matriz_maestra_fractal_geom`..."):
+                            gj_txt, n_poly, err_v = fmdb.exportar_geojson_vista_gis(nivel_analisis=niv_q, limit=2000)
+                        if err_v:
+                            st.warning(err_v)
+                        elif gj_txt and n_poly > 0:
+                            st.session_state["fhr_vista_gj_cache"] = (niv_q, n_poly, gj_txt)
+                            st.success(f"✅ {n_poly:,} polígonos enlazados desde la vista SQL.")
+                        else:
+                            st.info(
+                                "La vista SQL no encontró coincidencia poligonal directa para este nivel en "
+                                "`public.territorio_unidades` (si cargaste desde otra tabla, usa el GeoJSON de centroides arriba)."
+                            )
+                with vq2:
+                    v_cache = st.session_state.get("fhr_vista_gj_cache")
+                    if v_cache and v_cache[0] == niv_q:
+                        slug_v = niv_q.replace(" ", "_").replace("(", "").replace(")", "")
+                        st.download_button(
+                            f"⬇️ Descargar GeoJSON Poligonal Vista SQL ({v_cache[1]:,} polígonos)",
+                            data=v_cache[2].encode("utf-8"),
+                            file_name=f"vw_matriz_maestra_fractal_{slug_v}.geojson",
+                            mime="application/geo+json",
+                            type="primary",
+                            key=f"fhr_dl_gj_view_{slug_v}",
+                            width="stretch",
+                        )
+                    else:
+                        st.caption(
+                            "En **QGIS → Capa → Añadir capa PostGIS**, selecciona directamente la vista "
+                            "`public.vw_matriz_maestra_fractal_geom` (columna geometría: `geom`, llave primaria: `fid`) "
+                            "para visualizar y simbolizar $I_{TMF}$ en vivo."
+                        )
