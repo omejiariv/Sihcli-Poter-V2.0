@@ -201,7 +201,7 @@ def _vectorizar_mascara_zonas_geojson(
                 float(np.dot(cnt_px[:, 0], np.roll(cnt_px[:, 1], -1)) - np.dot(cnt_px[:, 1], np.roll(cnt_px[:, 0], -1)))
             )
             area_ha = round(area_px * px_ha, 3)
-            if area_ha < 0.02:
+            if area_ha < 0.005:
                 continue
             poly_s = poly.simplify(0.00006, preserve_topology=True)
             feats.append({
@@ -232,6 +232,7 @@ def analizar_hidromorfologia_dem(
     bbox_wgs84: Tuple[float, float, float, float],
     pixel_size_m: float = 25.0,
     percentil_drenaje: float = 94.5,
+    umbral_area_km2: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Calcula en una sola pasada sobre el DEM recortado:
@@ -244,22 +245,46 @@ def analizar_hidromorfologia_dem(
     """
     h, w = dem_arr.shape
     mask = valid_mask & np.isfinite(dem_arr)
-    n_valid = int(np.count_nonzero(mask))
-    px_m = max(1.0, float(pixel_size_m))
-    area_km2 = (n_valid * (px_m ** 2)) / 1e6
+    n_valid_nat = int(np.count_nonzero(mask))
+    px_m = max(0.5, float(pixel_size_m))
+    area_km2 = (n_valid_nat * (px_m ** 2)) / 1e6
 
-    if n_valid < 64:
-        raise ValueError("El recorte DEM tiene muy pocos píxeles válidos (<64) para análisis hidromorfológico.")
+    remuestreado_bilineal = False
+    factor_remuestreo = 1
+    if n_valid_nat < 64:
+        if n_valid_nat >= 12:
+            rm = fai.remuestrear_dem_microcuenca(dem_arr, mask, pixel_size_m=px_m)
+            dem_arr = rm["dem_arr"]
+            mask = rm["valid_mask"]
+            px_m = rm["pixel_size_m"]
+            remuestreado_bilineal = bool(rm["remuestreado"])
+            factor_remuestreo = int(rm["factor_remuestreo"])
+            h, w = dem_arr.shape
+            n_valid = int(np.count_nonzero(mask))
+        else:
+            n_valid = n_valid_nat
+        if n_valid < 64:
+            raise ValueError(
+                f"El recorte DEM tiene muy pocos píxeles válidos ({n_valid_nat} nativos < 12; fuera del DEM o polígono mínimo)."
+            )
+    else:
+        n_valid = n_valid_nat
 
-    # 1. Suavizado enmascarado + Priority-Flood + D8
-    dem_s = fai._suavizar_dem_con_mascara(dem_arr, mask, sigma=0.65)
+    # 1. Suavizado enmascarado + Priority-Flood + D8 + Horton-Strahler exacto (en una sola pasada)
+    dem_s = fai._suavizar_dem_con_mascara(dem_arr, mask, sigma=0.60)
     dem_fill = fai._rellenar_depresiones_dem(dem_s, mask)
     res_d8 = fai.calcular_red_drenaje_d8_desde_dem(
-        dem_arr, mask, pixel_size_m=px_m, percentil_umbral=percentil_drenaje
+        dem_arr,
+        mask,
+        pixel_size_m=px_m,
+        percentil_umbral=percentil_drenaje,
+        umbral_area_km2=umbral_area_km2,
+        dem_fill_precalc=dem_fill,
     )
     acc = res_d8["acc"].astype(np.float64)
     recv_idx = res_d8["recv_idx"]
     stream_mask = res_d8["stream_mask"]
+    horton_d8 = res_d8.get("horton_d8") or {}
 
     # 2. Elevaciones, gradiente y pendiente (%)
     z_vals = dem_arr[mask].astype(np.float64)
@@ -315,14 +340,15 @@ def analizar_hidromorfologia_dem(
     thr_slp_baja = max(7.0, float(np.percentile(slp_v, 38)))
     thr_acc_inund = max(6.0, float(np.percentile(acc_v, 70)))
     mask_inundacion = mask & (twi >= thr_twi) & (slope_pct <= thr_slp_baja) & (acc >= thr_acc_inund)
-    mask_inundacion = morphology.remove_small_objects(mask_inundacion, min_size=6, connectivity=2)
+    min_sz_z = 3 if remuestreado_bilineal else 6
+    mask_inundacion = morphology.remove_small_objects(mask_inundacion, min_size=min_sz_z, connectivity=2)
     mask_inundacion = morphology.binary_closing(mask_inundacion, morphology.disk(1)) & mask
 
     thr_spi = float(np.percentile(spi_v, 93))
     thr_slp_alta = max(12.0, float(np.percentile(slp_v, 52)))
     thr_acc_torr = max(5.0, float(np.percentile(acc_v, 82)))
     mask_torrencial = mask & (spi >= thr_spi) & (slope_pct >= thr_slp_alta) & (acc >= thr_acc_torr)
-    mask_torrencial = morphology.remove_small_objects(mask_torrencial, min_size=5, connectivity=2)
+    mask_torrencial = morphology.remove_small_objects(mask_torrencial, min_size=max(3, min_sz_z - 1), connectivity=2)
     mask_torrencial = morphology.binary_dilation(mask_torrencial, morphology.disk(1)) & mask
 
     pct_area_inund = round(float(np.count_nonzero(mask_inundacion)) / max(1, n_valid) * 100.0, 2)
@@ -381,8 +407,11 @@ def analizar_hidromorfologia_dem(
     gj_inund = _vectorizar_mascara_zonas_geojson(mask_inundacion, bbox_wgs84, px_m, "inundacion_twi")
     gj_torr = _vectorizar_mascara_zonas_geojson(mask_torrencial, bbox_wgs84, px_m, "torrencialidad_spi")
 
-    # GeoJSON de la red D8 segmentada aguas abajo (cadenas continuas por tramos)
-    gj_d8_lines = _construir_geojson_drenaje_d8(stream_mask, recv_idx, acc, dem_fill, bbox_wgs84, px_m)
+    # GeoJSON de la red D8 segmentada aguas abajo (cadenas continuas con orden Strahler exacto)
+    gj_d8_lines = _construir_geojson_drenaje_d8(
+        stream_mask, recv_idx, acc, dem_fill, bbox_wgs84, px_m,
+        order_grid=horton_d8.get("order_grid"),
+    )
 
     return {
         "shape": (h, w),
@@ -392,6 +421,8 @@ def analizar_hidromorfologia_dem(
         "acc": acc,
         "recv_idx": recv_idx,
         "stream_mask": stream_mask,
+        "res_d8": res_d8,
+        "horton_d8": horton_d8,
         "slope_pct": slope_pct,
         "twi": twi,
         "spi": spi,
@@ -420,6 +451,15 @@ def analizar_hidromorfologia_dem(
             "n_flechas_drenaje": len(flechas_drenaje),
             "n_zonas_inundacion": len(gj_inund["features"]),
             "n_zonas_torrencialidad": len(gj_torr["features"]),
+            "remuestreado_bilineal": remuestreado_bilineal,
+            "factor_remuestreo": factor_remuestreo,
+            "n_valid_nativos": n_valid_nat,
+            "orden_strahler_d8": int(horton_d8.get("orden_strahler_max") or 0),
+            "conteo_ordenes_d8": horton_d8.get("conteo_ordenes_strahler") or {},
+            "rb_horton_d8": horton_d8.get("relacion_bifurcacion_rb"),
+            "longitud_red_d8_km": float(horton_d8.get("longitud_red_d8_km") or 0.0),
+            "umbral_celdas_d8": float(res_d8.get("umbral_celdas") or 0.0),
+            "area_drenaje_umbral_ha": float(res_d8.get("area_drenaje_umbral_ha") or 0.0),
         },
     }
 
@@ -431,13 +471,20 @@ def _construir_geojson_drenaje_d8(
     dem_fill: np.ndarray,
     bbox_wgs84: Tuple[float, float, float, float],
     px_m: float,
+    order_grid: Optional[np.ndarray] = None,
+    max_features_web: int = 3500,
 ) -> Dict[str, Any]:
-    """Traza cadenas orientadas aguas abajo (u -> recv[u]) como LineStrings WGS84."""
+    """
+    Traza cadenas orientadas aguas abajo (u -> recv[u]) como LineStrings WGS84,
+    etiquetando cada tramo con su Orden de Horton-Strahler exacto. En redes
+    departamentales muy densas (>3,500 tramos), conserva TODOS los cauces de
+    Orden >= 2 y prioriza los tributarios de Orden 1 más largos para mantener
+    fluido el visor interactivo.
+    """
     h, w = stream_mask.shape
     if not np.any(stream_mask):
         return {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []}
 
-    # Contar in-degree dentro de stream_mask para iniciar en cabeceras y confluencias
     in_deg = np.zeros((h, w), dtype=np.int32)
     ys, xs = np.nonzero(stream_mask)
     for y, x in zip(ys.tolist(), xs.tolist()):
@@ -451,6 +498,7 @@ def _construir_geojson_drenaje_d8(
     v_pos = log_acc[stream_mask]
     q55 = float(np.percentile(v_pos, 55))
     q85 = float(np.percentile(v_pos, 85))
+    has_ord = order_grid is not None and order_grid.shape == (h, w)
 
     inicios = [(int(y), int(x)) for y, x in zip(ys.tolist(), xs.tolist()) if in_deg[y, x] == 0 or in_deg[y, x] >= 2]
     visitado_arista = set()
@@ -469,26 +517,38 @@ def _construir_geojson_drenaje_d8(
                 break
             visitado_arista.add(key)
             cadena_px.append((nx_, ny))
-            if not stream_mask[ny, nx_] or in_deg[ny, nx_] >= 2 or len(cadena_px) > 120:
+            if not stream_mask[ny, nx_] or in_deg[ny, nx_] >= 2 or len(cadena_px) > 140:
                 break
             cy, cx = ny, nx_
 
         if len(cadena_px) < 2:
             continue
 
-        coords_ll = [_px_a_lonlat(p[0], p[1], bbox_wgs84, w, h) for p in cadena_px]
+        # Simplificación suave de vértices en cadenas largas para aligerar GeoJSON
+        if len(cadena_px) > 18:
+            paso_v = max(1, len(cadena_px) // 16)
+            cad_out = cadena_px[::paso_v]
+            if cad_out[-1] != cadena_px[-1]:
+                cad_out.append(cadena_px[-1])
+        else:
+            cad_out = cadena_px
+
+        coords_ll = [_px_a_lonlat(p[0], p[1], bbox_wgs84, w, h) for p in cad_out]
         z0 = float(dem_fill[cadena_px[0][1], cadena_px[0][0]])
         z1 = float(dem_fill[cadena_px[-1][1], cadena_px[-1][0]])
         l_m = sum(math.hypot(cadena_px[i + 1][0] - cadena_px[i][0], cadena_px[i + 1][1] - cadena_px[i][1]) for i in range(len(cadena_px) - 1)) * px_m
         slp = max(0.0, (z0 - z1) / max(1.0, l_m) * 100.0)
-        la_mid = float(log_acc[cadena_px[len(cadena_px) // 2][1], cadena_px[len(cadena_px) // 2][0]])
+        mid_px = cadena_px[len(cadena_px) // 2]
+        la_mid = float(log_acc[mid_px[1], mid_px[0]])
         jerarquia = 3 if la_mid >= q85 else (2 if la_mid >= q55 else 1)
+        ord_st = int(order_grid[cadena_px[0][1], cadena_px[0][0]]) if has_ord else jerarquia
 
         feats.append({
             "type": "Feature",
             "geometry": {"type": "LineString", "coordinates": coords_ll},
             "properties": {
                 "cauce_id": len(feats) + 1,
+                "orden_strahler": max(1, ord_st),
                 "jerarquia_d8": jerarquia,
                 "longitud_km": round(l_m / 1000.0, 3),
                 "pendiente_pct": round(slp, 2),
@@ -498,7 +558,14 @@ def _construir_geojson_drenaje_d8(
             },
         })
 
-    return {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": feats}
+    if len(feats) > int(max_features_web):
+        feats = sorted(
+            feats,
+            key=lambda f: (int(f["properties"]["orden_strahler"]), float(f["properties"]["longitud_km"])),
+            reverse=True,
+        )[: int(max_features_web)]
+
+    return {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326", "n_tramos": len(feats)}, "features": feats}
 
 
 # ==============================================================================
@@ -755,7 +822,8 @@ def renderizar_cuatro_mapas_hidromorfologia(
     m_inund = hidro["mask_inundacion"]
     m_torr = hidro["mask_torrencial"]
 
-    scale = max(1.0, float(target_max_dim) / float(max(h, w, 1)))
+    eff_dim = max(int(target_max_dim), min(1150, max(h, w)))
+    scale = max(1.0, float(eff_dim) / float(max(h, w, 1)))
     out_w = max(w, int(round(w * scale)))
     out_h = max(h, int(round(h * scale)))
 
@@ -777,10 +845,13 @@ def renderizar_cuatro_mapas_hidromorfologia(
     def _dibujar_drenaje_con_flechas(img_in: Image.Image, alpha_extra: bool = False) -> Image.Image:
         draw = ImageDraw.Draw(img_in)
         if np.any(st_mask):
-            log_acc = np.log1p(np.where(st_mask, acc, 0.0))
-            v_pos = log_acc[st_mask]
-            q55 = float(np.percentile(v_pos, 55))
-            q85 = float(np.percentile(v_pos, 85))
+            ord_grid = (hidro.get("horton_d8") or {}).get("order_grid")
+            has_ord = ord_grid is not None and ord_grid.shape == (h, w)
+            if not has_ord:
+                log_acc = np.log1p(np.where(st_mask, acc, 0.0))
+                v_pos = log_acc[st_mask]
+                q55 = float(np.percentile(v_pos, 55))
+                q85 = float(np.percentile(v_pos, 85))
             ys, xs = np.nonzero(st_mask)
             orden = np.argsort(acc[ys, xs])
             for k in orden:
@@ -789,13 +860,28 @@ def renderizar_cuatro_mapas_hidromorfologia(
                 if r < 0:
                     continue
                 ry, rx = divmod(r, w)
-                la = float(log_acc[y, x])
-                if la >= q85:
-                    lw, col = max(3, int(round(2.4 * scale))), (7, 52, 110)
-                elif la >= q55:
-                    lw, col = max(2, int(round(1.6 * scale))), (2, 108, 176)
+                if has_ord:
+                    o_c = int(ord_grid[y, x])
+                    if o_c >= 6:
+                        lw, col = max(4, int(round(3.1 * scale))), (4, 24, 72)
+                    elif o_c == 5:
+                        lw, col = max(3, int(round(2.5 * scale))), (7, 46, 108)
+                    elif o_c == 4:
+                        lw, col = max(2, int(round(1.9 * scale))), (3, 78, 146)
+                    elif o_c == 3:
+                        lw, col = max(2, int(round(1.4 * scale))), (2, 112, 182)
+                    elif o_c == 2:
+                        lw, col = max(1, int(round(1.05 * scale))), (14, 148, 210)
+                    else:
+                        lw, col = 1, (56, 182, 232)
                 else:
-                    lw, col = max(1, int(round(1.0 * scale))), (14, 148, 210)
+                    la = float(log_acc[y, x])
+                    if la >= q85:
+                        lw, col = max(3, int(round(2.4 * scale))), (7, 52, 110)
+                    elif la >= q55:
+                        lw, col = max(2, int(round(1.6 * scale))), (2, 108, 176)
+                    else:
+                        lw, col = max(1, int(round(1.0 * scale))), (14, 148, 210)
                 draw.line(
                     [((x + 0.5) * scale, (y + 0.5) * scale), ((rx + 0.5) * scale, (ry + 0.5) * scale)],
                     fill=col,
@@ -907,6 +993,7 @@ def calcular_indice_torrencialidad(
     metricas_escaladas: Dict[str, Any],
     pct_urbano: Optional[float] = None,
     pct_bosque: Optional[float] = None,
+    horton_d8: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Calcula tres indicadores complementarios de torrencialidad y respuesta hidrológica:
@@ -921,11 +1008,18 @@ def calcular_indice_torrencialidad(
     relieve_m = float(stats_dem.get("relieve_m") or 0.0)
     pend_pct = float(stats_dem.get("pendiente_media_pct") or 0.0)
 
-    conteo_ord = metricas_fractal.get("conteo_ordenes_strahler") or {}
-    n1 = int(conteo_ord.get(1) or conteo_ord.get("1") or max(1, metricas_fractal.get("extremos_terminales", 1)))
+    hd8 = horton_d8 or {}
+    if int(hd8.get("n_cauces_orden1") or 0) > 0:
+        n1 = int(hd8["n_cauces_orden1"])
+    else:
+        conteo_ord = metricas_fractal.get("conteo_ordenes_strahler") or {}
+        n1 = int(conteo_ord.get(1) or conteo_ord.get("1") or max(1, metricas_fractal.get("extremos_terminales", 1)))
     d1 = n1 / area_km2  # Frecuencia de cauces Orden 1 (cauces / km²)
 
-    l_tot_km = float(metricas_escaladas.get("longitud_total_red") or 0.0) if metricas_escaladas.get("escala_calibrada") else 0.0
+    if float(hd8.get("longitud_red_d8_km") or 0.0) > 0.0:
+        l_tot_km = float(hd8["longitud_red_d8_km"])
+    else:
+        l_tot_km = float(metricas_escaladas.get("longitud_total_red") or 0.0) if metricas_escaladas.get("escala_calibrada") else 0.0
     dd = (l_tot_km / area_km2) if l_tot_km > 0 else float(metricas_escaladas.get("densidad_red_dominio") or 0.0)
     ct_clasico = d1 * dd  # Coeficiente de Torrencialidad Gravelius (cauces*km / km^4)
 
@@ -934,7 +1028,7 @@ def calcular_indice_torrencialidad(
     d2 = float(metricas_fractal.get("dimension_fractal_2d") or 1.35)
     aniso = float(metricas_fractal.get("anisotropia_direccional") or 0.25)
     sinu = float(metricas_fractal.get("sinuosidad_media") or 1.15)
-    rb = float(metricas_fractal.get("relacion_bifurcacion_rb") or 3.5)
+    rb = float(hd8.get("relacion_bifurcacion_rb") or metricas_fractal.get("relacion_bifurcacion_rb") or 3.5)
     ang = metricas_fractal.get("angulo_mediano_deg")
 
     # Sub-índices normalizados [0, 100] con saturación logarítmica/física robusta
@@ -1022,6 +1116,7 @@ def ejecutar_analisis_hidrorriesgo_poligono(
     percentil_drenaje: float = 94.5,
     incluir_calles_osm: bool = True,
     max_dim: int = 384,
+    umbral_area_km2: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Ejecuta en un solo llamado el paquete hidromorfológico completo sobre el polígono activo:
@@ -1043,14 +1138,19 @@ def ejecutar_analisis_hidrorriesgo_poligono(
         bbox_wgs84=bbox,
         pixel_size_m=rec_dem["pixel_size_m"],
         percentil_drenaje=percentil_drenaje,
+        umbral_area_km2=umbral_area_km2,
     )
+    horton_d8 = hidro.get("horton_d8") or {}
 
-    # Ejecutar motor fractal sobre la capa D8 recién extraída
+    # Reutilizar `res_d8` precalculado (cero reproceso Priority-Flood) a alta resolución
+    dim_frac = min(1024, max(512, int(max_dim)))
     png_d8, _ = fai.renderizar_capa_hidrografia_png(
         rec_dem["arr"], rec_dem["valid_mask"],
         pixel_size_m=rec_dem["pixel_size_m"],
         percentil_umbral=percentil_drenaje,
-        target_max_dim=512,
+        target_max_dim=dim_frac,
+        umbral_area_km2=umbral_area_km2,
+        res_d8_precalc=hidro.get("res_d8"),
     )
     img_d8 = Image.open(io.BytesIO(png_d8))
     cal_d8 = ft.construir_calibracion_escala(
@@ -1062,11 +1162,17 @@ def ejecutar_analisis_hidrorriesgo_poligono(
     res_frac = fe.ejecutar_analisis_fractal_completo(
         image_pil=img_d8,
         modo_segmentacion="contraluz",
-        min_tamano_objeto=16,
+        max_dim=dim_frac,
+        min_tamano_objeto=12 if int(max_dim) >= 768 else 16,
         tipologia="hidrologia",
         subtipo="cuenca_dendritica",
         calibracion_escala=cal_d8,
     )
+    # Inyectar jerarquía topológica D8 exacta en métricas compactas para consistencia física
+    if int(horton_d8.get("orden_strahler_max") or 0) > 0:
+        res_frac["metricas_compactas"]["orden_strahler_max"] = int(horton_d8["orden_strahler_max"])
+        res_frac["metricas_compactas"]["relacion_bifurcacion_rb"] = horton_d8.get("relacion_bifurcacion_rb")
+        res_frac["metricas_compactas"]["conteo_ordenes_strahler"] = horton_d8.get("conteo_ordenes_strahler")
 
     # Coberturas opcionales (% bosque y % urbano)
     pct_bosque: Optional[float] = None
@@ -1109,22 +1215,23 @@ def ejecutar_analisis_hidrorriesgo_poligono(
             "stats_calles": {"n_tramos": 0, "longitud_vial_km": 0.0, "pendiente_vial_media_pct": None, "n_tramos_torrenciales": 0, "n_tramos_anegamiento": 0},
         }
 
-    # Índice de torrencialidad
+    # Índice de torrencialidad (alimentado con red D8 topológica exacta)
     torr = calcular_indice_torrencialidad(
         stats_dem=hidro["stats_dem"],
         metricas_fractal=res_frac["metricas"],
         metricas_escaladas=res_frac["metricas_escaladas"],
         pct_urbano=pct_urbano,
         pct_bosque=pct_bosque,
+        horton_d8=horton_d8,
     )
 
-    # Panel de 4 mapas sincronizados (2x2)
+    # Panel de 4 mapas sincronizados (2x2) a resolución acorde a `max_dim`
     mapas_png = renderizar_cuatro_mapas_hidromorfologia(
         hidro=hidro,
         calles=calles,
         bbox_wgs84=bbox,
         mask_urbano=mask_urb_aligned,
-        target_max_dim=560,
+        target_max_dim=max(560, min(1150, int(max_dim))),
     )
 
     return {
@@ -1244,14 +1351,18 @@ def construir_mapa_hidrorriesgo_folium(
     gj_d8 = res_hr["hidro"]["geojson_drenaje_d8"]
     if gj_d8.get("features"):
         fg_d8 = folium.FeatureGroup(name=f"🌊 Red de Drenaje D8 con Sentido del Agua ({len(gj_d8['features'])})", show=True)
+        _col_ord = {1: "#38bdf8", 2: "#0ea5e9", 3: "#0284c7", 4: "#1d4ed8", 5: "#1e3a8a", 6: "#0f172a"}
         folium.GeoJson(
             data=gj_d8,
             style_function=lambda feat: {
-                "color": "#0284c7" if (feat.get("properties") or {}).get("jerarquia_d8", 1) < 3 else "#1e3a8a",
-                "weight": 2.0 + 1.1 * int((feat.get("properties") or {}).get("jerarquia_d8", 1) - 1),
-                "opacity": 0.95,
+                "color": _col_ord.get(min(6, int((feat.get("properties") or {}).get("orden_strahler", 1))), "#0f172a"),
+                "weight": min(5.5, 1.3 + 0.75 * max(0, int((feat.get("properties") or {}).get("orden_strahler", 1)) - 1)),
+                "opacity": 0.94,
             },
-            tooltip=folium.GeoJsonTooltip(fields=["cauce_id", "pendiente_pct", "sentido_agua"], aliases=["Cauce #", "Pendiente (%):", "Sentido:"]),
+            tooltip=folium.GeoJsonTooltip(
+                fields=["cauce_id", "orden_strahler", "pendiente_pct", "sentido_agua"],
+                aliases=["Cauce #", "Orden Strahler:", "Pendiente (%):", "Sentido:"],
+            ),
         ).add_to(fg_d8)
 
         for fl in res_hr["hidro"]["flechas_drenaje"][:65]:
@@ -1316,10 +1427,13 @@ def evaluar_unidad_para_matriz_maestra(
     path_cov: Optional[str] = None,
     percentil_drenaje: float = 94.5,
     max_dim: int = 256,
+    umbral_area_km2: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Calcula en formato rápido y reproducible la fila completa de la Matriz Maestra
-    para una unidad de análisis (cuenca, microcuenca, vereda o municipio).
+    para una unidad de análisis (cuenca, microcuenca, vereda, municipio o departamento),
+    utilizando el grafo topológico D8 exacto para Orden Strahler (hasta Orden 6–7),
+    Rb de Horton, N1 y longitud real de la red en km.
     """
     rec_dem = fai._leer_y_recortar_raster_a_poligono(
         path_dem, gdf_unidad, max_dim=max_dim, es_cobertura=False
@@ -1331,13 +1445,18 @@ def evaluar_unidad_para_matriz_maestra(
         bbox_wgs84=bbox,
         pixel_size_m=rec_dem["pixel_size_m"],
         percentil_drenaje=percentil_drenaje,
+        umbral_area_km2=umbral_area_km2,
     )
+    horton_d8 = hidro.get("horton_d8") or {}
 
+    dim_frac = min(1024, max(256, int(max_dim)))
     png_d8, _ = fai.renderizar_capa_hidrografia_png(
         rec_dem["arr"], rec_dem["valid_mask"],
         pixel_size_m=rec_dem["pixel_size_m"],
         percentil_umbral=percentil_drenaje,
-        target_max_dim=min(384, max(256, max_dim)),
+        target_max_dim=dim_frac,
+        umbral_area_km2=umbral_area_km2,
+        res_d8_precalc=hidro.get("res_d8"),
     )
     img_d8 = Image.open(io.BytesIO(png_d8))
     cal_d8 = ft.construir_calibracion_escala(
@@ -1349,7 +1468,7 @@ def evaluar_unidad_para_matriz_maestra(
     res_f = fe.ejecutar_analisis_fractal_completo(
         image_pil=img_d8,
         modo_segmentacion="contraluz",
-        max_dim=min(384, max(256, max_dim)),
+        max_dim=dim_frac,
         min_tamano_objeto=12,
         tipologia="hidrologia",
         subtipo="cuenca_dendritica",
@@ -1360,7 +1479,7 @@ def evaluar_unidad_para_matriz_maestra(
     if path_cov and os.path.isfile(path_cov):
         try:
             rec_c = fai._leer_y_recortar_raster_a_poligono(
-                path_cov, gdf_unidad, max_dim=max_dim, es_cobertura=True
+                path_cov, gdf_unidad, max_dim=min(512, max_dim), es_cobertura=True
             )
             nat_ids, urb_ids = fai._identificar_clases_natural_urbano()
             vc = rec_c["valid_mask"]
@@ -1373,7 +1492,13 @@ def evaluar_unidad_para_matriz_maestra(
     sd = hidro["stats_dem"]
     mf = res_f["metricas"]
     me = res_f["metricas_escaladas"]
-    torr = calcular_indice_torrencialidad(sd, mf, me, pct_urbano=pct_urbano, pct_bosque=pct_bosque)
+    torr = calcular_indice_torrencialidad(
+        sd, mf, me, pct_urbano=pct_urbano, pct_bosque=pct_bosque, horton_d8=horton_d8
+    )
+
+    ord_final = int(horton_d8["orden_strahler_max"]) if int(horton_d8.get("orden_strahler_max") or 0) > 0 else mf.get("orden_strahler_max")
+    rb_final = horton_d8.get("relacion_bifurcacion_rb") if horton_d8.get("relacion_bifurcacion_rb") is not None else mf.get("relacion_bifurcacion_rb")
+    long_final = float(horton_d8["longitud_red_d8_km"]) if float(horton_d8.get("longitud_red_d8_km") or 0.0) > 0.0 else me.get("longitud_total_red")
 
     return {
         "Unidad_Analisis": str(nombre_unidad),
@@ -1386,11 +1511,11 @@ def evaluar_unidad_para_matriz_maestra(
         "D2D_Fractal": mf.get("dimension_fractal_2d"),
         "R2_Fractal": mf.get("r2_ajuste"),
         "Lacunaridad": mf.get("lacunaridad_media"),
-        "Orden_Strahler": mf.get("orden_strahler_max"),
-        "Rb_Horton": mf.get("relacion_bifurcacion_rb"),
+        "Orden_Strahler": ord_final,
+        "Rb_Horton": rb_final,
         "N1_Orden1": torr["n_cauces_orden1"],
         "D1_Cauces_km2": torr["densidad_orden1_d1"],
-        "Longitud_Red_km": me.get("longitud_total_red"),
+        "Longitud_Red_km": long_final,
         "Dd_km_km2": torr["densidad_drenaje_dd"],
         "Sinuosidad": mf.get("sinuosidad_media"),
         "Angulo_Confluencia_deg": mf.get("angulo_mediano_deg"),
@@ -1419,6 +1544,7 @@ def ejecutar_matriz_maestra_lote(
     percentil_drenaje: float = 94.5,
     max_dim: int = 256,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    umbral_area_km2: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, gpd.GeoDataFrame, List[str]]:
     """Ejecuta el lote de la Matriz Maestra para todas las unidades seleccionadas."""
     filas: List[Dict[str, Any]] = []
@@ -1439,6 +1565,7 @@ def ejecutar_matriz_maestra_lote(
                 path_cov=path_cov,
                 percentil_drenaje=percentil_drenaje,
                 max_dim=max_dim,
+                umbral_area_km2=umbral_area_km2,
             )
             filas.append(fila)
             geoms_ok.append(row.geometry)

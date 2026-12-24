@@ -511,6 +511,7 @@ def _render_graficos_y_descargas_matriz(
         type="primary",
         key=f"{key_prefix}_dl_xlsx",
         width="stretch",
+        help="Descarga la Matriz Maestra formateada en Excel (.xlsx) con encabezados ejecutivos y hoja anexa de Diccionario de Fórmulas.",
     )
     ex2.download_button(
         "📄 CSV Matriz Maestra (.csv)",
@@ -519,6 +520,7 @@ def _render_graficos_y_descargas_matriz(
         mime="text/csv",
         key=f"{key_prefix}_dl_csv",
         width="stretch",
+        help="Descarga la tabla completa en texto plano UTF-8 (.csv) lista para importar en Python, R, Power BI o QGIS.",
     )
     if gdf_m is not None and not gdf_m.empty:
         ex3.download_button(
@@ -528,6 +530,7 @@ def _render_graficos_y_descargas_matriz(
             mime="application/geo+json",
             key=f"{key_prefix}_dl_gj",
             width="stretch",
+            help="Descarga los polígonos del lote actual en EPSG:4326 con todas las métricas morfométricas y de torrencialidad para abrir en QGIS.",
         )
     elif {"Lat_Centroide", "Lon_Centroide"}.issubset(df_m.columns):
         df_pt = df_m.dropna(subset=["Lat_Centroide", "Lon_Centroide"]).copy()
@@ -547,6 +550,7 @@ def _render_graficos_y_descargas_matriz(
                 mime="application/geo+json",
                 key=f"{key_prefix}_dl_gj_pts",
                 width="stretch",
+                help="Descarga una capa puntual ligera con el centroide de cada unidad y todos sus atributos. Para polígonos completos usa el botón GeoJSON Full-Res arriba.",
             )
     ex4.download_button(
         "🖨️ Reporte Ejecutivo (HTML → PDF)",
@@ -555,6 +559,7 @@ def _render_graficos_y_descargas_matriz(
         mime="text/html",
         key=f"{key_prefix}_dl_html",
         width="stretch",
+        help="Descarga un reporte ejecutivo autocontenido en HTML con botón de impresión directa a PDF horizontal (A4 landscape).",
     )
 
 
@@ -774,6 +779,217 @@ def _construir_mapa_coropletico_vista_sql(
 
 
 # ==============================================================================
+# 2C. CAJAS DE INTERPRETACIÓN AUTOMÁTICA (I_TMF Y DESGLOSE DE COMPONENTES)
+# ==============================================================================
+def _construir_interpretacion_itmf_html(res_hr: Dict[str, Any]) -> str:
+    """
+    Genera una caja ejecutiva de interpretación hidromorfológica automática para los
+    resultados del Índice de Torrencialidad Morfométrica–Fractal (I_TMF) y sus KPIs.
+    """
+    import html as _html
+
+    torr = res_hr.get("torrencialidad") or {}
+    sd = (res_hr.get("hidro") or {}).get("stats_dem") or {}
+    frac = res_hr.get("fractal") or {}
+
+    nom = _html.escape(str(res_hr.get("nombre_territorio") or "Territorio"))
+    itmf = float(torr.get("indice_torrencialidad_tmf") or 0.0)
+    col_t = str(torr.get("color_hex") or "#0f766e")
+    ct = float(torr.get("coef_torrencialidad_ct") or 0.0)
+    melton = float(torr.get("numero_melton") or 0.0)
+    dd = float(torr.get("densidad_drenaje_dd") or 0.0)
+    n1 = int(torr.get("n_cauces_orden1") or 0)
+
+    area_km2 = float(sd.get("area_km2") or 0.0)
+    pend_m = float(sd.get("pendiente_media_pct") or 0.0)
+    pend_p90 = float(sd.get("pendiente_p90_pct") or 0.0)
+    twi_pct = float(sd.get("pct_area_inundacion_twi") or 0.0)
+    twi_ha = float(sd.get("area_inundacion_ha") or 0.0)
+    spi_pct = float(sd.get("pct_area_torrencial_spi") or 0.0)
+    spi_ha = float(sd.get("area_torrencial_ha") or 0.0)
+    orden_s = int(frac.get("orden_strahler_max") or sd.get("orden_strahler_d8") or 0)
+    d2d = frac.get("dimension_fractal_2d")
+    rb = frac.get("relacion_bifurcacion_rb")
+    long_km = float(sd.get("longitud_red_d8_km") or 0.0)
+    pct_bosq = res_hr.get("pct_bosque")
+    pct_urb = res_hr.get("pct_urbano")
+
+    # 1) Síntesis de severidad global
+    if itmf >= 75.0:
+        sintesis_cat = (
+            f"<b>{nom}</b> registra una torrencialidad <b>Muy Alta / Crítica ({itmf:.1f}/100)</b>: "
+            "su geometría, relieve y densidad de drenaje favorecen tiempos de concentración muy cortos y "
+            "respuestas hidrológicas súbitas frente a aguaceros intensos."
+        )
+    elif itmf >= 55.0:
+        sintesis_cat = (
+            f"<b>{nom}</b> presenta una torrencialidad <b>Alta ({itmf:.1f}/100)</b>: "
+            "existe una alta eficiencia de evacuación hacia el cauce principal, con potencial de crecientes "
+            "rápidas y arrastre de sedimentos durante lluvias convectivas."
+        )
+    elif itmf >= 30.0:
+        sintesis_cat = (
+            f"<b>{nom}</b> exhibe una torrencialidad <b>Moderada ({itmf:.1f}/100)</b>: "
+            "combina sectores de ladera con escorrentía ágil y tramos intermedios capaces de amortiguar "
+            "parcialmente los picos de caudal."
+        )
+    else:
+        sintesis_cat = (
+            f"<b>{nom}</b> muestra una torrencialidad global <b>Baja ({itmf:.1f}/100)</b>: "
+            "a la escala espacial analizada predomina una respuesta fluvial gradual y una mayor capacidad "
+            "de almacenamiento en valles y planicies."
+        )
+
+    # 2) Mecanismo físico (Melton + Ct + efecto de escala macro)
+    if melton >= 0.30:
+        txt_melton = (
+            f"El <b>Número de Melton (M = {melton:.3f} ≥ 0.30)</b> supera el umbral clásico de "
+            "susceptibilidad a <b>avenidas torrenciales y flujos de detritos</b>, reforzado por una "
+            f"pendiente media de <b>{pend_m:.1f}%</b> (P90: {pend_p90:.1f}%) y C<sub>t</sub> = <b>{ct:.3f}</b>."
+        )
+    elif melton >= 0.15:
+        txt_melton = (
+            f"El <b>Número de Melton (M = {melton:.3f})</b> se ubica en rango transicional (0.15–0.30): "
+            f"aunque predomina transporte fluvial rápido (pendiente media <b>{pend_m:.1f}%</b>, P90: {pend_p90:.1f}%), "
+            "pueden activarse crecientes súbitas en cabeceras empinadas."
+        )
+    else:
+        txt_melton = (
+            f"El <b>Número de Melton (M = {melton:.3f} &lt; 0.30)</b> y C<sub>t</sub> = <b>{ct:.3f}</b> "
+            f"indican régimen predominantemente <b>fluvial / de amortiguamiento</b> a escala integrada "
+            f"(pendiente media <b>{pend_m:.1f}%</b>, P90: {pend_p90:.1f}%)."
+        )
+
+    nota_escala = ""
+    if area_km2 >= 500.0:
+        nota_escala = (
+            f"<div style='margin-top:6px;padding:7px 10px;background:#fefce8;border-left:3px solid #ca8a04;"
+            f"border-radius:6px;font-size:0.80rem;color:#713f12;'>"
+            f"<b>🔎 Efecto de escala macro ({area_km2:,.0f} km²):</b> En territorios extensos (departamentos, CARs o subregiones), "
+            f"los indicadores dependientes del área (M ∝ 1/√A y C<sub>t</sub>) se promedian entre vertientes escarpadas y planicies "
+            f"aluviales, reduciendo el I<sub>TMF</sub> agregado. Para alertas locales de crecientes torrenciales, cruza este resultado "
+            f"con la escala <b>NSS3 (1,596 microcuencas)</b> en la pestaña <i>Tabla SQL Acumulada</i>.</div>"
+        )
+
+    # 3) Balance Inundación (TWI) vs. Torrencialidad (SPI) y red Horton-Strahler
+    if twi_pct >= spi_pct * 2.0 and twi_pct >= 5.0:
+        bal_twi_spi = (
+            f"Predomina la huella de <b>acumulación / inundación lenta (TWI: {twi_pct:.1f}% · {twi_ha:,.1f} ha)</b> "
+            f"sobre los corredores erosivos de alta energía (<b>SPI: {spi_pct:.1f}% · {spi_ha:,.1f} ha</b>)."
+        )
+    elif spi_pct >= 3.5:
+        bal_twi_spi = (
+            f"Destacan los <b>corredores críticos de potencia torrencial (SPI: {spi_pct:.1f}% · {spi_ha:,.1f} ha)</b>, "
+            f"junto a <b>{twi_pct:.1f}% ({twi_ha:,.1f} ha)</b> de zonas bajas de convergencia TWI."
+        )
+    else:
+        bal_twi_spi = (
+            f"Se delimitan <b>{twi_pct:.1f}% ({twi_ha:,.1f} ha)</b> en zonas de convergencia/anegamiento (TWI) "
+            f"y <b>{spi_pct:.1f}% ({spi_ha:,.1f} ha)</b> en corredores de alta potencia de corriente (SPI)."
+        )
+
+    det_red = []
+    if orden_s > 0:
+        det_red.append(f"Orden Strahler <b>{orden_s}</b>")
+    if d2d is not None:
+        det_red.append(f"D<sub>2D</sub> = <b>{float(d2d):.3f}</b>")
+    if rb is not None:
+        det_red.append(f"R<sub>b</sub> = <b>{float(rb):.2f}</b>")
+    if long_km > 0:
+        det_red.append(f"L<sub>red</sub> = <b>{long_km:,.1f} km</b> (D<sub>d</sub> = {dd:.2f} km/km², N₁ = {n1:,})")
+    txt_red = " · ".join(det_red)
+
+    txt_cov = ""
+    if pct_bosq is not None and pct_urb is not None:
+        if pct_urb >= 25.0:
+            txt_cov = f" La impermeabilización urbana (<b>{pct_urb:.1f}%</b>) frente a <b>{pct_bosq:.1f}%</b> de cobertura natural acelera la escorrentía directa."
+        elif pct_bosq >= 55.0:
+            txt_cov = f" La cobertura boscosa/natural (<b>{pct_bosq:.1f}%</b>; urbano: {pct_urb:.1f}%) aporta regulación hídrica e interceptación de lluvia."
+        else:
+            txt_cov = f" Cobertura actual: <b>{pct_bosq:.1f}%</b> natural y <b>{pct_urb:.1f}%</b> urbana/impermeable."
+
+    return (
+        f'<div style="border:1px solid #cbd5e1;border-left:5px solid {col_t};border-radius:10px;'
+        f'padding:11px 15px;background:#f8fafc;margin:8px 0 14px 0;">'
+        f'<div style="font-weight:700;font-size:0.90rem;color:#0f172a;margin-bottom:5px;">'
+        f'🧠 Interpretación Hidromorfológica de Resultados — {nom}</div>'
+        f'<ul style="margin:0;padding-left:18px;font-size:0.82rem;color:#334155;line-height:1.52;">'
+        f'<li><b>Diagnóstico global:</b> {sintesis_cat}</li>'
+        f'<li><b>Régimen físico (Melton y C<sub>t</sub>):</b> {txt_melton}</li>'
+        f'<li><b>Zonas críticas (TWI vs. SPI) y cobertura:</b> {bal_twi_spi}{txt_cov}</li>'
+        + (f'<li><b>Arquitectura de la red D8:</b> {txt_red}.</li>' if txt_red else '')
+        + f'</ul>{nota_escala}</div>'
+    )
+
+
+def _construir_interpretacion_desglose_html(res_hr: Dict[str, Any]) -> str:
+    """
+    Genera una caja de lectura explicativa del gráfico de barras del Desglose de I_TMF:
+    identifica el componente impulsor dominante, el factor amortiguador, la escala de color
+    y las prioridades de gestión del riesgo y restauración hídrica.
+    """
+    import html as _html
+
+    torr = res_hr.get("torrencialidad") or {}
+    comp_d = torr.get("componentes_0_100") or {}
+    if not comp_d:
+        return ""
+
+    ordenados = sorted(comp_d.items(), key=lambda kv: float(kv[1]), reverse=True)
+    top_k, top_v = ordenados[0]
+    low_k, low_v = ordenados[-1]
+    seg_txt = ""
+    if len(ordenados) >= 2:
+        sec_k, sec_v = ordenados[1]
+        seg_txt = f", seguido por <b>{_html.escape(sec_k)}</b> (<b>{float(sec_v):.1f}/100</b>)"
+
+    top_low = top_k.lower()
+    if "impermeabil" in top_low or "cobertura" in top_low:
+        accion = (
+            "Priorizar <b>drenaje urbano sostenible (SUDS)</b>, desacople de techos/vías impermeables, "
+            "restauración de retiros de quebrada y cobertura vegetal en zonas de recarga para abatir picos de escorrentía."
+        )
+    elif "relieve" in top_low or "melton" in top_low:
+        accion = (
+            "Priorizar <b>alertas tempranas comunitarias en cabeceras</b>, control geotécnico/bioingeniería en laderas "
+            "críticas (SPI) y restricción estricta de ocupación sobre abanicos y cauces torrenciales."
+        )
+    elif "estructural" in top_low or "encajonamiento" in top_low:
+        accion = (
+            "El drenaje muestra <b>fuerte control estructural y baja sinuosidad</b> (flujo rápido y confinado): "
+            "proteger rondas hídricas en cañones encajonados, evitar estrangulamientos en puentes/box-culverts y "
+            "estabilizar taludes laterales con franjas ribereñas."
+        )
+    elif "fractal" in top_low:
+        accion = (
+            "La alta <b>complejidad fractal y ramificación de la red</b> integra rápidamente aportes desde múltiples "
+            "tributarios: proteger nacimientos de Orden 1 y mantener corredores boscosos riparios que retarden el tránsito."
+        )
+    else:
+        accion = (
+            "La alta <b>densidad de cabeceras (C<sub>t</sub> = D₁·D<sub>d</sub>)</b> exige restaurar microcuencas "
+            "de Orden 1, ampliar capacidad de infiltración del suelo y monitorear lluvias intensas en partes altas."
+        )
+
+    return (
+        f'<div style="border:1px solid #cbd5e1;border-left:5px solid #0f766e;border-radius:10px;'
+        f'padding:11px 15px;background:#f8fafc;margin:6px 0 12px 0;">'
+        f'<div style="font-weight:700;font-size:0.89rem;color:#0f172a;margin-bottom:5px;">'
+        f'🧭 Lectura del Desglose de Componentes (I<sub>TMF</sub> = {float(torr.get("indice_torrencialidad_tmf") or 0.0):.1f} / 100)</div>'
+        f'<ul style="margin:0;padding-left:18px;font-size:0.81rem;color:#334155;line-height:1.52;">'
+        f'<li><b>Motor principal del índice:</b> El mayor aporte proviene de <b>{_html.escape(top_k)}</b> '
+        f'(<b>{float(top_v):.1f}/100</b>){seg_txt}.</li>'
+        f'<li><b>Factor de menor presión / amortiguador:</b> <b>{_html.escape(low_k)}</b> registra el valor más bajo '
+        f'(<b>{float(low_v):.1f}/100</b>), conteniendo el puntaje total ponderado.</li>'
+        f'<li><b>Semáforo de barras:</b> <b style="color:#0f766e;">Verde (&lt;40)</b> = condición amortiguada · '
+        f'<b style="color:#d97706;">Ámbar (40–65)</b> = presión moderada en vigilancia · '
+        f'<b style="color:#dc2626;">Naranja/Rojo (≥65)</b> = factor detonante prioritario.</li>'
+        f'<li><b>Acción territorial sugerida:</b> {accion}</li>'
+        f'</ul></div>'
+    )
+
+
+# ==============================================================================
 # 3. VISTA PRINCIPAL (6ª VISTA DE LA FRACTALOTECA)
 # ==============================================================================
 def render_hidrorriesgo_y_matriz_maestra(
@@ -786,12 +1002,22 @@ def render_hidrorriesgo_y_matriz_maestra(
 ) -> None:
     """Renderiza la 6ª vista: Redes 2×2 con Sentido del Agua, Torrencialidad y Matriz Maestra."""
     st.subheader("⚡ Hidromorfología Integrada, Sentido del Agua, Torrencialidad y Matriz Maestra")
-    st.caption(
+    hc1, hc2 = st.columns([3.4, 0.9], vertical_alignment="center")
+    hc1.caption(
         "Separa visualmente **Calles**, **Estructuras Geológicas**, **Red de Drenaje D8** y **Red Real Integrada** "
         "con flechas de sentido de la pendiente, identifica **zonas críticas de inundación (TWI)** y "
         "**corredores de creciente/torrencialidad (SPI)**, calcula el **Índice de Torrencialidad ($C_t$, Melton $M$, $I_{TMF}$)** "
         "y construye progresivamente la tabla SQL **`public.matriz_maestra_fractal`** en Supabase."
     )
+    with hc2:
+        with st.popover("❓ Guía de uso", width="stretch"):
+            st.markdown(
+                "**Cómo usar este laboratorio en 3 pasos:**\n"
+                "1. **🗺️ Mapas 2×2 y Torrencialidad:** analiza el territorio activo de *El Aleph*. Para escala local usa `384–512 px`; para escala departamental (Orden 6 de Horton) usa `1024 px` + `Umbral cabecera 2.0–3.5 km²`.\n"
+                "2. **📊 Matriz Maestra Multi-Cuenca:** procesa lotes incrementales (`⏭️ Solo pendientes`) con guardado automático en `public.matriz_maestra_fractal`.\n"
+                "3. **🗄️ Tabla SQL Acumulada:** audita qué unidades faltan del selector, verifica la vista poligonal `public.vw_matriz_maestra_fractal_geom`, renderiza el mapa temático departamental y descarga Excel/QGIS.\n\n"
+                "💡 *Pasa el cursor sobre el ícono **`?`** de cada botón, selector o indicador para ver su ayuda detallada.*"
+            )
 
     tab_mapas, tab_matriz, tab_sql = st.tabs([
         "🗺️ Mapas 2×2 (Calles · Geología · Drenaje · Red Real) y Torrencialidad",
@@ -817,32 +1043,51 @@ def render_hidrorriesgo_y_matriz_maestra(
             )
         else:
             en_med = fai.poligono_en_cobertura_medellin(gdf_act)
-            c1, c2, c3, c4 = st.columns([1.3, 1.0, 0.9, 1.1], vertical_alignment="bottom")
+            c1, c2, c3, c4, c5 = st.columns([1.15, 0.90, 0.78, 0.92, 1.05], vertical_alignment="bottom")
             pct_d8 = c1.slider(
-                "Sensibilidad red D8 (percentil umbral):",
-                min_value=88.0,
+                "Sensibilidad red D8 (percentil):",
+                min_value=78.0,
                 max_value=98.0,
                 value=94.5,
                 step=0.5,
                 key="fhr_pct_d8",
-                help="Menor percentil = incluye más tributarios de Orden 1.",
+                help="Menor percentil = más tributarios de Orden 1. Para escala departamental (Orden 6) usa 80–85% o fija un umbral en km².",
             )
-            inc_osm = c2.checkbox(
-                "🛣️ Descargar calles OSM con pendiente DEM",
-                value=True,
-                key="fhr_inc_osm",
+            _UMBRAL_KM2_OPC = {
+                "Auto (percentil)": None,
+                "1.0 km² (muy denso)": 1.0,
+                "2.0 km² (Orden 6–7)": 2.0,
+                "3.5 km² (Depto Orden 6)": 3.5,
+                "5.0 km² (Regional)": 5.0,
+                "10.0 km² (Macro)": 10.0,
+            }
+            umb_km2_lbl = c2.selectbox(
+                "Umbral cabecera (km²):",
+                options=list(_UMBRAL_KM2_OPC.keys()),
+                index=0,
+                key="fhr_umb_km2",
+                help="Si eliges un área en km² (p. ej. 2.0–3.5 km² con 1024 px), controla directamente el nacimiento de cauces Orden 1 y permite alcanzar Orden 6 de Horton-Strahler.",
             )
+            umb_km2_val = _UMBRAL_KM2_OPC[umb_km2_lbl]
             res_px = c3.selectbox(
                 "Resolución DEM:",
-                options=[256, 384, 512],
+                options=[256, 384, 512, 768, 1024, 1280],
                 index=1,
                 key="fhr_max_dim",
+                help="384–512 px para cuencas locales; 768–1280 px para escala departamental (Antioquia) con detalle hasta Orden 6 de Horton-Strahler.",
             )
-            lanzar = c4.button(
+            inc_osm = c4.checkbox(
+                "🛣️ Calles OSM + DEM",
+                value=True,
+                key="fhr_inc_osm",
+                help="Para departamentos grandes (>350 km²) descarga solo vías primarias/secundarias o desactívalo para acelerar.",
+            )
+            lanzar = c5.button(
                 "🚀 Generar 4 Mapas y Riesgo",
                 type="primary",
                 key="fhr_btn_run",
                 width="stretch",
+                help="Recorta el DEM y Cob2026 al polígono activo de El Aleph, calcula red D8 con Horton-Strahler exacto, TWI/SPI, I_TMF, los 4 mapas sincronizados y el visor Folium.",
             )
 
             cache_key = f"fhr_last_res_{nombre_territorio}"
@@ -861,6 +1106,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                                 percentil_drenaje=float(pct_d8),
                                 incluir_calles_osm=bool(inc_osm),
                                 max_dim=int(res_px),
+                                umbral_area_km2=umb_km2_val,
                             )
                             st.session_state[cache_key] = res_hr
                             st.success(
@@ -904,12 +1150,45 @@ def render_hidrorriesgo_y_matriz_maestra(
                 )
 
                 k1, k2, k3, k4, k5, k6 = st.columns(6)
-                k1.metric("I_TMF (0–100)", f"{torr['indice_torrencialidad_tmf']:.1f}", torr["categoria_torrencialidad"])
-                k2.metric("Coef. Ct (Gravelius)", f"{torr['coef_torrencialidad_ct']:.3f}", f"D₁={torr['densidad_orden1_d1']:.2f} · Dd={torr['densidad_drenaje_dd']:.2f}")
-                k3.metric("Número de Melton", f"{torr['numero_melton']:.3f}", "≥0.30 = Detritos" if torr["numero_melton"] >= 0.30 else "<0.30 = Fluvial")
-                k4.metric("Pendiente Media", f"{sd['pendiente_media_pct']:.1f}%", f"P90: {sd['pendiente_p90_pct']:.1f}%")
-                k5.metric("💧 Zona Inundación (TWI)", f"{sd['pct_area_inundacion_twi']:.1f}%", f"{sd['area_inundacion_ha']:.1f} ha ({sd['n_zonas_inundacion']} zonas)")
-                k6.metric("⚡ Corredor Creciente (SPI)", f"{sd['pct_area_torrencial_spi']:.1f}%", f"{sd['area_torrencial_ha']:.1f} ha ({sd['n_zonas_torrencialidad']} corr.)")
+                k1.metric(
+                    "I_TMF (0–100)",
+                    f"{torr['indice_torrencialidad_tmf']:.1f}",
+                    torr["categoria_torrencialidad"],
+                    help="Índice Compuesto de Torrencialidad Morfométrica–Fractal (0–100): Baja (<30), Moderada (30–55), Alta (55–75), Muy Alta/Crítica (≥75).",
+                )
+                k2.metric(
+                    "Coef. Ct (Gravelius)",
+                    f"{torr['coef_torrencialidad_ct']:.3f}",
+                    f"D₁={torr['densidad_orden1_d1']:.2f} · Dd={torr['densidad_drenaje_dd']:.2f}",
+                    help="Coeficiente clásico de torrencialidad (Gravelius/IDEAM): Ct = D₁ × Dd. Combina frecuencia de cabeceras Orden 1 con densidad total de drenaje.",
+                )
+                k3.metric(
+                    "Número de Melton",
+                    f"{torr['numero_melton']:.3f}",
+                    "≥0.30 = Detritos" if torr["numero_melton"] >= 0.30 else "<0.30 = Fluvial",
+                    help="Rugosidad relativa de Melton (1965): M = Relieve(km) / √Área(km²). Valores ≥0.30 indican susceptibilidad a avenidas torrenciales y flujos de detritos.",
+                )
+                k4.metric(
+                    "Pendiente Media",
+                    f"{sd['pendiente_media_pct']:.1f}%",
+                    f"P90: {sd['pendiente_p90_pct']:.1f}%",
+                    help="Pendiente topográfica media (%) derivada del DEM recortado y percentil 90 (P90) representativo de las vertientes más empinadas.",
+                )
+                k5.metric(
+                    "💧 Zona Inundación (TWI)",
+                    f"{sd['pct_area_inundacion_twi']:.1f}%",
+                    f"{sd['area_inundacion_ha']:.1f} ha ({sd['n_zonas_inundacion']} zonas)",
+                    help="Porcentaje del territorio en zonas llanas de alta convergencia de humedad (TWI ≥ P90 y pendiente baja), propensas a encharcamiento o inundación lenta.",
+                )
+                k6.metric(
+                    "⚡ Corredor Creciente (SPI)",
+                    f"{sd['pct_area_torrencial_spi']:.1f}%",
+                    f"{sd['area_torrencial_ha']:.1f} ha ({sd['n_zonas_torrencialidad']} corr.)",
+                    help="Porcentaje del territorio en corredores de alta potencia erosiva y energía de flujo (SPI ≥ P93 y pendiente alta), asociados a crecientes súbitas.",
+                )
+
+                # Caja de interpretación ejecutiva automática de I_TMF
+                st.markdown(_construir_interpretacion_itmf_html(res_hr), unsafe_allow_html=True)
 
                 st.markdown("#### 🗺️ Panel Comparativo (2 Columnas): Calles · Geología · Drenaje · Red Real Integrada")
                 mp = res_hr["mapas_png"]
@@ -948,9 +1227,18 @@ def render_hidrorriesgo_y_matriz_maestra(
                         f'<div style="font-weight:700;font-size:0.92rem;color:#0f172a;margin-bottom:6px;">🌊 3. Red de Drenaje Natural (D8) con Sentido del Agua</div>'
                         f'<img src="data:image/png;base64,{_b64_png(mp["mapa_drenaje"])}" style="width:100%;height:330px;object-fit:contain;border-radius:4px;background:#f8fafc;" />'
                         f'<div style="font-size:0.77rem;color:#475569;margin-top:6px;">'
-                        f'Flujo continuo Priority-Flood D8 con grosor por acumulación y <b>{sd["n_flechas_drenaje"]} flechas aguas abajo</b>. '
+                        f'Flujo continuo Priority-Flood D8 coloreado por <b>Orden Horton-Strahler exacto</b> ({sd["n_flechas_drenaje"]} flechas · '
+                        f'L = <b>{sd.get("longitud_red_d8_km", 0):,.1f} km</b>). '
                         f'D₂D = <b>{res_hr["fractal"].get("dimension_fractal_2d")}</b> · Orden <b>{res_hr["fractal"].get("orden_strahler_max")}</b> · '
-                        f'Rb = <b>{res_hr["fractal"].get("relacion_bifurcacion_rb")}</b> · Ángulo agudo = <b>{res_hr["fractal"].get("angulo_mediano_deg")}°</b>.</div>'
+                        f'Rb = <b>{res_hr["fractal"].get("relacion_bifurcacion_rb")}</b> · Ángulo = <b>{res_hr["fractal"].get("angulo_mediano_deg")}°</b>'
+                        + (
+                            " · Jerarquía: <b>"
+                            + " · ".join(f"O{k}:{v:,}" for k, v in sorted((sd.get("conteo_ordenes_d8") or {}).items()))
+                            + "</b>"
+                            if sd.get("conteo_ordenes_d8")
+                            else ""
+                        )
+                        + '.</div>'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
@@ -993,6 +1281,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     st.latex(r"C_t = D_1 \cdot D_d = \frac{N_1}{A} \cdot \frac{L_{\text{tot}}}{A}")
                     st.latex(r"M = \frac{(Z_{\max} - Z_{\min})_{\text{km}}}{\sqrt{A_{\text{km}^2}}}")
                     st.latex(r"\text{TWI} = \ln\!\left(\frac{a}{\tan\beta + 0.005}\right), \quad \text{SPI} = \ln(a\cdot\tan\beta + 1)")
+                st.markdown(_construir_interpretacion_desglose_html(res_hr), unsafe_allow_html=True)
 
                 st.divider()
                 st.markdown("#### 🛰️ Visor Interactivo de Escorrentía Real (Flechas de Sentido del Agua + Zonas TWI/SPI)")
@@ -1011,6 +1300,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     key="fhr_dl_html",
                     type="primary",
                     width="stretch",
+                    help="Descarga el visor interactivo Folium autocontenido (con flechas de flujo, calles, TWI y SPI) para abrirlo a pantalla completa en cualquier navegador.",
                 )
                 d2.download_button(
                     "🛣️ Calles con Pendiente (GeoJSON)",
@@ -1019,6 +1309,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     mime="application/geo+json",
                     key="fhr_dl_calles_gj",
                     width="stretch",
+                    help="Exporta los tramos viales de OpenStreetMap orientados aguas abajo (z alta → z baja) con su pendiente longitudinal (%) y riesgo vial para QGIS.",
                 )
                 d3.download_button(
                     "💧 Zonas Inundación TWI (GeoJSON)",
@@ -1027,6 +1318,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     mime="application/geo+json",
                     key="fhr_dl_twi_gj",
                     width="stretch",
+                    help="Exporta los polígonos críticos de acumulación/anegamiento (TWI ≥ P90 en zonas planas) con área en hectáreas para QGIS.",
                 )
                 d4.download_button(
                     "⚡ Corredores SPI (GeoJSON)",
@@ -1035,6 +1327,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     mime="application/geo+json",
                     key="fhr_dl_spi_gj",
                     width="stretch",
+                    help="Exporta los polígonos de corredores de alta potencia erosiva y crecientes súbitas (SPI ≥ P93 en laderas empinadas) para QGIS.",
                 )
 
                 st_folium(m_hr, width=None, height=620, returned_objects=[], key=f"fhr_folium_{slug_t}")
@@ -1062,7 +1355,12 @@ def render_hidrorriesgo_y_matriz_maestra(
             "🔗 Cargar catálogo desde URL (Supabase Storage / GeoJSON)",
         ]
 
-        f_sel = st.selectbox("Catálogo de cuencas / unidades (precarga en 1 clic):", options=fuentes_opc, key="fhr_mm_fuente")
+        f_sel = st.selectbox(
+            "Catálogo de cuencas / unidades (precarga en 1 clic):",
+            options=fuentes_opc,
+            key="fhr_mm_fuente",
+            help="Elige la fuente geográfica de tus unidades de análisis: tablas PostGIS en vivo (`public.cuencas`, `public.territorio_unidades`), GeoJSON de Storage o archivo propio.",
+        )
 
         gdf_lote: Optional[gpd.GeoDataFrame] = None
         es_pre_disuelto = False
@@ -1086,11 +1384,17 @@ def render_hidrorriesgo_y_matriz_maestra(
                     "Filtrar `public.cuencas` por columna (opcional):",
                     options=["(Sin filtro)"] + cols_ord_c,
                     key="fhr_pg_c_colf",
+                    help="Permite acotar la descarga desde PostGIS a una subzona (SZH), zona hidrográfica (ZH) o cuenca padre específica.",
                 )
                 val_f_c = "(Todas)"
                 if col_f_c != "(Sin filtro)":
                     vals_c = ["(Todas)"] + fmdb.listar_valores_distintos_columna_postgis("cuencas", col_f_c)
-                    val_f_c = fc2.selectbox(f"Valor de `{col_f_c}`:", options=vals_c, key=f"fhr_pg_c_valf_{col_f_c}")
+                    val_f_c = fc2.selectbox(
+                        f"Valor de `{col_f_c}`:",
+                        options=vals_c,
+                        key=f"fhr_pg_c_valf_{col_f_c}",
+                        help="Selecciona el valor exacto del filtro espacial sobre `public.cuencas`.",
+                    )
                 else:
                     fc2.caption("Cargará las cuencas con su jerarquía completa (NSS3, NSS2, NSS1, SZH, ZH, AH).")
 
@@ -1132,6 +1436,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     index=idx_def_niv,
                     format_func=lambda k: niv_labels.get(k, k),
                     key="fhr_pg_tu_nivel",
+                    help="Escoge el nivel territorial pre-disuelto en Supabase (`depto`, `subregion`, `mpio`, `car`, `comuna_med`, `barrio_med`, `vereda_med`, etc.).",
                 )
                 nivel_etiqueta_sql = str(niv_sel)
                 padres_disp = _listar_padres_por_nivel_postgis(niv_sel)
@@ -1139,6 +1444,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     "Filtrar por unidad padre (opcional):",
                     options=["(Todos)"] + padres_disp,
                     key=f"fhr_pg_tu_padre_{niv_sel}",
+                    help="Filtra las unidades cargadas por su jurisdicción superior (p. ej. subregión, municipio o comuna).",
                 )
                 with st.spinner(f"Cargando polígonos pre-disueltos de nivel `{niv_sel}` desde Supabase PostGIS..."):
                     gdf_lote, err_g = _cargar_territorio_unidades_postgis(niv_sel, pad_sel)
@@ -1187,6 +1493,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 "Sube un archivo `.geojson`, `.json` o `.gpkg` con los polígonos de tus cuencas/unidades:",
                 type=["geojson", "json", "gpkg"],
                 key="fhr_mm_upload",
+                help="Carga una capa vectorial propia con polígonos para evaluar su morfometría fractal y torrencialidad en lote.",
             )
             if up_u is not None:
                 catalogo_etiqueta_sql = up_u.name
@@ -1201,6 +1508,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 value="",
                 placeholder="https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/...",
                 key="fhr_mm_url",
+                help="Pega una URL pública directa a un archivo `.geojson` o `.parquet` geoespacial para procesarlo sin subirlo manualmente.",
             )
             if url_u.strip():
                 catalogo_etiqueta_sql = os.path.basename(url_u.strip())
@@ -1227,6 +1535,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 options=cols_ordenadas if cols_ordenadas else ["index"],
                 index=0,
                 key=f"fhr_mm_col_nom_v3_{hash(src_sig) & 0xFFFF}",
+                help="Define cómo se nombran y agrupan las unidades. Las claves compuestas `cuenca_nss*_unica` combinan Nombre + Código IDEAM para evitar fusionar quebradas homónimas.",
             )
 
             # Nombre de nivel SQL (para `public.matriz_maestra_fractal`)
@@ -1242,6 +1551,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                         f"Filtro rápido por `{col_pad_sug}` (opcional):",
                         options=vals_pad,
                         key=f"fhr_mm_fpad_v3_{hash(src_sig) & 0xFFFF}_{col_pad_sug}",
+                        help="Acota el universo de unidades a una subregión, municipio o subzona hidrográfica antes de armar el lote.",
                     )
                     if val_pad_sel != "(Todas)":
                         gdf_work = gdf_lote[gdf_lote[col_pad_sug].astype(str) == val_pad_sel].copy()
@@ -1278,9 +1588,24 @@ def render_hidrorriesgo_y_matriz_maestra(
                 ["⏭️ Solo pendientes (próximo lote)", "Seleccionar unidades", "Todas las filtradas"],
                 horizontal=True,
                 key="fhr_mm_alcance_v3",
+                help="Solo pendientes: omite lo ya guardado en Supabase. Seleccionar unidades: ideal para recalcular 1 o varias unidades puntuales (p. ej. Antioquia en 1024 px).",
             )
-            res_batch = b3.selectbox("Resolución:", options=[192, 256, 320], index=1, key="fhr_mm_res")
-            pct_batch = b4.slider("Umbral D8 (%):", 90.0, 97.5, 94.5, 0.5, key="fhr_mm_pct")
+            res_batch = b3.selectbox(
+                "Resolución:",
+                options=[192, 256, 320, 512, 768, 1024, 1280],
+                index=1,
+                key="fhr_mm_res",
+                help="256–320 px para lotes grandes; 768–1280 px para departamento/CAR/subregión con Orden 6 de Horton.",
+            )
+            pct_batch = b4.slider(
+                "Umbral D8 (%):",
+                78.0,
+                97.5,
+                94.5,
+                0.5,
+                key="fhr_mm_pct",
+                help="Percentil de acumulación D8 para trazar cauces (solo aplica cuando Umbral cabecera está en Auto). Menor % = red más densa.",
+            )
 
             gdf_sel = gdf_work.iloc[0:0].copy()
             col_nom_run = col_nom if col_nom != "index" else "Unidad_Nombre"
@@ -1299,6 +1624,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                             max_value=min(100, n_pend_sql),
                             value=min(25, n_pend_sql),
                             key=f"fhr_mm_npend_{nivel_etiqueta_sql}_{n_pend_sql}",
+                            help="Cantidad de unidades pendientes que se procesarán en esta corrida. El guardado en Supabase ocurre cada 10 unidades para proteger tu progreso.",
                         )
                     lote_noms = set(pendientes_sql[:n_lote_p])
                     if col_nom == "index":
@@ -1315,6 +1641,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     options=nombres_unicos,
                     default=pendientes_sql[: min(10, len(pendientes_sql))] if pendientes_sql else nombres_unicos[: min(10, len(nombres_unicos))],
                     key=f"fhr_mm_multi_v3_{hash(src_sig) & 0xFFFF}_{col_nom}_{len(nombres_unicos)}",
+                    help="Selecciona manualmente las unidades específicas a calcular o recalcular (sobrescribe en Supabase vía UPSERT sin duplicar filas).",
                 )
                 if col_nom == "index":
                     gdf_sel = gdf_work.iloc[[int(e.split("_")[-1]) - 1 for e in elegidas]].copy()
@@ -1346,23 +1673,46 @@ def render_hidrorriesgo_y_matriz_maestra(
                 else 0
             )
 
-            o1, o2, o3 = st.columns([1.3, 1.4, 1.0])
+            o1, o2, o3, o4 = st.columns([1.15, 1.25, 0.95, 0.90])
             inc_cov_lote = o1.checkbox(
                 "Incluir % Bosque y % Urbano (Cob2026)",
                 value=True,
                 key="fhr_mm_inc_cov",
+                help="Cruza cada unidad con el raster de coberturas Cob2026 para incorporar el componente de impermeabilización (20%) dentro del índice I_TMF.",
             )
             auto_save_sql = o2.checkbox(
-                "💾 Guardar automáticamente en Supabase (`public.matriz_maestra_fractal`)",
+                "💾 Guardar en Supabase (`matriz_maestra_fractal`)",
                 value=True,
                 key="fhr_mm_auto_sql",
                 help="Hace UPSERT automático en la raíz de Supabase cada 10 unidades y al finalizar el lote.",
             )
-            nivel_sql_custom = o3.text_input(
+            _UMBRAL_BATCH_OPC = {
+                "Auto (percentil)": None,
+                "1.0 km² (muy denso)": 1.0,
+                "2.0 km² (Orden 6–7)": 2.0,
+                "3.5 km² (Depto Orden 6)": 3.5,
+                "5.0 km² (Regional)": 5.0,
+                "10.0 km² (Macro)": 10.0,
+            }
+            umb_batch_lbl = o3.selectbox(
+                "Umbral cabecera (km²):",
+                options=list(_UMBRAL_BATCH_OPC.keys()),
+                index=0,
+                key="fhr_mm_umb_km2",
+                help="Para recalcular Antioquia (05) hasta Orden 6 de Horton: Resolución = 1024 y Umbral = 2.0–3.5 km².",
+            )
+            umb_batch_km2 = _UMBRAL_BATCH_OPC[umb_batch_lbl]
+            nivel_sql_custom = o4.text_input(
                 "Etiqueta `nivel_analisis` SQL:",
                 value=nivel_etiqueta_sql,
                 key=f"fhr_mm_niv_sql_{hash(src_sig) & 0xFFFF}_{nivel_etiqueta_sql}",
+                help="Clave de agrupación (`nivel_analisis`) con la que se almacenarán y filtrarán estos registros en `public.matriz_maestra_fractal`.",
             )
+            if int(res_batch) >= 768 and n_unidades_ejec > 5:
+                st.info(
+                    f"⚡ Resolución alta (`{res_batch} px`) recomendada para **1 a 5 unidades macro** "
+                    "(Departamento, CARs o Subregiones). Para lotes grandes (>5 unidades), usa `256–320 px`."
+                )
 
             if st.button(
                 f"🚀 Ejecutar Lote ({n_unidades_ejec} unidades)" + (" y Guardar en Supabase" if auto_save_sql else ""),
@@ -1370,6 +1720,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 disabled=n_unidades_ejec == 0,
                 key="fhr_mm_run_btn",
                 width="stretch",
+                help="Ejecuta el cálculo morfométrico-fractal D8, TWI/SPI e I_TMF sobre el lote seleccionado y realiza UPSERT incremental en Supabase.",
             ):
                 p_dem, p_cov = _resolver_rasters_cloud_o_local(path_dem, path_cov, url_dem, url_cov, necesita_cov=inc_cov_lote)
                 if not p_dem or not os.path.isfile(p_dem):
@@ -1404,6 +1755,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                                 path_cov=p_cov if inc_cov_lote else None,
                                 percentil_drenaje=float(pct_batch),
                                 max_dim=int(res_batch),
+                                umbral_area_km2=umb_batch_km2,
                             )
                             filas_acum.append(fila)
                             geoms_acum.append(row.geometry)
@@ -1487,7 +1839,11 @@ def render_hidrorriesgo_y_matriz_maestra(
                             st.markdown(f"- {e}")
 
                 # Botón manual de respaldo para guardar/actualizar en Supabase
-                if st.button("💾 Guardar / Actualizar este lote en Supabase (`public.matriz_maestra_fractal`)", key="fhr_btn_save_manual_sql"):
+                if st.button(
+                    "💾 Guardar / Actualizar este lote en Supabase (`public.matriz_maestra_fractal`)",
+                    key="fhr_btn_save_manual_sql",
+                    help="Guarda o sobrescribe manualmente las filas del lote actual en `public.matriz_maestra_fractal` (útil si corriste sin auto-guardado).",
+                ):
                     ok_m, msg_m, _ = fmdb.guardar_lote_matriz_maestra_supabase(
                         df_m_res,
                         nivel_analisis=meta_res.get("nivel") or nivel_etiqueta_sql,
@@ -1520,7 +1876,13 @@ def render_hidrorriesgo_y_matriz_maestra(
 
         cs1, cs2 = st.columns([1.45, 1.95], vertical_alignment="center")
         with cs1:
-            if st.button("🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)", key="fhr_btn_ensure_sql", type="primary", width="stretch"):
+            if st.button(
+                "🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)",
+                key="fhr_btn_ensure_sql",
+                type="primary",
+                width="stretch",
+                help="Verifica la tabla `public.matriz_maestra_fractal` y crea/actualiza la vista rápida `public.vw_matriz_maestra_fractal_geom` (Hash Joins con `public.cuencas` + `public.territorio_unidades`) lista para QGIS.",
+            ):
                 ok_t, msg_t = fmdb.asegurar_tabla_matriz_maestra()
                 if ok_t:
                     st.success(f"✅ {msg_t}")
@@ -1567,6 +1929,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 options=nivs_sql,
                 index=idx_def_sql,
                 key="fhr_sql_filt_niv",
+                help="Filtra la auditoría poligonal, el mapa coroplético interactivo, los gráficos y las descargas por una escala territorial específica o todas a la vez.",
             )
 
             # --- DEPURACIÓN OPCIONAL DE NIVELES REDUNDANTES (SIN CÓDIGO IDEAM) ---
@@ -1582,13 +1945,20 @@ def render_hidrorriesgo_y_matriz_maestra(
                     options=nivs_list_sql,
                     default=redundantes_sug,
                     key="fhr_sql_del_nivs",
+                    help="Elige niveles antiguos o duplicados que desees retirar de la tabla SQL (acción permanente en Supabase).",
                 )
                 del_sn = st.checkbox(
                     "Eliminar también filas residuales `Sin nombre` (polígonos sin código/nombre en el catálogo)",
                     value=True,
                     key="fhr_sql_del_sn",
+                    help="Limpia registros huérfanos etiquetados como 'Sin nombre' generados por polígonos sin código en el catálogo original.",
                 )
-                if st.button("🗑️ Eliminar seleccionados de Supabase", key="fhr_btn_del_nivs", disabled=(not nivs_del and not del_sn)):
+                if st.button(
+                    "🗑️ Eliminar seleccionados de Supabase",
+                    key="fhr_btn_del_nivs",
+                    disabled=(not nivs_del and not del_sn),
+                    help="Ejecuta DELETE en `public.matriz_maestra_fractal` únicamente para los niveles seleccionados y/o filas 'Sin nombre'.",
+                ):
                     ok_d, msg_d, _ = fmdb.eliminar_niveles_matriz_supabase(nivs_del, eliminar_sin_nombre=del_sn)
                     if ok_d:
                         st.success(f"✅ {msg_d}")
@@ -1599,10 +1969,118 @@ def render_hidrorriesgo_y_matriz_maestra(
                     else:
                         st.error(msg_d)
 
+            # --- TABLERO DE COMPLETITUD DEL SELECTOR (¿QUÉ UNIDADES FALTAN POR CARGAR?) ---
+            with st.expander("🧭 Auditoría de Completitud del Selector: ¿Qué unidades faltan por cargar en `matriz_maestra_fractal`?", expanded=False):
+                st.caption(
+                    "Compara automáticamente TODOS los niveles de `public.territorio_unidades` y `public.cuencas` "
+                    "contra `public.matriz_maestra_fractal` para detectar qué escalas están completas, cuáles son parciales "
+                    "y exactamente qué unidades específicas faltan por procesar."
+                )
+                cc1, cc2 = st.columns([1.4, 2.0], vertical_alignment="center")
+                with cc1:
+                    if st.button(
+                        "🧭 Auditar Faltantes en Todo el Selector",
+                        key="fhr_btn_audit_selector_all",
+                        type="primary",
+                        width="stretch",
+                        help="Cruza todos los niveles de `public.territorio_unidades` y `public.cuencas` contra `public.matriz_maestra_fractal` para calcular el % de avance real y detectar faltantes.",
+                    ):
+                        with st.spinner("Comparando `public.territorio_unidades` y `public.cuencas` vs `public.matriz_maestra_fractal`..."):
+                            df_comp, err_comp = fmdb.auditar_completitud_selector_supabase()
+                        st.session_state["fhr_selector_comp_cache"] = {"df": df_comp, "err": err_comp}
+                        st.session_state.pop("fhr_selector_missing_cache", None)
+                with cc2:
+                    st.caption("También puedes copiar la consulta SQL directa de auditoría abajo si deseas correrla en Supabase SQL Editor.")
+
+                comp_c = st.session_state.get("fhr_selector_comp_cache")
+                if comp_c:
+                    if comp_c.get("err"):
+                        st.error(f"Error auditando completitud: {comp_c['err']}")
+                    else:
+                        df_comp = comp_c.get("df")
+                        if df_comp is not None and not df_comp.empty:
+                            n_niv_tot = len(df_comp)
+                            n_niv_ok = int((df_comp["Faltantes"] == 0).sum())
+                            n_niv_falt = n_niv_tot - n_niv_ok
+                            tot_falt_u = int(df_comp["Faltantes"].sum())
+
+                            mk1, mk2, mk3, mk4 = st.columns(4)
+                            mk1.metric("Niveles en Selector", f"{n_niv_tot}", help="Total de niveles espaciales evaluados entre `territorio_unidades` y `cuencas`.")
+                            mk2.metric("Niveles 100% Completos", f"{n_niv_ok}", "✅", help="Niveles donde el 100% de las unidades del catálogo ya existen en la matriz SQL.")
+                            mk3.metric("Niveles con Faltantes", f"{n_niv_falt}", "🟡" if n_niv_falt else "✅", help="Niveles con al menos 1 unidad ausente (incluyendo bordes fuera del DEM).")
+                            mk4.metric("Unidades Pendientes", f"{tot_falt_u:,}", help="Suma total de unidades sin registro en `matriz_maestra_fractal` en todo el selector.")
+
+                            st.dataframe(df_comp, width="stretch", hide_index=True)
+
+                            df_con_falt = df_comp[df_comp["Faltantes"] > 0]
+                            if not df_con_falt.empty:
+                                opc_falt = [
+                                    f"{r['Origen']} | {r['Nivel']} ({int(r['Faltantes']):,} faltantes de {int(r['Total_Catalogo']):,})"
+                                    for _, r in df_con_falt.iterrows()
+                                ]
+                                mapa_opc = {
+                                    opc_falt[i]: (str(df_con_falt.iloc[i]["Origen"]), str(df_con_falt.iloc[i]["Nivel"]))
+                                    for i in range(len(opc_falt))
+                                }
+                                mf1, mf2 = st.columns([2.2, 1.1], vertical_alignment="bottom")
+                                sel_falt_lbl = mf1.selectbox(
+                                    "Inspeccionar lista exacta de unidades faltantes en:",
+                                    options=opc_falt,
+                                    key="fhr_sel_falt_nivel",
+                                    help="Selecciona un nivel parcial para ver el listado detallado de las unidades que aún no aparecen en Supabase.",
+                                )
+                                if mf2.button(
+                                    "📋 Ver Unidades Faltantes",
+                                    key="fhr_btn_ver_falt",
+                                    width="stretch",
+                                    help="Consulta en Supabase el nombre, código y padre de cada unidad faltante en el nivel elegido.",
+                                ):
+                                    orig_f, niv_f = mapa_opc[sel_falt_lbl]
+                                    with st.spinner(f"Consultando unidades faltantes en `{orig_f} -> {niv_f}`..."):
+                                        df_miss, err_miss = fmdb.listar_unidades_faltantes_selector_supabase(orig_f, niv_f)
+                                    st.session_state["fhr_selector_missing_cache"] = {
+                                        "lbl": sel_falt_lbl,
+                                        "orig": orig_f,
+                                        "niv": niv_f,
+                                        "df": df_miss,
+                                        "err": err_miss,
+                                    }
+
+                                miss_c = st.session_state.get("fhr_selector_missing_cache")
+                                if miss_c and miss_c.get("lbl") == sel_falt_lbl:
+                                    if miss_c.get("err"):
+                                        st.error(miss_c["err"])
+                                    else:
+                                        df_miss = miss_c.get("df")
+                                        if df_miss is not None and not df_miss.empty:
+                                            st.info(
+                                                f"**{len(df_miss):,} unidades faltantes** en `{miss_c['orig']}` → nivel **`{miss_c['niv']}`**. "
+                                                "Para cargarlas, ve a **📊 Matriz Maestra Multi-Cuenca**, elige este catálogo/nivel y usa **⏭️ Solo pendientes**."
+                                            )
+                                            st.dataframe(df_miss, width="stretch", hide_index=True, height=min(360, 42 + 35 * len(df_miss)))
+                                            st.download_button(
+                                                f"📄 Descargar Faltantes `{miss_c['niv']}` (.csv)",
+                                                data=df_miss.to_csv(index=False).encode("utf-8"),
+                                                file_name=f"Faltantes_Matriz_Fractal_{miss_c['niv']}.csv",
+                                                mime="text/csv",
+                                                key=f"fhr_dl_miss_{miss_c['niv']}",
+                                                help="Exporta a CSV el inventario de unidades faltantes para auditoría o control de calidad del DEM.",
+                                            )
+                                        else:
+                                            st.success("¡0 unidades faltantes en este nivel!")
+
+                with st.popover("📋 Ver SQL directo de auditoría (Supabase SQL Editor)"):
+                    st.code(fmdb.obtener_sql_auditoria_completitud(), language="sql")
+
             # --- AUDITORÍA DE COBERTURA POLIGONAL BAJO DEMANDA (SIN BLOQUEAR LA CARGA) ---
             au1, au2 = st.columns([1.3, 2.1], vertical_alignment="center")
             with au1:
-                if st.button(f"🔍 Auditar Cobertura Poligonal (`{niv_q}`)", key=f"fhr_btn_audit_{niv_q}", width="stretch"):
+                if st.button(
+                    f"🔍 Auditar Cobertura Poligonal (`{niv_q}`)",
+                    key=f"fhr_btn_audit_{niv_q}",
+                    width="stretch",
+                    help="Verifica cuántos registros del nivel filtrado enlazan con su polígono exacto en `public.vw_matriz_maestra_fractal_geom`.",
+                ):
                     with st.spinner(f"Auditando cruce poligonal en `public.vw_matriz_maestra_fractal_geom` para `{niv_q}`..."):
                         diag_v, err_dv = fmdb.diagnosticar_cobertura_vista_gis(nivel_analisis=niv_q)
                     st.session_state["fhr_vista_diag_cache"] = {"niv": niv_q, "diag": diag_v, "err": err_dv}
@@ -1625,8 +2103,8 @@ def render_hidrorriesgo_y_matriz_maestra(
                     fnt_txt = " · ".join(f"**{k}**: `{v:,}`" for k, v in por_fnt.items()) if por_fnt else "Sin fuentes"
 
                     ca1, ca2, ca3 = st.columns([1.0, 1.0, 2.0])
-                    ca1.metric("Polígonos enlazados", f"{n_enl:,} / {n_mat:,}", f"{pct_cob:.1f}% cobertura")
-                    ca2.metric("Sin polígono", f"{max(0, n_mat - n_enl):,}", "Listo QGIS" if n_enl == n_mat else "Revisar")
+                    ca1.metric("Polígonos enlazados", f"{n_enl:,} / {n_mat:,}", f"{pct_cob:.1f}% cobertura", help="Unidades de la matriz SQL que ya tienen geometría poligonal válida en la vista PostGIS para QGIS.")
+                    ca2.metric("Sin polígono", f"{max(0, n_mat - n_enl):,}", "Listo QGIS" if n_enl == n_mat else "Revisar", help="Unidades sin coincidencia geométrica en la vista. Si es >0, actualiza la vista GIS SQL arriba.")
                     with ca3:
                         st.markdown(f"**Origen geométrico en `public.vw_matriz_maestra_fractal_geom`:**  \n{fnt_txt}")
 
@@ -1644,22 +2122,26 @@ def render_hidrorriesgo_y_matriz_maestra(
                 options=list(_TEMATICAS_VISTA_SQL.keys()),
                 format_func=lambda k: _TEMATICAS_VISTA_SQL[k]["label"],
                 key="fhr_sql_map_tema",
+                help="Cambia la variable simbolizada en el mapa coroplético sin volver a consultar Supabase.",
             )
             cat_map_sel = mc2.selectbox(
                 "Filtrar categoría I_TMF:",
                 options=["(Todas)", "Muy Alta / Crítica", "Alta", "Moderada", "Baja"],
                 key="fhr_sql_map_cat",
+                help="Restringe el mapa y la exportación GeoJSON únicamente a las cuencas de una categoría de torrencialidad.",
             )
             fondo_map_sel = mc3.selectbox(
                 "Fondo del mapa:",
                 options=["Mapa Claro (Esri)", "Satelital (Esri)", "OpenStreetMap", "Topográfico (OpenTopoMap)"],
                 key="fhr_sql_map_fondo",
+                help="Define el mapa base inicial del visor coroplético (también intercambiable dentro del visor).",
             )
             lanzar_mapa_sql = mc4.button(
                 "🗺️ Renderizar Mapa Poligonal",
                 type="primary",
                 key=f"fhr_btn_map_view_{niv_q}",
                 width="stretch",
+                help="Consulta los polígonos desde `public.vw_matriz_maestra_fractal_geom` con simplificación web (~55 m) y pinta el mapa temático interactivo.",
             )
 
             map_sig = (niv_q, cat_map_sel)
@@ -1706,6 +2188,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     type="primary",
                     key=f"fhr_dl_coro_html_{slug_m}",
                     width="stretch",
+                    help="Descarga el mapa temático interactivo en HTML independiente para presentarlo o explorarlo sin conexión a Streamlit.",
                 )
                 dm2.caption(
                     "Usa **`[ ⛶ ]`** (arriba a la izquierda del mapa) para Pantalla Completa o pasa el cursor sobre "
@@ -1716,7 +2199,12 @@ def render_hidrorriesgo_y_matriz_maestra(
             # Descarga de GeoJSON Full-Resolution para QGIS
             vq1, vq2 = st.columns([1.3, 2.0], vertical_alignment="center")
             with vq1:
-                if st.button("📦 Preparar GeoJSON Full-Res para QGIS", key=f"fhr_btn_gj_view_{niv_q}", width="stretch"):
+                if st.button(
+                    "📦 Preparar GeoJSON Full-Res para QGIS",
+                    key=f"fhr_btn_gj_view_{niv_q}",
+                    width="stretch",
+                    help="Consulta la vista SQL sin simplificación topológica (geometría original 100%) para generar un archivo GeoJSON listo para cartografía oficial en QGIS.",
+                ):
                     with st.spinner("Exportando geometrías completas (sin simplificar) desde `public.vw_matriz_maestra_fractal_geom`..."):
                         gj_txt, n_poly, err_v = fmdb.exportar_geojson_vista_gis(
                             nivel_analisis=niv_q,
@@ -1743,6 +2231,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                         type="primary",
                         key=f"fhr_dl_gj_view_{slug_v}",
                         width="stretch",
+                        help="Guarda el GeoJSON poligonal Full-Res en EPSG:4326 con todas las métricas morfométricas y de torrencialidad para abrir directamente en QGIS.",
                     )
                 else:
                     st.caption(

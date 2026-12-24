@@ -1210,6 +1210,404 @@ def listar_valores_distintos_columna_postgis(tabla: str, col: str, limit: int = 
         return []
 
 
+# ==============================================================================
+# 4. AUDITORÍA DE COMPLETITUD DEL SELECTOR (¿QUÉ UNIDADES FALTAN POR CARGAR?)
+# ==============================================================================
+def obtener_sql_auditoria_completitud() -> str:
+    """
+    Devuelve una consulta SQL lista para ejecutar en Supabase SQL Editor que compara
+    todos los niveles de `public.territorio_unidades` contra `public.matriz_maestra_fractal`
+    y muestra exactamente cuántas unidades faltan en cada nivel.
+    """
+    return f"""-- Auditoría de completitud: Selector Aleph (`territorio_unidades`) vs `matriz_maestra_fractal`
+WITH cat_tu AS (
+    SELECT
+        t.nivel,
+        t.codigo,
+        t.nombre,
+        t.padre,
+        t.area_km2,
+        CASE
+            WHEN TRIM(COALESCE(t.nombre, '')) <> ''
+             AND TRIM(COALESCE(t.codigo, '')) <> ''
+             AND UPPER(TRIM(t.nombre)) <> UPPER(TRIM(t.codigo))
+             AND POSITION(TRIM(t.codigo) IN TRIM(t.nombre)) = 0
+                THEN TRIM(t.nombre) || ' (' || TRIM(t.codigo) || ')'
+            ELSE COALESCE(NULLIF(TRIM(t.nombre), ''), NULLIF(TRIM(t.codigo), ''), 'Sin nombre')
+        END AS etiqueta
+    FROM public.territorio_unidades t
+    WHERE t.geom_web IS NOT NULL
+),
+mat AS (
+    SELECT
+        LOWER(TRIM(nivel_analisis)) AS niv_low,
+        LOWER(TRIM(unidad_analisis)) AS u_low,
+        LOWER(
+            COALESCE(
+                NULLIF(TRIM((REGEXP_MATCH(unidad_analisis, '\\(([^()]+)\\)\\s*$'))[1]), ''),
+                TRIM(unidad_analisis)
+            )
+        ) AS cod_low
+    FROM public.{TABLA_MATRIZ_MAESTRA}
+),
+eval_tu AS (
+    SELECT
+        c.nivel,
+        c.etiqueta,
+        c.codigo,
+        c.padre,
+        c.area_km2,
+        EXISTS (
+            SELECT 1
+            FROM mat m
+            WHERE (
+                m.niv_low = LOWER(TRIM(c.nivel))
+                OR (LOWER(TRIM(c.nivel)) = 'nss3' AND m.niv_low = 'cuenca_nss3_unica')
+                OR (LOWER(TRIM(c.nivel)) = 'nss2' AND m.niv_low = 'cuenca_nss2_unica')
+                OR (LOWER(TRIM(c.nivel)) = 'nss1' AND m.niv_low = 'cuenca_nss1_unica')
+                OR (LOWER(TRIM(c.nivel)) = 'szh' AND m.niv_low = 'nom_szh')
+                OR (LOWER(TRIM(c.nivel)) = 'zh' AND m.niv_low = 'nomzh')
+                OR (LOWER(TRIM(c.nivel)) = 'ah' AND m.niv_low = 'nomah')
+            )
+            AND (
+                m.u_low = LOWER(c.etiqueta)
+                OR m.u_low = LOWER(TRIM(c.nombre))
+                OR m.u_low = LOWER(TRIM(c.codigo))
+                OR (TRIM(COALESCE(c.codigo, '')) <> '' AND m.cod_low = LOWER(TRIM(c.codigo)))
+            )
+        ) AS esta_cargada
+    FROM cat_tu c
+)
+SELECT
+    nivel,
+    COUNT(*) AS total_selector,
+    COUNT(*) FILTER (WHERE esta_cargada) AS cargadas_matriz,
+    COUNT(*) FILTER (WHERE NOT esta_cargada) AS faltantes,
+    ROUND(100.0 * COUNT(*) FILTER (WHERE esta_cargada) / NULLIF(COUNT(*), 0), 1) AS avance_pct
+FROM eval_tu
+GROUP BY nivel
+ORDER BY faltantes DESC, nivel;
+"""
+
+
+_ALIAS_NIVEL_TU: Dict[str, Tuple[str, ...]] = {
+    "nss3": ("nss3", "cuenca_nss3_unica"),
+    "nss2": ("nss2", "cuenca_nss2_unica"),
+    "nss1": ("nss1", "cuenca_nss1_unica"),
+    "szh": ("szh", "nom_szh"),
+    "zh": ("zh", "nomzh"),
+    "ah": ("ah", "nomah"),
+}
+
+
+def _cargar_indice_matriz_por_nivel(conn: Any) -> Dict[str, Tuple[Set[str], Set[str]]]:
+    """
+    Lee en una sola pasada ligera `(nivel_analisis, unidad_analisis)` de `public.matriz_maestra_fractal`
+    y construye un diccionario `niv_low -> (set_u_low, set_cod_low)` para cruce en memoria O(1).
+    """
+    import re
+    from sqlalchemy import text
+
+    ex = conn.execute(
+        text("SELECT to_regclass(:t) IS NOT NULL"),
+        {"t": f"public.{TABLA_MATRIZ_MAESTRA}"},
+    ).scalar()
+    if not ex:
+        return {}
+
+    rows = conn.execute(
+        text(f"SELECT nivel_analisis, unidad_analisis FROM public.{TABLA_MATRIZ_MAESTRA}")
+    ).fetchall()
+
+    pat_par = re.compile(r"\(([^()]+)\)\s*$")
+    idx: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    for niv, uni in rows:
+        nl = str(niv or "").strip().lower()
+        ul = str(uni or "").strip().lower()
+        if not nl or not ul:
+            continue
+        m = pat_par.search(ul)
+        cl = m.group(1).strip().lower() if m else ul
+        if nl not in idx:
+            idx[nl] = (set(), set())
+        idx[nl][0].add(ul)
+        idx[nl][1].add(cl)
+    return idx
+
+
+def _unidad_esta_en_matriz(
+    idx_mat: Dict[str, Tuple[Set[str], Set[str]]],
+    niveles_equiv: Iterable[str],
+    etiqueta: str,
+    nombre: str = "",
+    codigo: str = "",
+) -> bool:
+    etq_l = str(etiqueta or "").strip().lower()
+    nom_l = str(nombre or "").strip().lower()
+    cod_l = str(codigo or "").strip().lower()
+    for nv in niveles_equiv:
+        par = idx_mat.get(str(nv).strip().lower())
+        if not par:
+            continue
+        u_set, c_set = par
+        if etq_l and etq_l in u_set:
+            return True
+        if nom_l and nom_l in u_set:
+            return True
+        if cod_l and (cod_l in u_set or cod_l in c_set):
+            return True
+    return False
+
+
+def auditar_completitud_selector_supabase() -> Tuple[pd.DataFrame, Optional[str]]:
+    """
+    Compara TODOS los niveles disponibles en el selector (`public.territorio_unidades` y
+    `public.cuencas`) contra `public.matriz_maestra_fractal` y devuelve un tablero consolidado
+    con Total, Cargadas, Faltantes, Avance (%) y Estado.
+    """
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        engine = get_engine()
+        filas: List[Dict[str, Any]] = []
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '25s'"))
+            idx_mat = _cargar_indice_matriz_por_nivel(conn)
+
+            # 1. Todos los niveles de `public.territorio_unidades`
+            tu_ok = bool(conn.execute(text("SELECT to_regclass('public.territorio_unidades') IS NOT NULL")).scalar())
+            if tu_ok:
+                rows_tu = conn.execute(
+                    text(
+                        "SELECT nivel, codigo, nombre "
+                        "FROM public.territorio_unidades "
+                        "WHERE geom_web IS NOT NULL"
+                    )
+                ).fetchall()
+                por_niv: Dict[str, List[Tuple[str, str, str]]] = {}
+                for niv, cod, nom in rows_tu:
+                    nv = str(niv or "").strip()
+                    cd = str(cod or "").strip()
+                    nm = str(nom or "").strip()
+                    if nm and cd and nm.upper() != cd.upper() and cd not in nm:
+                        etq = f"{nm} ({cd})"
+                    else:
+                        etq = nm or cd or "Sin nombre"
+                    por_niv.setdefault(nv, []).append((etq, nm, cd))
+
+                for nv, items in sorted(por_niv.items()):
+                    niv_eq = _ALIAS_NIVEL_TU.get(nv.lower(), (nv.lower(),))
+                    tot = len(items)
+                    ok_cnt = sum(
+                        1 for etq, nm, cd in items
+                        if _unidad_esta_en_matriz(idx_mat, niv_eq, etq, nm, cd)
+                    )
+                    falt = max(0, tot - ok_cnt)
+                    pct = round(100.0 * ok_cnt / float(max(1, tot)), 1)
+                    est = "✅ Completo" if falt == 0 else ("⚪ Sin cargar" if ok_cnt == 0 else "🟡 Parcial")
+                    filas.append({
+                        "Origen": "public.territorio_unidades",
+                        "Nivel": nv,
+                        "Total_Catalogo": tot,
+                        "Cargadas_Matriz": ok_cnt,
+                        "Faltantes": falt,
+                        "Avance_pct": pct,
+                        "Estado": est,
+                    })
+
+            # 2. Niveles hidrográficos canónicos de `public.cuencas`
+            info_c = _detectar_info_cuencas_en_conn(conn)
+            if info_c["existe"]:
+                cols_c = info_c["cols"]
+                gcol = info_c["geom_col"]
+                defs_cuencas = [
+                    ("cuenca_nss3_unica", "nom_nss3", "nss3", ("cuenca_nss3_unica", "nss3")),
+                    ("cuenca_nss2_unica", "nom_nss2", "nss2", ("cuenca_nss2_unica", "nss2")),
+                    ("cuenca_nss1_unica", "nom_nss1", "nss1", ("cuenca_nss1_unica", "nss1")),
+                    ("nom_szh", "nom_szh", None, ("nom_szh", "szh")),
+                    ("nomzh", "nomzh", None, ("nomzh", "zh")),
+                    ("nomah", "nomah", None, ("nomah", "ah")),
+                ]
+                for niv_lbl, c_nom, c_cod, niv_eq in defs_cuencas:
+                    if c_nom not in cols_c:
+                        continue
+                    if c_cod and c_cod in cols_c:
+                        rows_c = conn.execute(
+                            text(
+                                f'SELECT DISTINCT TRIM(COALESCE("{c_nom}"::text, \'\')), '
+                                f'TRIM(COALESCE("{c_cod}"::text, \'\')) '
+                                f'FROM public.cuencas WHERE "{gcol}" IS NOT NULL '
+                                f'AND TRIM(COALESCE("{c_cod}"::text, \'\')) <> \'\''
+                            )
+                        ).fetchall()
+                        # Agrupar por código único (misma clave que `_enriquecer_claves_unicas_cuencas`)
+                        unicos_c: Dict[str, Tuple[str, str, str]] = {}
+                        for nm, cd in rows_c:
+                            if not cd:
+                                continue
+                            etq = f"{nm} ({cd})" if (nm and cd not in nm) else (nm or cd)
+                            if cd not in unicos_c:
+                                unicos_c[cd] = (etq, nm, cd)
+                        items_c = list(unicos_c.values())
+                    else:
+                        rows_c = conn.execute(
+                            text(
+                                f'SELECT DISTINCT TRIM(COALESCE("{c_nom}"::text, \'\')) '
+                                f'FROM public.cuencas WHERE "{gcol}" IS NOT NULL '
+                                f'AND TRIM(COALESCE("{c_nom}"::text, \'\')) <> \'\''
+                            )
+                        ).fetchall()
+                        items_c = [(str(r[0]), str(r[0]), "") for r in rows_c if r[0]]
+
+                    tot = len(items_c)
+                    if tot == 0:
+                        continue
+                    ok_cnt = sum(
+                        1 for etq, nm, cd in items_c
+                        if _unidad_esta_en_matriz(idx_mat, niv_eq, etq, nm, cd)
+                    )
+                    falt = max(0, tot - ok_cnt)
+                    pct = round(100.0 * ok_cnt / float(max(1, tot)), 1)
+                    est = "✅ Completo" if falt == 0 else ("⚪ Sin cargar" if ok_cnt == 0 else "🟡 Parcial")
+                    filas.append({
+                        "Origen": "public.cuencas",
+                        "Nivel": niv_lbl,
+                        "Total_Catalogo": tot,
+                        "Cargadas_Matriz": ok_cnt,
+                        "Faltantes": falt,
+                        "Avance_pct": pct,
+                        "Estado": est,
+                    })
+
+        if not filas:
+            return pd.DataFrame(), None
+
+        df_out = pd.DataFrame(filas).sort_values(
+            by=["Faltantes", "Origen", "Nivel"],
+            ascending=[False, True, True],
+        ).reset_index(drop=True)
+        return df_out, None
+    except Exception as exc:
+        return pd.DataFrame(), str(exc)
+
+
+def listar_unidades_faltantes_selector_supabase(
+    origen: str,
+    nivel: str,
+    limit: int = 2000,
+) -> Tuple[pd.DataFrame, Optional[str]]:
+    """
+    Devuelve la lista exacta de unidades que aún faltan por cargar en `public.matriz_maestra_fractal`
+    para el `(origen, nivel)` seleccionado (`public.territorio_unidades` o `public.cuencas`).
+    """
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        engine = get_engine()
+        faltantes: List[Dict[str, Any]] = []
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '25s'"))
+            idx_mat = _cargar_indice_matriz_por_nivel(conn)
+
+            if origen == "public.territorio_unidades":
+                niv_eq = _ALIAS_NIVEL_TU.get(nivel.lower(), (nivel.lower(),))
+                rows = conn.execute(
+                    text(
+                        "SELECT codigo, nombre, padre, area_km2 "
+                        "FROM public.territorio_unidades "
+                        "WHERE nivel = :niv AND geom_web IS NOT NULL "
+                        "ORDER BY nombre, codigo"
+                    ),
+                    {"niv": str(nivel)},
+                ).fetchall()
+                for cod, nom, pad, area in rows:
+                    cd = str(cod or "").strip()
+                    nm = str(nom or "").strip()
+                    etq = f"{nm} ({cd})" if (nm and cd and nm.upper() != cd.upper() and cd not in nm) else (nm or cd or "Sin nombre")
+                    if not _unidad_esta_en_matriz(idx_mat, niv_eq, etq, nm, cd):
+                        faltantes.append({
+                            "Unidad_Faltante": etq,
+                            "Codigo": cd,
+                            "Padre": str(pad or ""),
+                            "Area_km2": round(float(area), 2) if area is not None else None,
+                        })
+                        if len(faltantes) >= int(limit):
+                            break
+
+            elif origen == "public.cuencas":
+                info_c = _detectar_info_cuencas_en_conn(conn)
+                if not info_c["existe"]:
+                    return pd.DataFrame(), "No se encontró `public.cuencas`."
+                cols_c = info_c["cols"]
+                gcol = info_c["geom_col"]
+                mapa_c = {
+                    "cuenca_nss3_unica": ("nom_nss3", "nss3", "nom_szh", ("cuenca_nss3_unica", "nss3")),
+                    "cuenca_nss2_unica": ("nom_nss2", "nss2", "nom_szh", ("cuenca_nss2_unica", "nss2")),
+                    "cuenca_nss1_unica": ("nom_nss1", "nss1", "nom_szh", ("cuenca_nss1_unica", "nss1")),
+                    "nom_szh": ("nom_szh", None, "nomzh", ("nom_szh", "szh")),
+                    "nomzh": ("nomzh", None, "nomah", ("nomzh", "zh")),
+                    "nomah": ("nomah", None, None, ("nomah", "ah")),
+                }
+                spec_c = mapa_c.get(nivel)
+                if not spec_c or spec_c[0] not in cols_c:
+                    return pd.DataFrame(), f"Nivel `{nivel}` no disponible en `public.cuencas`."
+                c_nom, c_cod, c_pad, niv_eq = spec_c
+                pad_sel = f'MAX(TRIM(COALESCE("{c_pad}"::text, \'\')))' if (c_pad and c_pad in cols_c) else "''::text"
+
+                if c_cod and c_cod in cols_c:
+                    rows = conn.execute(
+                        text(
+                            f'SELECT TRIM(COALESCE("{c_cod}"::text, \'\')) AS cd, '
+                            f'MAX(TRIM(COALESCE("{c_nom}"::text, \'\'))) AS nm, '
+                            f'{pad_sel} AS pad '
+                            f'FROM public.cuencas WHERE "{gcol}" IS NOT NULL '
+                            f'AND TRIM(COALESCE("{c_cod}"::text, \'\')) <> \'\' '
+                            f'GROUP BY TRIM(COALESCE("{c_cod}"::text, \'\')) '
+                            f'ORDER BY nm, cd'
+                        )
+                    ).fetchall()
+                    for cd, nm, pad in rows:
+                        etq = f"{nm} ({cd})" if (nm and cd not in nm) else (nm or cd)
+                        if not _unidad_esta_en_matriz(idx_mat, niv_eq, etq, nm, cd):
+                            faltantes.append({
+                                "Unidad_Faltante": etq,
+                                "Codigo": cd,
+                                "Padre": str(pad or ""),
+                                "Area_km2": None,
+                            })
+                            if len(faltantes) >= int(limit):
+                                break
+                else:
+                    rows = conn.execute(
+                        text(
+                            f'SELECT TRIM(COALESCE("{c_nom}"::text, \'\')) AS nm, '
+                            f'{pad_sel} AS pad '
+                            f'FROM public.cuencas WHERE "{gcol}" IS NOT NULL '
+                            f'AND TRIM(COALESCE("{c_nom}"::text, \'\')) <> \'\' '
+                            f'GROUP BY TRIM(COALESCE("{c_nom}"::text, \'\')) '
+                            f'ORDER BY nm'
+                        )
+                    ).fetchall()
+                    for nm, pad in rows:
+                        if not _unidad_esta_en_matriz(idx_mat, niv_eq, nm, nm, ""):
+                            faltantes.append({
+                                "Unidad_Faltante": nm,
+                                "Codigo": "",
+                                "Padre": str(pad or ""),
+                                "Area_km2": None,
+                            })
+                            if len(faltantes) >= int(limit):
+                                break
+
+        return pd.DataFrame(faltantes), None
+    except Exception as exc:
+        return pd.DataFrame(), str(exc)
+
+
 if __name__ == "__main__":
     print("Ejecutando autodiagnóstico de fractal_matriz_db.py (Fase 6C)...")
     ddl = obtener_ddl_matriz_maestra_sql("extensions")
@@ -1227,4 +1625,11 @@ if __name__ == "__main__":
     assert "LATERAL" not in ddl_v_tu and "ROW_NUMBER()" not in ddl_v_tu and "public.territorio_unidades" in ddl_v_tu
     ddl_v = ddl_v_dual
     print(f"  [DDL Vista GIS] OK ({len(ddl_v):,} chars)")
+    sql_comp = obtener_sql_auditoria_completitud()
+    assert "FROM public.territorio_unidades t" in sql_comp and "esta_cargada" in sql_comp
+    idx_test = {"depto": ({"antioquia (05)"}, {"05"}), "cuenca_nss3_unica": ({"q. la presidenta (2701-01-08-00)"}, {"2701-01-08-00"})}
+    assert _unidad_esta_en_matriz(idx_test, ("depto",), "Antioquia (05)", "Antioquia", "05") is True
+    assert _unidad_esta_en_matriz(idx_test, _ALIAS_NIVEL_TU["nss3"], "Q. La Presidenta (2701-01-08-00)", "Q. La Presidenta", "2701-01-08-00") is True
+    assert _unidad_esta_en_matriz(idx_test, ("mpio",), "Guarne (05318)", "Guarne", "05318") is False
+    print(f"  [Auditoría Completitud] OK (SQL={len(sql_comp):,} chars, matcher unit tests OK)")
     print("Autodiagnóstico Fase 6C completado con éxito.")

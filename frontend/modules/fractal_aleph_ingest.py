@@ -125,6 +125,86 @@ def localizar_rasters_sihcli(
 
 
 # ==============================================================================
+# 1B. REMUESTREO BILINEAL AUTOMÁTICO PARA MICROCUENCAS PEQUEÑAS (12–63 PX NATIVOS)
+# ==============================================================================
+def remuestrear_dem_microcuenca(
+    dem_arr: np.ndarray,
+    valid_mask: np.ndarray,
+    pixel_size_m: float = 30.0,
+    min_valid_nativos: int = 12,
+    umbral_activacion_px: int = 64,
+    objetivo_valid_px: int = 320,
+    min_lado_objetivo: int = 24,
+    max_factor: int = 6,
+) -> Dict[str, Any]:
+    """
+    Rescata microcuencas pequeñas dentro del DEM (p. ej. 12 a 63 píxeles nativos)
+    aplicando interpolación bilineal enmascarada normalizada antes del cálculo D8.
+
+    Garantías físicas:
+      - Cero contaminación por NoData exterior (interpolación normalizada zoom(z*m)/zoom(m)).
+      - Preserva cotas exactas (z_min, z_max, relieve) y pendiente local (dz/dx), ya que
+        `pixel_size_m` se divide por el mismo factor de escala.
+      - Si `n_valid >= umbral_activacion_px` (64), devuelve el array intacto (factor = 1).
+    """
+    h, w = dem_arr.shape
+    mask = np.asarray(valid_mask, dtype=bool) & np.isfinite(dem_arr)
+    n_valid = int(np.count_nonzero(mask))
+    px_m = max(0.1, float(pixel_size_m))
+
+    if n_valid >= umbral_activacion_px or n_valid < min_valid_nativos:
+        return {
+            "dem_arr": dem_arr,
+            "valid_mask": mask,
+            "pixel_size_m": px_m,
+            "remuestreado": False,
+            "factor_remuestreo": 1,
+            "n_valid_nativos": n_valid,
+            "n_valid_final": n_valid,
+            "area_nativa_km2": round((n_valid * (px_m ** 2)) / 1e6, 4),
+        }
+
+    # Calcular factor entero mínimo que garantice >= objetivo_valid_px y lado >= min_lado_objetivo
+    f_area = math.sqrt(float(objetivo_valid_px) / float(max(1, n_valid)))
+    f_lado = float(min_lado_objetivo) / float(max(1, min(h, w)))
+    factor = int(min(max_factor, max(2, math.ceil(max(f_area, f_lado)))))
+
+    z_f = np.where(mask, dem_arr.astype(np.float64), 0.0)
+    m_f = mask.astype(np.float64)
+
+    # Interpolación bilineal normalizada (order=1) sin mezcla con el exterior NoData
+    num = ndimage.zoom(z_f, zoom=factor, order=1, mode="nearest")
+    den = ndimage.zoom(m_f, zoom=factor, order=1, mode="nearest")
+    mask_up = den >= 0.5
+    if int(np.count_nonzero(mask_up)) < 64:
+        # Fallback suave si la microcuenca es muy alargada/estrecha
+        mask_up = den >= 0.35
+
+    z_vals_nat = dem_arr[mask].astype(np.float64)
+    z_min_nat = float(np.nanmin(z_vals_nat))
+    z_max_nat = float(np.nanmax(z_vals_nat))
+    z_med_nat = float(np.nanmedian(z_vals_nat))
+
+    dem_up = np.where(mask_up & (den > 1e-6), num / np.maximum(den, 1e-6), np.nan)
+    # Acotar estrictamente al rango físico nativo [z_min_nat, z_max_nat]
+    dem_up = np.where(mask_up, np.clip(dem_up, z_min_nat, z_max_nat), z_med_nat)
+
+    px_up = px_m / float(factor)
+    n_valid_up = int(np.count_nonzero(mask_up))
+
+    return {
+        "dem_arr": dem_up.astype(np.float64),
+        "valid_mask": mask_up.astype(bool),
+        "pixel_size_m": px_up,
+        "remuestreado": True,
+        "factor_remuestreo": factor,
+        "n_valid_nativos": n_valid,
+        "n_valid_final": n_valid_up,
+        "area_nativa_km2": round((n_valid * (px_m ** 2)) / 1e6, 4),
+    }
+
+
+# ==============================================================================
 # 2. EXTRACCIÓN HIDROLÓGICA D8 (PRIORITY-FLOOD) Y RELIEVE DESDE ARRAYS DEM
 # ==============================================================================
 def _suavizar_dem_con_mascara(
@@ -149,15 +229,15 @@ def _suavizar_dem_con_mascara(
 
 def _rellenar_depresiones_dem(dem_clean: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
     """
-    Algoritmo Priority-Flood exacto con gradiente epsilon (Barnes, Lehman & Mulla 2014).
-    Garantiza CERO depresiones internas y drenaje continuo 8-conectado hacia el borde/salida
-    de la cuenca incluso sobre zonas planas, terrazas o DEMs cuantizados en enteros (SRTM/ALOS).
+    Algoritmo Priority-Flood exacto con gradiente epsilon (Barnes, Lehman & Mulla 2014),
+    optimizado con índices planos 1D para soportar grillas departamentales de 768–1280 px
+    en pocos segundos con consumo mínimo de RAM.
     """
     h, w = dem_clean.shape
     mask = valid_mask & np.isfinite(dem_clean)
-    filled = np.full((h, w), np.nan, dtype=np.float64)
+    n = h * w
     if not np.any(mask):
-        return filled
+        return np.full((h, w), np.nan, dtype=np.float64)
 
     borde = mask & (~morphology.binary_erosion(mask))
     borde[0, :] |= mask[0, :]
@@ -165,37 +245,151 @@ def _rellenar_depresiones_dem(dem_clean: np.ndarray, valid_mask: np.ndarray) -> 
     borde[:, 0] |= mask[:, 0]
     borde[:, -1] |= mask[:, -1]
 
-    closed = np.zeros((h, w), dtype=bool)
-    heap: List[Tuple[float, int, int]] = []
+    mask_f = mask.ravel().tolist()
+    dem_f = dem_clean.astype(np.float64).ravel().tolist()
+    filled_l = [0.0] * n
+    closed = [False] * n
+    heap: List[Tuple[float, int]] = []
 
-    ys, xs = np.nonzero(borde)
-    for y, x in zip(ys.tolist(), xs.tolist()):
-        z = float(dem_clean[y, x])
-        filled[y, x] = z
-        closed[y, x] = True
-        heapq.heappush(heap, (z, y, x))
+    borde_idx = np.flatnonzero(borde.ravel()).tolist()
+    heappush = heapq.heappush
+    heappop = heapq.heappop
+
+    for idx in borde_idx:
+        z = dem_f[idx]
+        filled_l[idx] = z
+        closed[idx] = True
+        heappush(heap, (z, idx))
 
     eps = 1e-4
-    nb_offsets = (
-        (-1, 0), (1, 0), (0, -1), (0, 1),
-        (-1, -1), (-1, 1), (1, -1), (1, 1),
-    )
-    heappop = heapq.heappop
-    heappush = heapq.heappush
+    w_m1 = w - 1
+    h_m1 = h - 1
+    offsets = (-w, w, -1, 1, -w - 1, -w + 1, w - 1, w + 1)
 
     while heap:
-        z_cur, y, x = heappop(heap)
-        for dy, dx in nb_offsets:
-            ny = y + dy
-            nx = x + dx
-            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not closed[ny, nx]:
-                closed[ny, nx] = True
-                z_nb = float(dem_clean[ny, nx])
-                z_new = z_nb if z_nb > z_cur + eps else (z_cur + eps)
-                filled[ny, nx] = z_new
-                heappush(heap, (z_new, ny, nx))
+        z_cur, idx = heappop(heap)
+        y = idx // w
+        x = idx - y * w
+        if 0 < y < h_m1 and 0 < x < w_m1:
+            for off in offsets:
+                nidx = idx + off
+                if not closed[nidx] and mask_f[nidx]:
+                    closed[nidx] = True
+                    z_nb = dem_f[nidx]
+                    z_new = z_nb if z_nb > z_cur + eps else (z_cur + eps)
+                    filled_l[nidx] = z_new
+                    heappush(heap, (z_new, nidx))
+        else:
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if 0 <= ny < h:
+                    row_off = ny * w
+                    for dx in (-1, 0, 1):
+                        if dy == 0 and dx == 0:
+                            continue
+                        nx = x + dx
+                        if 0 <= nx < w:
+                            nidx = row_off + nx
+                            if not closed[nidx] and mask_f[nidx]:
+                                closed[nidx] = True
+                                z_nb = dem_f[nidx]
+                                z_new = z_nb if z_nb > z_cur + eps else (z_cur + eps)
+                                filled_l[nidx] = z_new
+                                heappush(heap, (z_new, nidx))
 
-    return filled
+    arr_out = np.array(filled_l, dtype=np.float64)
+    arr_out[~mask.ravel()] = np.nan
+    return arr_out.reshape(h, w)
+
+
+def calcular_horton_strahler_d8_exacto(
+    stream_mask: np.ndarray,
+    recv_idx: np.ndarray,
+    dem_fill: np.ndarray,
+    pixel_size_m: float,
+) -> Dict[str, Any]:
+    """
+    Calcula la jerarquía exacta de Horton-Strahler (1945/1957) directamente sobre el grafo
+    dirigido D8 (`stream_mask` + `recv_idx`), sin colapso por rasterización PNG:
+      - Orden Strahler exacto por celda (`order_grid`), Orden máximo W.
+      - Conteo exacto de corrientes (streams) N_w para w = 1..W.
+      - Relación de Bifurcación Rb de Horton (media geométrica de N_w / N_{w+1}).
+      - Longitud total real de la red D8 en km (1.0 en ortogonales, sqrt(2) en diagonales).
+    """
+    h, w = stream_mask.shape
+    st_flat = stream_mask.ravel()
+    recv_flat = recv_idx.ravel()
+    st_nodes = np.flatnonzero(st_flat)
+    if len(st_nodes) < 3:
+        return {
+            "orden_strahler_max": 0,
+            "conteo_ordenes_strahler": {},
+            "n_cauces_orden1": 0,
+            "relacion_bifurcacion_rb": None,
+            "longitud_red_d8_km": 0.0,
+            "order_grid": np.zeros((h, w), dtype=np.uint8),
+        }
+
+    z_flat = dem_fill.ravel()
+    orden_nodes = st_nodes[np.argsort(z_flat[st_nodes])[::-1]].tolist()
+    recv_l = recv_flat.tolist()
+    st_l = st_flat.tolist()
+    n_tot = h * w
+    max_in_l = [0] * n_tot
+    cnt_max_l = [0] * n_tot
+    ord_l = [0] * n_tot
+
+    diag_dist = math.sqrt(2.0)
+    total_len_px = 0.0
+
+    for u in orden_nodes:
+        m_o = max_in_l[u]
+        if m_o == 0:
+            o_u = 1
+        elif cnt_max_l[u] >= 2:
+            o_u = m_o + 1
+        else:
+            o_u = m_o
+        ord_l[u] = o_u
+
+        r = recv_l[u]
+        if r >= 0:
+            diff = abs(r - u)
+            total_len_px += 1.0 if (diff == 1 or diff == w) else diag_dist
+            if st_l[r]:
+                mr = max_in_l[r]
+                if o_u > mr:
+                    max_in_l[r] = o_u
+                    cnt_max_l[r] = 1
+                elif o_u == mr:
+                    cnt_max_l[r] += 1
+
+    conteo: Dict[int, int] = {}
+    orden_max = 0
+    for u in orden_nodes:
+        o_u = ord_l[u]
+        if o_u > orden_max:
+            orden_max = o_u
+        r = recv_l[u]
+        if r < 0 or (not st_l[r]) or (ord_l[r] != o_u):
+            conteo[o_u] = conteo.get(o_u, 0) + 1
+
+    ratios = [
+        conteo[k] / float(conteo[k + 1])
+        for k in range(1, orden_max)
+        if conteo.get(k, 0) > 0 and conteo.get(k + 1, 0) > 0
+    ]
+    rb = round(float(np.exp(np.mean(np.log(ratios)))), 3) if ratios else None
+    ord_grid = np.array(ord_l, dtype=np.uint8).reshape(h, w)
+
+    return {
+        "orden_strahler_max": int(orden_max),
+        "conteo_ordenes_strahler": {int(k): int(v) for k, v in sorted(conteo.items())},
+        "n_cauces_orden1": int(conteo.get(1, 0)),
+        "relacion_bifurcacion_rb": rb,
+        "longitud_red_d8_km": round(total_len_px * float(pixel_size_m) / 1000.0, 3),
+        "order_grid": ord_grid,
+    }
 
 
 def calcular_red_drenaje_d8_desde_dem(
@@ -203,25 +397,49 @@ def calcular_red_drenaje_d8_desde_dem(
     valid_mask: np.ndarray,
     pixel_size_m: float = 30.0,
     percentil_umbral: float = 95.0,
+    umbral_area_km2: Optional[float] = None,
+    dem_fill_precalc: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
-    Calcula dirección de flujo D8 (8-conectada) y acumulación de flujo aguas arriba
-    sobre un DEM recortado (<= 512×512 px) con Priority-Flood exacto.
+    Calcula dirección de flujo D8 (8-conectada), acumulación aguas arriba y jerarquía
+    topológica exacta de Horton-Strahler sobre un DEM recortado (hasta 1280×1280 px).
+    Soporta umbral relativo (`percentil_umbral` ∈ [75, 99]) o físico directo (`umbral_area_km2`).
     """
     h, w = dem_arr.shape
     mask = valid_mask & np.isfinite(dem_arr)
     n_valid = int(np.count_nonzero(mask))
     if n_valid < 64:
-        return {
-            "acc": np.zeros((h, w), dtype=np.float32),
-            "recv_idx": np.full((h, w), -1, dtype=np.int32),
-            "stream_mask": np.zeros((h, w), dtype=bool),
-            "umbral_celdas": 0.0,
-            "area_drenaje_umbral_ha": 0.0,
-        }
+        if n_valid >= 12:
+            rm = remuestrear_dem_microcuenca(dem_arr, mask, pixel_size_m=pixel_size_m)
+            dem_arr = rm["dem_arr"]
+            mask = rm["valid_mask"]
+            pixel_size_m = rm["pixel_size_m"]
+            h, w = dem_arr.shape
+            n_valid = int(np.count_nonzero(mask))
+            dem_fill_precalc = None
+        if n_valid < 64:
+            return {
+                "acc": np.zeros((h, w), dtype=np.float32),
+                "recv_idx": np.full((h, w), -1, dtype=np.int32),
+                "stream_mask": np.zeros((h, w), dtype=bool),
+                "umbral_celdas": 0.0,
+                "area_drenaje_umbral_ha": 0.0,
+                "dem_fill": np.full((h, w), np.nan, dtype=np.float64),
+                "horton_d8": {
+                    "orden_strahler_max": 0,
+                    "conteo_ordenes_strahler": {},
+                    "n_cauces_orden1": 0,
+                    "relacion_bifurcacion_rb": None,
+                    "longitud_red_d8_km": 0.0,
+                    "order_grid": np.zeros((h, w), dtype=np.uint8),
+                },
+            }
 
-    dem_smooth = _suavizar_dem_con_mascara(dem_arr, mask, sigma=0.6)
-    dem_fill = _rellenar_depresiones_dem(dem_smooth, mask)
+    if dem_fill_precalc is not None and dem_fill_precalc.shape == (h, w):
+        dem_fill = dem_fill_precalc
+    else:
+        dem_smooth = _suavizar_dem_con_mascara(dem_arr, mask, sigma=0.6)
+        dem_fill = _rellenar_depresiones_dem(dem_smooth, mask)
 
     vecinos = [
         (-1, 0, 1.0),
@@ -252,24 +470,34 @@ def calcular_red_drenaje_d8_desde_dem(
 
     # Acumulación exacta recorriendo celdas válidas de mayor a menor elevación
     flat_z = dem_fill.ravel()
-    flat_recv = recv_idx.ravel()
+    flat_recv = recv_idx.ravel().tolist()
     valid_indices = np.flatnonzero(mask.ravel())
-    orden = valid_indices[np.argsort(flat_z[valid_indices])[::-1]]
+    orden = valid_indices[np.argsort(flat_z[valid_indices])[::-1]].tolist()
 
-    acc = np.zeros(h * w, dtype=np.float64)
-    acc[valid_indices] = 1.0
+    acc_l = [0.0] * (h * w)
+    for u in valid_indices.tolist():
+        acc_l[u] = 1.0
     for u in orden:
         r = flat_recv[u]
         if r >= 0:
-            acc[r] += acc[u]
+            acc_l[r] += acc_l[u]
 
-    acc_2d = acc.reshape(h, w)
+    acc_2d = np.array(acc_l, dtype=np.float64).reshape(h, w)
     vals_acc = acc_2d[mask]
-    pct = float(np.clip(percentil_umbral, 82.0, 99.0))
-    thr = max(5.0, float(np.percentile(vals_acc, pct)))
+
+    if umbral_area_km2 is not None and float(umbral_area_km2) > 0.0:
+        px_area_km2 = max(1e-8, (float(pixel_size_m) ** 2) / 1e6)
+        thr = max(4.0, float(umbral_area_km2) / px_area_km2)
+    else:
+        pct = float(np.clip(percentil_umbral, 75.0, 99.0))
+        thr = max(4.0, float(np.percentile(vals_acc, pct)))
+
     stream_mask = mask & (acc_2d >= thr)
     # CRÍTICO: connectivity=2 (8-conectividad) para preservar cauces diagonales D8
-    stream_mask = morphology.remove_small_objects(stream_mask, min_size=5, connectivity=2)
+    min_obj = 3 if max(h, w) >= 700 else 5
+    stream_mask = morphology.remove_small_objects(stream_mask, min_size=min_obj, connectivity=2)
+
+    horton_d8 = calcular_horton_strahler_d8_exacto(stream_mask, recv_idx, dem_fill, pixel_size_m)
 
     return {
         "acc": acc_2d.astype(np.float32),
@@ -277,6 +505,8 @@ def calcular_red_drenaje_d8_desde_dem(
         "stream_mask": stream_mask,
         "umbral_celdas": round(thr, 1),
         "area_drenaje_umbral_ha": round(thr * (pixel_size_m ** 2) / 10000.0, 2),
+        "dem_fill": dem_fill,
+        "horton_d8": horton_d8,
     }
 
 
@@ -286,25 +516,44 @@ def renderizar_capa_hidrografia_png(
     pixel_size_m: float = 30.0,
     percentil_umbral: float = 95.0,
     target_max_dim: int = 512,
+    umbral_area_km2: Optional[float] = None,
+    res_d8_precalc: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """
     Renderiza la red de drenaje D8 conectando vectorialmente cada celda de cauce con su
-    celda receptora aguas abajo (`u -> recv[u]`), escalando microcuencas pequeñas a `512 px`
-    para lograr conectividad continua y resolución óptima en Box-Counting y Horton-Strahler.
+    celda receptora aguas abajo (`u -> recv[u]`), conservando alta resolución (hasta 1280 px)
+    y diferenciando grosores por Orden de Horton-Strahler exacto.
     """
-    res_d8 = calcular_red_drenaje_d8_desde_dem(
-        dem_arr, valid_mask, pixel_size_m=pixel_size_m, percentil_umbral=percentil_umbral
-    )
-    h, w = dem_arr.shape
+    if res_d8_precalc is not None:
+        res_d8 = res_d8_precalc
+        h, w = res_d8["stream_mask"].shape
+        valid_mask = valid_mask if valid_mask.shape == (h, w) else np.isfinite(res_d8["dem_fill"])
+    else:
+        mask_in = np.asarray(valid_mask, dtype=bool) & np.isfinite(dem_arr)
+        n_val_in = int(np.count_nonzero(mask_in))
+        if 12 <= n_val_in < 64:
+            rm = remuestrear_dem_microcuenca(dem_arr, mask_in, pixel_size_m=pixel_size_m)
+            dem_arr = rm["dem_arr"]
+            valid_mask = rm["valid_mask"]
+            pixel_size_m = rm["pixel_size_m"]
+
+        res_d8 = calcular_red_drenaje_d8_desde_dem(
+            dem_arr, valid_mask, pixel_size_m=pixel_size_m,
+            percentil_umbral=percentil_umbral, umbral_area_km2=umbral_area_km2,
+        )
+        h, w = dem_arr.shape
+
     acc = res_d8["acc"]
     recv_idx = res_d8["recv_idx"]
     st_mask = res_d8["stream_mask"]
+    horton_d8 = res_d8.get("horton_d8") or {}
+    ord_grid = horton_d8.get("order_grid")
 
-    scale = max(1.0, float(target_max_dim) / float(max(h, w, 1)))
+    eff_target = max(int(target_max_dim), min(1280, max(h, w)))
+    scale = max(1.0, float(eff_target) / float(max(h, w, 1)))
     out_w = max(w, int(round(w * scale)))
     out_h = max(h, int(round(h * scale)))
 
-    # Fondo muy claro + silueta tenue del territorio (sin activar umbral Otsu)
     bg_rgb = np.full((h, w, 3), 248, dtype=np.uint8)
     bg_rgb[valid_mask] = [238, 244, 248]
     img = Image.fromarray(bg_rgb).resize((out_w, out_h), Image.NEAREST)
@@ -312,14 +561,14 @@ def renderizar_capa_hidrografia_png(
 
     n_links = 0
     if np.any(st_mask):
-        log_acc = np.log1p(np.where(st_mask, acc, 0.0))
-        v_pos = log_acc[st_mask]
-        q50 = float(np.percentile(v_pos, 50))
-        q82 = float(np.percentile(v_pos, 82))
-        q95 = float(np.percentile(v_pos, 95))
-
         ys, xs = np.nonzero(st_mask)
         orden_dibujo = np.argsort(acc[ys, xs])
+        has_ord = ord_grid is not None and ord_grid.shape == (h, w)
+        if not has_ord:
+            log_acc = np.log1p(np.where(st_mask, acc, 0.0))
+            v_pos = log_acc[st_mask]
+            q50, q82, q95 = np.percentile(v_pos, [50, 82, 95])
+
         for k in orden_dibujo:
             y = int(ys[k])
             x = int(xs[k])
@@ -327,15 +576,30 @@ def renderizar_capa_hidrografia_png(
             if r < 0:
                 continue
             ry, rx = divmod(r, w)
-            la = float(log_acc[y, x])
-            if la >= q95:
-                lw, col = max(3, int(round(2.4 * scale))), (6, 38, 72)
-            elif la >= q82:
-                lw, col = max(2, int(round(1.7 * scale))), (10, 62, 102)
-            elif la >= q50:
-                lw, col = max(2, int(round(1.25 * scale))), (16, 84, 128)
+            if has_ord:
+                o_c = int(ord_grid[y, x])
+                if o_c >= 6:
+                    lw, col = max(4, int(round(3.0 * scale))), (4, 24, 58)
+                elif o_c == 5:
+                    lw, col = max(3, int(round(2.4 * scale))), (6, 38, 78)
+                elif o_c == 4:
+                    lw, col = max(2, int(round(1.9 * scale))), (8, 56, 100)
+                elif o_c == 3:
+                    lw, col = max(2, int(round(1.45 * scale))), (12, 78, 126)
+                elif o_c == 2:
+                    lw, col = max(1, int(round(1.1 * scale))), (18, 98, 146)
+                else:
+                    lw, col = max(1, int(round(0.85 * scale))), (26, 114, 160)
             else:
-                lw, col = max(1, int(round(0.95 * scale))), (24, 104, 148)
+                la = float(log_acc[y, x])
+                if la >= q95:
+                    lw, col = max(3, int(round(2.4 * scale))), (6, 38, 72)
+                elif la >= q82:
+                    lw, col = max(2, int(round(1.7 * scale))), (10, 62, 102)
+                elif la >= q50:
+                    lw, col = max(2, int(round(1.25 * scale))), (16, 84, 128)
+                else:
+                    lw, col = max(1, int(round(0.95 * scale))), (24, 104, 148)
 
             draw.line(
                 [((x + 0.5) * scale, (y + 0.5) * scale), ((rx + 0.5) * scale, (ry + 0.5) * scale)],
@@ -351,6 +615,9 @@ def renderizar_capa_hidrografia_png(
         "n_links_d8": n_links,
         "umbral_celdas": res_d8["umbral_celdas"],
         "area_drenaje_umbral_ha": res_d8.get("area_drenaje_umbral_ha"),
+        "orden_strahler_d8": horton_d8.get("orden_strahler_max"),
+        "conteo_ordenes_d8": horton_d8.get("conteo_ordenes_strahler"),
+        "longitud_red_d8_km": horton_d8.get("longitud_red_d8_km"),
         "out_size": (out_w, out_h),
         "scale_render": round(scale, 2),
     }
@@ -718,46 +985,127 @@ def _leer_y_recortar_raster_a_poligono(
     es_cobertura: bool = False,
 ) -> Dict[str, Any]:
     """
-    Abre un GeoTIFF, lo recorta exactamente al polígono Aleph, submuestrea a <= max_dim
-    para proteger RAM en Streamlit Cloud y calcula el BBox exacto en WGS84 (EPSG:4326).
+    Abre un GeoTIFF y lee ÚNICAMENTE la ventana del polígono Aleph directamente a
+    resolución controlada (`out_shape <= max_dim`), evitando cargar en RAM rasters
+    departamentales completos (p. ej. Antioquia 62,754 km²) antes de submuestrear.
+
+    Garantías:
+      - Consumo de RAM acotado (< 5 MB incluso para departamentos, CARs o subregiones).
+      - Para microcuencas pequeñas (ventana nativa <= max_dim), lee a resolución 100% nativa
+        y aplica rescate bilineal automático si tiene 12–63 píxeles válidos.
+      - Para polígonos grandes (ventana nativa > max_dim), delega la decimación a GDAL
+        (`src.read(..., window=win, out_shape=(out_h, out_w))`) y rasteriza la máscara
+        del polígono directamente sobre la grilla reducida.
     """
     import pyproj
     import rasterio
+    from rasterio.enums import Resampling
     from rasterio.features import geometry_mask
-    from rasterio.mask import mask as rio_mask
+    from rasterio.transform import Affine
+    from rasterio.windows import Window, from_bounds, transform as win_transform
 
     with rasterio.open(path_raster) as src:
         geoms_src, crs_eff, bounds_wgs84_poly = _reproyectar_geometrias_a_raster(gdf_poligono, src)
-        nodata_src = src.nodata if src.nodata is not None else (255 if es_cobertura else -9999.0)
+        geoms_valid = [g for g in geoms_src if g is not None and not g.is_empty]
+        if not geoms_valid:
+            raise ValueError("El polígono proyectado al CRS del raster está vacío.")
 
-        out_img, out_tf = rio_mask(src, geoms_src, crop=True, filled=True, nodata=nodata_src)
-        arr_raw = out_img[0]
-        h0, w0 = arr_raw.shape
+        nodata_raw = src.nodata
+        nodata_src = nodata_raw if nodata_raw is not None else (255 if es_cobertura else -9999.0)
 
-        poly_mask_full = ~geometry_mask(
-            geoms_src,
-            out_shape=(h0, w0),
+        # 1. Calcular ventana de intersección exacta con el raster (sin leer píxeles aún)
+        g_xmin = min(float(g.bounds[0]) for g in geoms_valid)
+        g_ymin = min(float(g.bounds[1]) for g in geoms_valid)
+        g_xmax = max(float(g.bounds[2]) for g in geoms_valid)
+        g_ymax = max(float(g.bounds[3]) for g in geoms_valid)
+
+        ix0 = max(float(src.bounds.left), g_xmin)
+        iy0 = max(float(src.bounds.bottom), g_ymin)
+        ix1 = min(float(src.bounds.right), g_xmax)
+        iy1 = min(float(src.bounds.top), g_ymax)
+
+        if ix1 <= ix0 or iy1 <= iy0:
+            raise ValueError("El polígono no intersecta la extensión del raster.")
+
+        win_raw = from_bounds(ix0, iy0, ix1, iy1, transform=src.transform)
+        c0 = max(0, int(math.floor(win_raw.col_off)))
+        r0 = max(0, int(math.floor(win_raw.row_off)))
+        c1 = min(int(src.width), int(math.ceil(win_raw.col_off + win_raw.width)))
+        r1 = min(int(src.height), int(math.ceil(win_raw.row_off + win_raw.height)))
+        w_nat = max(1, c1 - c0)
+        h_nat = max(1, r1 - r0)
+        win = Window(col_off=c0, row_off=r0, width=w_nat, height=h_nat)
+        win_tf = win_transform(win, src.transform)
+
+        # 2. Definir grilla objetivo (out_h, out_w) <= max_dim ANTES de leer de disco
+        max_lado_nat = max(h_nat, w_nat)
+        if max_lado_nat > max_dim:
+            escala_red = float(max_dim) / float(max_lado_nat)
+            out_h = max(16, int(round(h_nat * escala_red)))
+            out_w = max(16, int(round(w_nat * escala_red)))
+            lectura_decimada = True
+        else:
+            out_h = h_nat
+            out_w = w_nat
+            lectura_decimada = False
+
+        # Elegir remuestreo seguro para GDAL (nunca interpolar clases categóricas ni NoData sin declarar)
+        if not lectura_decimada or es_cobertura or (nodata_raw is None):
+            resamp_gdal = Resampling.nearest
+        elif max_lado_nat > max_dim * 3:
+            resamp_gdal = Resampling.average
+        else:
+            resamp_gdal = Resampling.bilinear
+
+        arr_work = src.read(
+            1,
+            window=win,
+            out_shape=(out_h, out_w),
+            resampling=resamp_gdal,
+            masked=False,
+        )
+        out_tf = win_tf * Affine.scale(float(w_nat) / float(out_w), float(h_nat) / float(out_h))
+
+        # 3. Rasterizar máscara exacta del polígono directamente sobre la grilla (out_h, out_w)
+        poly_mask = ~geometry_mask(
+            geoms_valid,
+            out_shape=(out_h, out_w),
             transform=out_tf,
             invert=False,
+            all_touched=False,
         )
-        if np.isnan(nodata_src):
-            valid_full = poly_mask_full & np.isfinite(arr_raw)
-        else:
-            valid_full = poly_mask_full & (arr_raw != nodata_src)
+        if int(np.count_nonzero(poly_mask)) < 64:
+            poly_mask_at = ~geometry_mask(
+                geoms_valid,
+                out_shape=(out_h, out_w),
+                transform=out_tf,
+                invert=False,
+                all_touched=True,
+            )
+            if int(np.count_nonzero(poly_mask_at)) > int(np.count_nonzero(poly_mask)):
+                poly_mask = poly_mask_at
 
-        if es_cobertura:
+        if np.isnan(nodata_src):
+            valid_work = poly_mask & np.isfinite(arr_work)
+        else:
+            valid_work = poly_mask & np.isfinite(arr_work) & (arr_work != nodata_src)
+
+        if not es_cobertura:
+            # Descartar posibles sentinels no declarados en el header del DEM (p. ej. -32768 o -9999)
+            valid_work = valid_work & (arr_work > -500.0) & (arr_work < 9000.0)
+        else:
             try:
                 from modules import land_cover as lc
-                arr_raw = lc.homologar_leyenda_satelite(arr_raw, nodata_val=nodata_src)
+                arr_work = lc.homologar_leyenda_satelite(arr_work, nodata_val=nodata_src)
             except Exception:
                 pass
-            arr_raw = np.where(valid_full, arr_raw, 0)
+            arr_work = np.where(valid_work, arr_work, 0)
 
-        # Calcular bounds exactos de la ventana recortada en WGS84 usando pyproj PROJ4 (inmune a LOCAL_CS)
+        # 4. Calcular bounds exactos de la ventana en WGS84 usando pyproj PROJ4 (inmune a LOCAL_CS)
         left = float(out_tf[2])
         top = float(out_tf[5])
-        right = left + float(out_tf[0]) * w0
-        bottom = top + float(out_tf[4]) * h0
+        right = left + float(out_tf[0]) * out_w
+        bottom = top + float(out_tf[4]) * out_h
         b_win = (min(left, right), min(bottom, top), max(left, right), max(bottom, top))
 
         es_geo = bool(getattr(crs_eff, "is_geographic", False))
@@ -771,25 +1119,32 @@ def _leer_y_recortar_raster_a_poligono(
             except Exception:
                 lon_min, lat_min, lon_max, lat_max = bounds_wgs84_poly
 
-        # Tamaño de píxel en metros
+        # Tamaño de píxel efectivo en metros sobre la grilla (out_h, out_w)
         res_x = abs(float(out_tf[0]))
         res_y = abs(float(out_tf[4]))
         if es_geo or res_x < 0.1:
             lat_mid = 0.5 * (lat_min + lat_max)
-            px_m = math.sqrt((res_x * 111320.0 * max(0.2, math.cos(math.radians(lat_mid)))) * (res_y * 110574.0))
+            px_work_m = math.sqrt((res_x * 111320.0 * max(0.2, math.cos(math.radians(lat_mid)))) * (res_y * 110574.0))
         else:
-            px_m = math.sqrt(res_x * res_y)
+            px_work_m = math.sqrt(res_x * res_y)
 
-    # Submuestreo seguro para trabajar en <= max_dim px
-    factor = max(1, int(math.ceil(max(h0, w0) / float(max_dim))))
-    if factor > 1:
-        arr_work = arr_raw[::factor, ::factor]
-        valid_work = valid_full[::factor, ::factor]
-        px_work_m = px_m * factor
-    else:
-        arr_work = arr_raw
-        valid_work = valid_full
-        px_work_m = px_m
+    # 5. Rescate automático por remuestreo bilineal para microcuencas DEM pequeñas (12–63 px nativos)
+    remuestreado_info = {
+        "remuestreado_bilineal": False,
+        "factor_remuestreo": 1,
+        "n_valid_nativos": int(np.count_nonzero(valid_work)),
+        "lectura_decimada_baja_ram": bool(lectura_decimada),
+    }
+    if (not es_cobertura) and (12 <= int(np.count_nonzero(valid_work)) < 64):
+        rm_micro = remuestrear_dem_microcuenca(arr_work, valid_work, pixel_size_m=px_work_m)
+        arr_work = rm_micro["dem_arr"]
+        valid_work = rm_micro["valid_mask"]
+        px_work_m = rm_micro["pixel_size_m"]
+        remuestreado_info.update({
+            "remuestreado_bilineal": rm_micro["remuestreado"],
+            "factor_remuestreo": rm_micro["factor_remuestreo"],
+            "n_valid_nativos": rm_micro["n_valid_nativos"],
+        })
 
     lat_mid = 0.5 * (lat_min + lat_max)
     ancho_km = abs(lon_max - lon_min) * 111.32 * max(0.2, math.cos(math.radians(lat_mid)))
@@ -804,6 +1159,7 @@ def _leer_y_recortar_raster_a_poligono(
         "ancho_km": round(float(ancho_km), 3),
         "alto_km": round(float(alto_km), 3),
         "dimensiones_px": (int(arr_work.shape[1]), int(arr_work.shape[0])),
+        **remuestreado_info,
     }
 
 
