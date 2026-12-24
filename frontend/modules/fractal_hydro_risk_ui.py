@@ -32,11 +32,15 @@ from shapely.geometry import Point, shape
 try:
     from modules import fractal_aleph_ingest as fai
     from modules import fractal_hydro_risk as fhr
+    from modules import fractal_hydro_runoff as fhr_runoff
     from modules import fractal_matriz_db as fmdb
+    from modules import fractal_rainbow_portfolio as fhr_rainbow
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_hydro_risk as fhr
+    import fractal_hydro_runoff as fhr_runoff
     import fractal_matriz_db as fmdb
+    import fractal_rainbow_portfolio as fhr_rainbow
 
 
 # ==============================================================================
@@ -1019,10 +1023,12 @@ def render_hidrorriesgo_y_matriz_maestra(
                 "💡 *Pasa el cursor sobre el ícono **`?`** de cada botón, selector o indicador para ver su ayuda detallada.*"
             )
 
-    tab_mapas, tab_matriz, tab_sql = st.tabs([
-        "🗺️ Mapas 2×2 (Calles · Geología · Drenaje · Red Real) y Torrencialidad",
-        "📊 Matriz Maestra Multi-Cuenca (Lotes Incrementales → Supabase)",
-        "🗄️ Tabla SQL Acumulada (public.matriz_maestra_fractal)",
+    tab_mapas, tab_runoff, tab_rainbow, tab_matriz, tab_sql = st.tabs([
+        "🗺️ Mapas 2×2 y Torrencialidad",
+        "🌧️ Modelación Q_max y Tc (Fase 6D)",
+        "🌈 Portafolio Arcoíris (Fase 6E)",
+        "📊 Matriz Maestra Multi-Cuenca",
+        "🗄️ Tabla SQL Acumulada",
     ])
 
     # ==========================================================================
@@ -1191,69 +1197,137 @@ def render_hidrorriesgo_y_matriz_maestra(
                 st.markdown(_construir_interpretacion_itmf_html(res_hr), unsafe_allow_html=True)
 
                 st.markdown("#### 🗺️ Panel Comparativo (2 Columnas): Calles · Geología · Drenaje · Red Real Integrada")
+                st.caption(
+                    "💡 **Vista compacta simétrica (320 px):** pulsa **`🔍 Pantalla Completa`** en cualquier tarjeta para abrirla en HD "
+                    "(con botón `⤢` de pantalla completa nativa), **`📥 PNG HD`** para descargarla, o activa las 4 capas en el **Visor Interactivo** inferior."
+                )
                 mp = res_hr["mapas_png"]
+                slug_p = "".join(ch if ch.isalnum() else "_" for ch in str(nombre_territorio)).strip("_")[:28] or "Cuenca"
+
+                def _abrir_modal_mapa_hd(titulo_m: str, png_bytes: bytes, leyenda_html: str) -> None:
+                    if hasattr(st, "dialog"):
+                        @st.dialog(titulo_m, width="large")
+                        def _dlg_mapa() -> None:
+                            st.image(png_bytes, width="stretch")
+                            st.markdown(leyenda_html, unsafe_allow_html=True)
+                        _dlg_mapa()
+                    else:
+                        st.session_state["fhr_mapa_zoom_fallback"] = (titulo_m, png_bytes, leyenda_html)
+
+                def _render_tarjeta_mapa_2x2(
+                    titulo_card: str,
+                    png_key: str,
+                    leyenda_html: str,
+                    slug_capa: str,
+                    help_zoom: str,
+                ) -> None:
+                    png_data = mp.get(png_key)
+                    if not png_data:
+                        return
+                    with st.container(border=True):
+                        st.markdown(f"**{titulo_card}**")
+                        st.markdown(
+                            f'<div style="width:100%;height:320px;display:flex;align-items:center;'
+                            f'justify-content:center;background:#f8fafc;border-radius:6px;overflow:hidden;margin-bottom:6px;">'
+                            f'<img src="data:image/png;base64,{_b64_png(png_data)}" '
+                            f'style="max-width:100%;max-height:320px;width:auto;height:auto;object-fit:contain;display:block;" />'
+                            f'</div>',
+                            unsafe_allow_html=True,
+                        )
+                        st.markdown(
+                            f'<div style="font-size:0.77rem;color:#475569;margin:2px 0 8px 0;">{leyenda_html}</div>',
+                            unsafe_allow_html=True,
+                        )
+                        b_z, b_d = st.columns([1.05, 0.95])
+                        if b_z.button(
+                            "🔍 Pantalla Completa",
+                            key=f"fhr_zoom_{slug_capa}_{slug_p}",
+                            width="stretch",
+                            help=help_zoom,
+                        ):
+                            _abrir_modal_mapa_hd(f"{titulo_card} — {nombre_territorio}", png_data, leyenda_html)
+                        b_d.download_button(
+                            "📥 PNG HD",
+                            data=png_data,
+                            file_name=f"{slug_capa}_{slug_p}.png",
+                            mime="image/png",
+                            key=f"fhr_png_{slug_capa}_{slug_p}",
+                            width="stretch",
+                            help=f"Descarga la imagen en alta definición (.PNG) de {titulo_card} para informes o presentaciones.",
+                        )
+
+                ley_1 = (
+                    'Flechas indican descenso de cota (z alta → z baja). Color por pendiente: '
+                    '<b style="color:#0284c7;">&lt;3% suave</b> · <b style="color:#d97706;">3–8% mod.</b> · '
+                    '<b style="color:#ea580c;">8–15% alta</b> · <b style="color:#b91c1c;">&gt;15% torrencial</b>. '
+                    f'Tramos: <b>{sc["n_tramos"]}</b> ({sc["longitud_vial_km"]} km) · Torrenciales: <b>{sc["n_tramos_torrenciales"]}</b>.'
+                )
+                ley_2 = (
+                    'Sobre sombreado topográfico (hillshade): <b style="color:#4e2a12;">crestas / lineamientos estructurales</b> '
+                    '(curvatura Laplaciana) y <b style="color:#b45309;">escarpes / quiebres fuertes de pendiente</b> '
+                    'que controlan la dirección del drenaje.'
+                )
+                jer_txt = (
+                    " · Jerarquía: <b>"
+                    + " · ".join(f"O{k}:{v:,}" for k, v in sorted((sd.get("conteo_ordenes_d8") or {}).items()))
+                    + "</b>"
+                    if sd.get("conteo_ordenes_d8")
+                    else ""
+                )
+                ley_3 = (
+                    f'Flujo continuo Priority-Flood D8 coloreado por <b>Orden Horton-Strahler exacto</b> ({sd["n_flechas_drenaje"]} flechas · '
+                    f'L = <b>{sd.get("longitud_red_d8_km", 0):,.1f} km</b>). '
+                    f'D₂D = <b>{res_hr["fractal"].get("dimension_fractal_2d")}</b> · Orden <b>{res_hr["fractal"].get("orden_strahler_max")}</b> · '
+                    f'Rb = <b>{res_hr["fractal"].get("relacion_bifurcacion_rb")}</b> · Ángulo = <b>{res_hr["fractal"].get("angulo_mediano_deg")}°</b>'
+                    f'{jer_txt}.'
+                )
+                ley_4 = (
+                    'Integra <b>Drenaje D8 + Calles orientadas + Geología</b> + '
+                    f'<b style="color:#0891b2;">Zonas de Acumulación/Inundación TWI ({sd["area_inundacion_ha"]} ha)</b> + '
+                    f'<b style="color:#dc2626;">Corredores de Creciente/Torrencialidad SPI ({sd["area_torrencial_ha"]} ha)</b>.'
+                )
 
                 col_l1, col_r1 = st.columns(2)
                 with col_l1:
-                    st.markdown(
-                        f'<div style="border:1px solid #cbd5e1;border-radius:8px;padding:10px;background:#ffffff;">'
-                        f'<div style="font-weight:700;font-size:0.92rem;color:#0f172a;margin-bottom:6px;">🛣️ 1. Red Vial / Calles con Sentido del Agua</div>'
-                        f'<img src="data:image/png;base64,{_b64_png(mp["mapa_calles"])}" style="width:100%;height:330px;object-fit:contain;border-radius:4px;background:#f8fafc;" />'
-                        f'<div style="font-size:0.77rem;color:#475569;margin-top:6px;">'
-                        f'Flechas indican descenso de cota (z alta → z baja). Color por pendiente: '
-                        f'<b style="color:#0284c7;">&lt;3% suave</b> · <b style="color:#d97706;">3–8% mod.</b> · '
-                        f'<b style="color:#ea580c;">8–15% alta</b> · <b style="color:#b91c1c;">&gt;15% torrencial</b>. '
-                        f'Tramos: <b>{sc["n_tramos"]}</b> ({sc["longitud_vial_km"]} km) · Torrenciales: <b>{sc["n_tramos_torrenciales"]}</b>.</div>'
-                        f'</div>',
-                        unsafe_allow_html=True,
+                    _render_tarjeta_mapa_2x2(
+                        "🛣️ 1. Red Vial / Calles con Sentido del Agua",
+                        "mapa_calles",
+                        ley_1,
+                        "Panel1_Calles",
+                        "Abre el mapa de Red Vial / Calles en vista ampliada de pantalla completa (también puedes usar ⤢ sobre la imagen).",
                     )
                 with col_r1:
-                    st.markdown(
-                        f'<div style="border:1px solid #cbd5e1;border-radius:8px;padding:10px;background:#ffffff;">'
-                        f'<div style="font-weight:700;font-size:0.92rem;color:#0f172a;margin-bottom:6px;">🏔️ 2. Estructuras Geológicas y Lineamientos</div>'
-                        f'<img src="data:image/png;base64,{_b64_png(mp["mapa_geologia"])}" style="width:100%;height:330px;object-fit:contain;border-radius:4px;background:#f8fafc;" />'
-                        f'<div style="font-size:0.77rem;color:#475569;margin-top:6px;">'
-                        f'Sobre sombreado topográfico (hillshade): <b style="color:#4e2a12;">crestas / lineamientos estructurales</b> (curvatura Laplaciana) '
-                        f'y <b style="color:#b45309;">escarpes / quiebres fuertes de pendiente</b> que controlan la dirección del drenaje.</div>'
-                        f'</div>',
-                        unsafe_allow_html=True,
+                    _render_tarjeta_mapa_2x2(
+                        "🏔️ 2. Estructuras Geológicas y Lineamientos",
+                        "mapa_geologia",
+                        ley_2,
+                        "Panel2_Geologia",
+                        "Abre el mapa de Estructuras Geológicas y Lineamientos en vista ampliada de pantalla completa.",
                     )
 
-                st.write("")
                 col_l2, col_r2 = st.columns(2)
                 with col_l2:
-                    st.markdown(
-                        f'<div style="border:1px solid #cbd5e1;border-radius:8px;padding:10px;background:#ffffff;">'
-                        f'<div style="font-weight:700;font-size:0.92rem;color:#0f172a;margin-bottom:6px;">🌊 3. Red de Drenaje Natural (D8) con Sentido del Agua</div>'
-                        f'<img src="data:image/png;base64,{_b64_png(mp["mapa_drenaje"])}" style="width:100%;height:330px;object-fit:contain;border-radius:4px;background:#f8fafc;" />'
-                        f'<div style="font-size:0.77rem;color:#475569;margin-top:6px;">'
-                        f'Flujo continuo Priority-Flood D8 coloreado por <b>Orden Horton-Strahler exacto</b> ({sd["n_flechas_drenaje"]} flechas · '
-                        f'L = <b>{sd.get("longitud_red_d8_km", 0):,.1f} km</b>). '
-                        f'D₂D = <b>{res_hr["fractal"].get("dimension_fractal_2d")}</b> · Orden <b>{res_hr["fractal"].get("orden_strahler_max")}</b> · '
-                        f'Rb = <b>{res_hr["fractal"].get("relacion_bifurcacion_rb")}</b> · Ángulo = <b>{res_hr["fractal"].get("angulo_mediano_deg")}°</b>'
-                        + (
-                            " · Jerarquía: <b>"
-                            + " · ".join(f"O{k}:{v:,}" for k, v in sorted((sd.get("conteo_ordenes_d8") or {}).items()))
-                            + "</b>"
-                            if sd.get("conteo_ordenes_d8")
-                            else ""
-                        )
-                        + '.</div>'
-                        f'</div>',
-                        unsafe_allow_html=True,
+                    _render_tarjeta_mapa_2x2(
+                        "🌊 3. Red de Drenaje Natural (D8) con Sentido del Agua",
+                        "mapa_drenaje",
+                        ley_3,
+                        "Panel3_DrenajeD8",
+                        "Abre el mapa de Red de Drenaje Natural D8 en vista ampliada de pantalla completa.",
                     )
                 with col_r2:
-                    st.markdown(
-                        f'<div style="border:1px solid #cbd5e1;border-radius:8px;padding:10px;background:#ffffff;">'
-                        f'<div style="font-weight:700;font-size:0.92rem;color:#0f172a;margin-bottom:6px;">⚡ 4. Red Real Integrada y Zonas Críticas (TWI / SPI)</div>'
-                        f'<img src="data:image/png;base64,{_b64_png(mp["mapa_integrado"])}" style="width:100%;height:330px;object-fit:contain;border-radius:4px;background:#f8fafc;" />'
-                        f'<div style="font-size:0.77rem;color:#475569;margin-top:6px;">'
-                        f'Integra <b>Drenaje D8 + Calles orientadas + Geología</b> + '
-                        f'<b style="color:#0891b2;">Zonas de Acumulación/Inundación TWI ({sd["area_inundacion_ha"]} ha)</b> + '
-                        f'<b style="color:#dc2626;">Corredores de Creciente/Torrencialidad SPI ({sd["area_torrencial_ha"]} ha)</b>.</div>'
-                        f'</div>',
-                        unsafe_allow_html=True,
+                    _render_tarjeta_mapa_2x2(
+                        "⚡ 4. Red Real Integrada y Zonas Críticas (TWI / SPI)",
+                        "mapa_integrado",
+                        ley_4,
+                        "Panel4_RedIntegrada",
+                        "Abre el mapa de Red Real Integrada y Zonas Críticas TWI/SPI en vista ampliada de pantalla completa.",
                     )
+
+                zoom_fb = st.session_state.get("fhr_mapa_zoom_fallback")
+                if zoom_fb and not hasattr(st, "dialog"):
+                    with st.expander(f"🔍 Vista ampliada: {zoom_fb[0]}", expanded=True):
+                        st.image(zoom_fb[1], width="stretch")
+                        st.markdown(zoom_fb[2], unsafe_allow_html=True)
 
                 st.divider()
                 st.markdown("#### 📈 Desglose del Índice de Torrencialidad Morfométrica–Fractal ($I_{TMF}$)")
@@ -1285,6 +1359,12 @@ def render_hidrorriesgo_y_matriz_maestra(
 
                 st.divider()
                 st.markdown("#### 🛰️ Visor Interactivo de Escorrentía Real (Flechas de Sentido del Agua + Zonas TWI/SPI)")
+                st.caption(
+                    "🎛️ Usa el **selector de capas (arriba a la derecha del mapa)** para activar o desactivar individualmente "
+                    "las **4 capas del Panel Comparativo** (`🏔️ Panel 2: Geología`, `🛣️ Panel 1: Calles`, `🌊 Panel 3: Drenaje D8`, "
+                    "`⚡ Panel 4: Red Integrada`), además de las capas vectoriales interactivas con tooltips y flechas SVG. "
+                    "Pulsa **`[ ⛶ ]`** (arriba a la izquierda) para explorar cualquier combinación en **pantalla completa**."
+                )
                 from streamlit_folium import st_folium
 
                 m_hr = fhr.construir_mapa_hidrorriesgo_folium(res_hr, gdf_poligono=gdf_act, en_medellin=en_med)
@@ -1331,6 +1411,43 @@ def render_hidrorriesgo_y_matriz_maestra(
                 )
 
                 st_folium(m_hr, width=None, height=620, returned_objects=[], key=f"fhr_folium_{slug_t}")
+
+    # ==========================================================================
+    # TAB D (FASE 6D): MODELACIÓN DE CAUDALES MÁXIMOS (Q_max) Y Tc ANTROPIZADO
+    # ==========================================================================
+    with tab_runoff:
+        cache_key_6d = f"fhr_last_res_{nombre_territorio}"
+        res_hr_6d = st.session_state.get(cache_key_6d)
+        if not res_hr_6d:
+            st.info(
+                f"Primero ejecuta **🚀 Generar 4 Mapas y Riesgo** en la pestaña **🗺️ Mapas 2×2 y Torrencialidad** "
+                f"para **{nombre_territorio}**, de modo que el simulador hidrológico tome su DEM, red D8, calles OSM y coberturas reales."
+            )
+        else:
+            sim_res = fhr_runoff.render_simulador_caudales_ui(res_hr_6d)
+            if sim_res is not None:
+                st.session_state[f"fhr_last_sim_{nombre_territorio}"] = sim_res
+
+    # ==========================================================================
+    # TAB E (FASE 6E): PORTAFOLIO DE INFRAESTRUCTURA ARCOÍRIS
+    # ==========================================================================
+    with tab_rainbow:
+        cache_key_6e = f"fhr_last_res_{nombre_territorio}"
+        res_hr_6e = st.session_state.get(cache_key_6e)
+        if not res_hr_6e:
+            st.info(
+                f"Primero ejecuta **🚀 Generar 4 Mapas y Riesgo** en la pestaña **🗺️ Mapas 2×2 y Torrencialidad** "
+                f"para **{nombre_territorio}** y así prescribir automáticamente su Portafolio Arcoíris."
+            )
+        else:
+            sim_prev = st.session_state.get(f"fhr_last_sim_{nombre_territorio}")
+            if sim_prev is None:
+                # Cálculo base silencioso para alimentar Tc y Q_max en el portafolio si el usuario entra directo a Tab E
+                try:
+                    sim_prev = fhr_runoff.simular_escenarios_hidrologicos(res_hr_6e)
+                except Exception:
+                    sim_prev = None
+            fhr_rainbow.render_portafolio_arcoiris_ui(res_hr_6e, sim_runoff=sim_prev)
 
     # ==========================================================================
     # TAB B: MATRIZ MAESTRA MULTI-CUENCA (LOTES INCREMENTALES -> SUPABASE SQL)

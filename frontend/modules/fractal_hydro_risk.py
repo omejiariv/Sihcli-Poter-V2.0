@@ -976,11 +976,135 @@ def renderizar_cuatro_mapas_hidromorfologia(
         im.save(b, format="PNG", optimize=True)
         return b.getvalue()
 
+    # --- CAPAS RGBA TRANSPARENTES (GEORREFERENCIADAS) PARA EL VISOR FOLIUM ---
+    # Se construyen con fondo transparente fuera y sobre zonas neutras para superponerlas
+    # limpiamente sobre Satelital, OSM, Topográfico u Ortofoto 2024.
+    mask_hi = np.asarray(Image.fromarray((mask.astype(np.uint8) * 255)).resize((out_w, out_h), Image.NEAREST)) > 127
+
+    def _dibujar_calles_rgba(tenue: bool = False) -> Image.Image:
+        im_r = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        dr_r = ImageDraw.Draw(im_r)
+        segs = calles.get("segmentos") or []
+        if not segs and mask_urbano is not None and np.any(mask_urbano & mask):
+            u_hi = np.asarray(Image.fromarray(((mask_urbano & mask).astype(np.uint8) * 255)).resize((out_w, out_h), Image.NEAREST)) > 127
+            arr_u = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+            arr_u[u_hi] = [148, 163, 184, 150] if tenue else [51, 65, 85, 215]
+            return Image.fromarray(arr_u, mode="RGBA")
+
+        flechas_p: List[Tuple[float, float]] = []
+        min_sep = max(24.0, min(out_w, out_h) / 11.0)
+        for seg in segs:
+            pts_px = [_lonlat_a_px(lon, lat, bbox_wgs84, out_w, out_h) for lon, lat in seg["coords_ll"]]
+            if len(pts_px) < 2:
+                continue
+            r_c, g_c, b_c = _color_por_pendiente_calle(seg["pendiente_pct"])
+            col_a = (r_c, g_c, b_c, 165 if tenue else 240)
+            lw = 2 if not tenue else 1
+            dr_r.line(pts_px, fill=col_a, width=lw)
+            im = max(0, len(pts_px) // 2 - 1)
+            x0, y0 = pts_px[im]
+            x1, y1 = pts_px[min(len(pts_px) - 1, im + 1)]
+            mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            if not tenue and math.hypot(x1 - x0, y1 - y0) >= 2.0:
+                if not any(math.hypot(mx - fx, my - fy) < min_sep for fx, fy in flechas_p):
+                    flechas_p.append((mx, my))
+                    dist_s = math.hypot(x1 - x0, y1 - y0)
+                    ux, uy = (x1 - x0) / dist_s, (y1 - y0) / dist_s
+                    _dibujar_flecha_pil(dr_r, mx - ux * 5.0, my - uy * 5.0, mx + ux * 6.0, my + uy * 6.0, col_a, head_len=8.5, head_ang_deg=28.0)
+        return im_r
+
+    def _dibujar_drenaje_rgba(im_base: Image.Image, contraste_oscuro: bool = False) -> Image.Image:
+        dr_r = ImageDraw.Draw(im_base)
+        if np.any(st_mask):
+            ord_grid = (hidro.get("horton_d8") or {}).get("order_grid")
+            has_ord = ord_grid is not None and ord_grid.shape == (h, w)
+            if not has_ord:
+                log_acc = np.log1p(np.where(st_mask, acc, 0.0))
+                v_pos = log_acc[st_mask]
+                q55 = float(np.percentile(v_pos, 55))
+                q85 = float(np.percentile(v_pos, 85))
+            ys, xs = np.nonzero(st_mask)
+            orden = np.argsort(acc[ys, xs])
+            for k in orden:
+                y, x = int(ys[k]), int(xs[k])
+                r = int(recv_idx[y, x])
+                if r < 0:
+                    continue
+                ry, rx = divmod(r, w)
+                if has_ord:
+                    o_c = int(ord_grid[y, x])
+                    if o_c >= 6:
+                        lw, col = max(4, int(round(3.1 * scale))), (4, 24, 72, 245)
+                    elif o_c == 5:
+                        lw, col = max(3, int(round(2.5 * scale))), (7, 46, 108, 240)
+                    elif o_c == 4:
+                        lw, col = max(2, int(round(1.9 * scale))), (3, 78, 146, 235)
+                    elif o_c == 3:
+                        lw, col = max(2, int(round(1.4 * scale))), (2, 112, 182, 230)
+                    elif o_c == 2:
+                        lw, col = max(1, int(round(1.05 * scale))), (14, 148, 210, 220)
+                    else:
+                        lw, col = 1, (56, 189, 248, 210)
+                else:
+                    la = float(log_acc[y, x])
+                    if la >= q85:
+                        lw, col = max(3, int(round(2.4 * scale))), (7, 52, 110, 240)
+                    elif la >= q55:
+                        lw, col = max(2, int(round(1.6 * scale))), (2, 108, 176, 230)
+                    else:
+                        lw, col = max(1, int(round(1.0 * scale))), (56, 189, 248, 215)
+                dr_r.line(
+                    [((x + 0.5) * scale, (y + 0.5) * scale), ((rx + 0.5) * scale, (ry + 0.5) * scale)],
+                    fill=col,
+                    width=lw,
+                )
+        for fl in hidro["flechas_drenaje"]:
+            x0, y0 = fl["px0"]
+            x1, y1 = fl["px1"]
+            sx0, sy0 = (x0 + 0.5) * scale, (y0 + 0.5) * scale
+            sx1, sy1 = (x1 + 0.5) * scale, (y1 + 0.5) * scale
+            if contraste_oscuro:
+                _dibujar_flecha_pil(dr_r, sx0, sy0, sx1, sy1, (15, 23, 42, 245), head_len=10.5, head_ang_deg=30.0)
+                _dibujar_flecha_pil(dr_r, sx0, sy0, sx1, sy1, (56, 189, 248, 245), head_len=8.0, head_ang_deg=26.0)
+            else:
+                _dibujar_flecha_pil(dr_r, sx0, sy0, sx1, sy1, (14, 165, 233, 240), head_len=10.5, head_ang_deg=30.0)
+                _dibujar_flecha_pil(dr_r, sx0, sy0, sx1, sy1, (2, 44, 88, 245), head_len=7.5, head_ang_deg=26.0)
+        return im_base
+
+    # Overlay 1: Calles con sentido (RGBA transparente)
+    ov_calles = _dibujar_calles_rgba(tenue=False)
+
+    # Overlay 2: Geología y Lineamientos (escarpes ámbar + crestas sepia sobre alpha=0)
+    arr_ov_geo = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+    arr_ov_geo[e_hi] = [217, 119, 6, 205]    # Escarpes / quiebres de pendiente
+    arr_ov_geo[c_hi] = [120, 53, 15, 235]    # Crestas / lineamientos estructurales
+    ov_geo = Image.fromarray(arr_ov_geo, mode="RGBA")
+
+    # Overlay 3: Red de Drenaje Natural D8 (RGBA transparente)
+    ov_dren = _dibujar_drenaje_rgba(Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0)), contraste_oscuro=False)
+
+    # Overlay 4: Red Real Integrada (TWI + SPI + Geología + Calles + Drenaje D8 en RGBA transparente)
+    arr_ov_int = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+    arr_ov_int[c_hi] = [120, 72, 36, 130]
+    arr_ov_int[in_hi] = [6, 182, 212, 170]
+    arr_ov_int[to_hi] = [220, 38, 38, 195]
+    ov_int = Image.fromarray(arr_ov_int, mode="RGBA")
+    ov_int = Image.alpha_composite(ov_int, _dibujar_calles_rgba(tenue=True))
+    ov_int = _dibujar_drenaje_rgba(ov_int, contraste_oscuro=True)
+    # Limpiar estrictamente fuera del polígono
+    arr_clean = np.asarray(ov_int, dtype=np.uint8).copy()
+    arr_clean[~mask_hi, 3] = 0
+    ov_int = Image.fromarray(arr_clean, mode="RGBA")
+
     return {
         "mapa_calles": _to_png(img_calles),
         "mapa_geologia": _to_png(img_geo),
         "mapa_drenaje": _to_png(img_dren),
         "mapa_integrado": _to_png(img_int),
+        "overlay_calles_rgba": _to_png(ov_calles),
+        "overlay_geologia_rgba": _to_png(ov_geo),
+        "overlay_drenaje_rgba": _to_png(ov_dren),
+        "overlay_integrado_rgba": _to_png(ov_int),
     }
 
 
@@ -1409,10 +1533,52 @@ def construir_mapa_hidrorriesgo_folium(
             ).add_to(fg_c)
         fg_c.add_to(m)
 
+    # --- LAS 4 CAPAS DEL PANEL COMPARATIVO COMO OVERLAYS ACTIVABLES / DESACTIVABLES ---
+    mp_all = res_hr.get("mapas_png") or {}
+    import base64 as _b64
+
+    def _add_panel_overlay(key_rgba: str, key_fallback: str, nombre_capa: str, show_default: bool = False, opacity: float = 0.88) -> None:
+        png_b = mp_all.get(key_rgba) or mp_all.get(key_fallback)
+        if not png_b:
+            return
+        data_uri = "data:image/png;base64," + _b64.b64encode(png_b).decode("ascii")
+        folium.raster_layers.ImageOverlay(
+            image=data_uri,
+            bounds=[[lat_min, lon_min], [lat_max, lon_max]],
+            opacity=opacity,
+            interactive=False,
+            cross_origin=False,
+            name=nombre_capa,
+            overlay=True,
+            control=True,
+            show=show_default,
+        ).add_to(m)
+
+    _add_panel_overlay(
+        "overlay_geologia_rgba", "mapa_geologia",
+        "🏔️ Panel 2: Estructuras Geológicas y Lineamientos",
+        show_default=False, opacity=0.86,
+    )
+    _add_panel_overlay(
+        "overlay_calles_rgba", "mapa_calles",
+        "🛣️ Panel 1: Red Vial / Calles con Sentido (Capa PNG)",
+        show_default=False, opacity=0.90,
+    )
+    _add_panel_overlay(
+        "overlay_drenaje_rgba", "mapa_drenaje",
+        "🌊 Panel 3: Red de Drenaje Natural D8 Completa (Capa PNG)",
+        show_default=False, opacity=0.90,
+    )
+    _add_panel_overlay(
+        "overlay_integrado_rgba", "mapa_integrado",
+        "⚡ Panel 4: Red Real Integrada + TWI/SPI (Capa PNG)",
+        show_default=False, opacity=0.86,
+    )
+
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="meters", secondary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
-    folium.LayerControl(collapsed=True, position="topright").add_to(m)
+    folium.LayerControl(collapsed=False, position="topright").add_to(m)
     m.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]], padding=(16, 16))
     return m
 
