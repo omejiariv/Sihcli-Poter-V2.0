@@ -1,12 +1,18 @@
 # frontend/modules/fractal_hydro_risk_ui.py
 """
-Fase 6B — Interfaz Streamlit para:
+Fase 6C — Interfaz Streamlit para:
   1. Panel Comparativo 2×2 (Calles · Estructuras Geológicas · Red de Drenaje · Red Real Integrada)
      con flechas de sentido del agua / pendiente, zonas críticas de inundación (TWI) y
      corredores de torrencialidad (SPI), Índice de Torrencialidad (Ct, Melton M, I_TMF) y
      Visor Interactivo en Pantalla Completa.
-  2. Matriz Maestra Multi-Cuenca (Unidades de Análisis) con ejecución por lote,
-     ranking visual y exportación a Excel (.xlsx), CSV, GeoJSON temático y HTML -> PDF.
+  2. Matriz Maestra Multi-Cuenca con:
+       - Precarga en 1 clic de Cuencas (`public.cuencas`, `public.territorio_unidades`,
+         `TerritorioMaestro.geojson`, `PoblacionBarriosVeredasMedellin.geojson`, `Antioquia.geojson`).
+       - Priorización inteligente e insensible a mayúsculas de columnas hidrográficas
+         (`NSS3`, `NSS2`, `NSS1`, `SZH`, `ZH`, `AH`, `cuenca`, `subcuenca`), evitando `fid`.
+       - Persistencia incremental con UPSERT en Supabase raíz (`public.matriz_maestra_fractal`):
+         progreso acumulado, modo "Solo pendientes (próximo lote)", guardado automático cada
+         10 unidades y consulta/exportación de la tabla SQL completa acumulada.
 """
 
 from __future__ import annotations
@@ -21,13 +27,39 @@ import geopandas as gpd
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from shapely.geometry import Point, shape
 
 try:
     from modules import fractal_aleph_ingest as fai
     from modules import fractal_hydro_risk as fhr
+    from modules import fractal_matriz_db as fmdb
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_hydro_risk as fhr
+    import fractal_matriz_db as fmdb
+
+
+# ==============================================================================
+# 1. CATÁLOGOS OFICIALES PRECARGADOS EN 1 CLIC (SUPABASE POSTGIS + STORAGE)
+# ==============================================================================
+URL_TERRITORIO_MAESTRO = (
+    "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/"
+    "TerritorioMaestro.geojson"
+)
+URL_BARRIOS_VEREDAS_MEDELLIN = (
+    "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/"
+    "PoblacionBarriosVeredasMedellin.geojson"
+)
+URL_ANTIOQUIA_GEOJSON = (
+    "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/"
+    "Antioquia.geojson"
+)
+
+OPCION_POSTGIS_CUENCAS = "🌊 Cuencas Hidrográficas — Supabase PostGIS (public.cuencas · 1 Clic)"
+OPCION_POSTGIS_UNIDADES = "🏛️ Unidades Pre-Disueltas — Supabase PostGIS (public.territorio_unidades)"
+OPCION_TERRITORIO_MAESTRO = "🗺️ Territorio Maestro — Storage (AH, ZH, SZH, NSS1-3, CARs, Subregiones)"
+OPCION_BARRIOS_MEDELLIN = "🏙️ Barrios y Veredas de Medellín — Storage (1 Clic)"
+OPCION_ANTIOQUIA = "🌄 Antioquia — Storage (Antioquia.geojson)"
 
 
 def _b64_png(png_bytes: bytes) -> str:
@@ -76,19 +108,176 @@ def _resolver_rasters_cloud_o_local(
     return p_dem, p_cov
 
 
-def _descubrir_catalogos_unidades_sihcli() -> Dict[str, Any]:
-    """
-    Detecta automáticamente capas de unidades de análisis (cuencas, NSS3, municipios,
-    veredas, barrios) ya presentes en `st.session_state` o en `modules.config.Config`.
-    """
-    encontrados: Dict[str, Any] = {}
+# ==============================================================================
+# 2. CARGADORES CACHEADOS (SUPABASE POSTGIS + STORAGE) Y ORDENACIÓN INTELIGENTE
+# ==============================================================================
+def _detectar_prefijo_postgis_en_conn(conn: Any) -> str:
+    from sqlalchemy import text
+    for sch in ("public", "extensions"):
+        try:
+            ok = conn.execute(
+                text(
+                    "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid "
+                    "WHERE n.nspname = :sch AND p.proname = 'st_asgeojson' LIMIT 1"
+                ),
+                {"sch": sch},
+            ).scalar()
+            if ok:
+                return f"{sch}."
+        except Exception:
+            continue
+    return ""
 
-    # 1. Buscar GeoDataFrames ya cargados en st.session_state con >= 2 polígonos
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _listar_niveles_territorio_unidades_postgis() -> Tuple[pd.DataFrame, Optional[str]]:
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        engine = get_engine()
+        with engine.connect() as conn:
+            existe = conn.execute(
+                text("SELECT to_regclass('public.territorio_unidades') IS NOT NULL")
+            ).scalar()
+            if not existe:
+                return pd.DataFrame(), "La tabla `public.territorio_unidades` no existe en la base conectada."
+
+            rows = conn.execute(
+                text(
+                    "SELECT nivel, COUNT(*) AS n_unidades, "
+                    "ROUND(COALESCE(SUM(area_km2), 0)::numeric, 1) AS area_total_km2 "
+                    "FROM public.territorio_unidades "
+                    "GROUP BY nivel "
+                    "ORDER BY nivel"
+                )
+            ).fetchall()
+            df = pd.DataFrame(rows, columns=["nivel", "n_unidades", "area_total_km2"])
+            return df, None
+    except Exception as exc:
+        return pd.DataFrame(), str(exc)
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _listar_padres_por_nivel_postgis(nivel: str) -> List[str]:
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        engine = get_engine()
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT DISTINCT padre FROM public.territorio_unidades "
+                    "WHERE nivel = :niv AND padre IS NOT NULL AND TRIM(padre) <> '' "
+                    "ORDER BY padre"
+                ),
+                {"niv": str(nivel)},
+            ).fetchall()
+            return [str(r[0]) for r in rows]
+    except Exception:
+        return []
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _cargar_territorio_unidades_postgis(
+    nivel: str,
+    padre: Optional[str] = None,
+) -> Tuple[gpd.GeoDataFrame, Optional[str]]:
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        engine = get_engine()
+        with engine.connect() as conn:
+            p = _detectar_prefijo_postgis_en_conn(conn)
+            geom_expr = (
+                f"CASE WHEN {p}ST_SRID(geom_web) IN (0, 4326) "
+                f"THEN {p}ST_AsGeoJSON(geom_web) "
+                f"ELSE {p}ST_AsGeoJSON({p}ST_Transform(geom_web, 4326)) END"
+            )
+            where_sql = "WHERE nivel = :niv AND geom_web IS NOT NULL"
+            params: Dict[str, Any] = {"niv": str(nivel)}
+            if padre and padre != "(Todos)":
+                where_sql += " AND padre = :pad"
+                params["pad"] = str(padre)
+
+            sql = text(
+                f"SELECT nivel, codigo, nombre, padre, n_poligonos, area_km2, "
+                f"centro_lon, centro_lat, {geom_expr} AS geom_json "
+                f"FROM public.territorio_unidades {where_sql} "
+                f"ORDER BY nombre, codigo"
+            )
+            rows = conn.execute(sql, params).fetchall()
+
+        if not rows:
+            return gpd.GeoDataFrame(), None
+
+        registros: List[Dict[str, Any]] = []
+        geoms: List[Any] = []
+        for r in rows:
+            g_txt = r[8]
+            if not g_txt:
+                continue
+            try:
+                geom = shape(json.loads(g_txt))
+                if geom.is_empty:
+                    continue
+            except Exception:
+                continue
+            cod = str(r[1] or "").strip()
+            nom = str(r[2] or "").strip()
+            if nom and cod and nom.upper() != cod.upper() and cod not in nom:
+                etq = f"{nom} ({cod})"
+            else:
+                etq = nom or cod or "Sin nombre"
+            registros.append({
+                "etiqueta_unidad": etq,
+                "nombre": nom or cod,
+                "codigo": cod,
+                "nivel": str(r[0] or ""),
+                "padre": str(r[3] or ""),
+                "n_poligonos": int(r[4] or 1),
+                "area_km2_cat": float(r[5]) if r[5] is not None else None,
+            })
+            geoms.append(geom)
+
+        if not geoms:
+            return gpd.GeoDataFrame(), "No se encontraron geometrías válidas para este nivel."
+
+        return gpd.GeoDataFrame(registros, geometry=geoms, crs="EPSG:4326"), None
+    except Exception as exc:
+        return gpd.GeoDataFrame(), str(exc)
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _inspeccionar_cuencas_postgis_cache() -> Tuple[Dict[str, Any], Optional[str]]:
+    return fmdb.inspeccionar_tabla_postgis_generica("cuencas")
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _cargar_cuencas_postgis_cache(
+    geom_col: str,
+    attr_cols: Tuple[str, ...],
+    col_filtro: Optional[str] = None,
+    valor_filtro: Optional[str] = None,
+) -> Tuple[gpd.GeoDataFrame, Optional[str]]:
+    return fmdb.cargar_tabla_postgis_como_gdf(
+        tabla="cuencas",
+        geom_col=geom_col,
+        attr_cols=list(attr_cols),
+        col_filtro=col_filtro,
+        valor_filtro=valor_filtro,
+        limit=4000,
+    )
+
+
+def _descubrir_catalogos_unidades_sihcli() -> Dict[str, Any]:
+    encontrados: Dict[str, Any] = {}
     for k, val in list(st.session_state.items()):
         if isinstance(val, gpd.GeoDataFrame) and len(val) >= 2 and "geometry" in val.columns:
             encontrados[f"Sesión activa: {k} ({len(val)} unidades)"] = ("gdf", val)
 
-    # 2. Buscar URLs o rutas geoespaciales declaradas en Config (cuencas, subcuencas, municipios, veredas, barrios)
     try:
         from modules.config import Config
         for attr in sorted(dir(Config)):
@@ -105,47 +294,242 @@ def _descubrir_catalogos_unidades_sihcli() -> Dict[str, Any]:
                     encontrados[f"Catálogo Config: {attr}"] = ("url_or_path", val)
     except Exception:
         pass
-
     return encontrados
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def _cargar_gdf_desde_fuente(fuente: str) -> gpd.GeoDataFrame:
-    """Carga un GeoDataFrame desde URL HTTP o ruta local (GeoJSON, GPKG, Parquet)."""
     import requests
 
     if fuente.lower().startswith(("http://", "https://")):
-        r = requests.get(fuente, timeout=30)
+        r = requests.get(fuente, timeout=45)
         r.raise_for_status()
         if fuente.lower().endswith(".parquet"):
-            return gpd.read_parquet(io.BytesIO(r.content))
-        return gpd.read_file(io.BytesIO(r.content))
-    if fuente.lower().endswith(".parquet"):
-        return gpd.read_parquet(fuente)
-    return gpd.read_file(fuente)
+            gdf = gpd.read_parquet(io.BytesIO(r.content))
+        else:
+            gdf = gpd.read_file(io.BytesIO(r.content))
+    elif fuente.lower().endswith(".parquet"):
+        gdf = gpd.read_parquet(fuente)
+    else:
+        gdf = gpd.read_file(fuente)
+
+    if gdf is not None and not gdf.empty:
+        gdf = gdf[gdf.geometry.notna() & (~gdf.geometry.is_empty)].copy()
+        if gdf.crs is None:
+            gdf = gdf.set_crs(epsg=4326)
+    return gdf
+
+
+_TOKENS_HIDRO = ("nss3", "nss2", "nss1", "subc", "cuenca", "quebrad", "szh", "zh", "ah", "microcuenca", "hidrog")
+_TOKENS_TERR = ("etiqueta_unidad", "barrio", "vereda", "comuna", "corregim", "mpio_cnmbr", "municipio", "nom_mpio", "subregion", "car", "territoria", "nombre", "name")
+_TOKENS_TECNICOS = ("fid", "id", "ogc_fid", "objectid", "gid", "shape_area", "shape_leng", "area_ha", "area_km2", "cod_subreg", "dpto_ccdgo", "mpio_ccdgo")
+
+
+def _ordenar_columnas_semanticas(cols: List[str]) -> Tuple[List[str], List[str]]:
+    """
+    Ordena las columnas poniendo PRIMERO las de Cuencas/Hidrología (NSS3, NSS2, NSS1, SZH, ZH, AH,
+    Subcuenca, Cuenca), luego Territorio (Barrio, Vereda, Municipio, Subregión, CAR) y al FINAL
+    los identificadores técnicos (`fid`, `id`, `objectid`, `area_ha`).
+    Retorna: (lista_ordenada, columnas_hidrograficas_detectadas).
+    """
+    hidro_cols: List[str] = []
+    terr_cols: List[str] = []
+    otras_cols: List[str] = []
+    tecnicas_cols: List[str] = []
+
+    for c in cols:
+        cl = c.lower().strip()
+        if cl in _TOKENS_TECNICOS or cl.startswith("cod_") or cl.endswith("_id"):
+            tecnicas_cols.append(c)
+        elif any(tk in cl for tk in _TOKENS_HIDRO) or cl in ("ah", "zh", "szh"):
+            hidro_cols.append(c)
+        elif any(tk in cl for tk in _TOKENS_TERR):
+            terr_cols.append(c)
+        else:
+            otras_cols.append(c)
+
+    # Ordenar hidrográficas de lo más fino (NSS3/cuenca) a lo más macro (AH)
+    def _rank_hidro(name: str) -> int:
+        nl = name.lower()
+        for idx, k in enumerate(("nom_nss3", "nss3", "subc", "cuenca", "quebrad", "nom_nss2", "nss2", "nom_nss1", "nss1", "nom_szh", "szh", "zh", "ah")):
+            if k in nl:
+                return idx
+        return 50
+
+    hidro_cols.sort(key=_rank_hidro)
+    ordenadas = hidro_cols + terr_cols + otras_cols + tecnicas_cols
+    return ordenadas, hidro_cols
 
 
 def _elegir_columna_nombre(gdf: gpd.GeoDataFrame) -> str:
     cols = [c for c in gdf.columns if c != "geometry"]
     if not cols:
         return "index"
-    prioridad = [
-        "NOM_CUENCA", "NOMBRE_CUENCA", "NOMBRE", "nombre", "SUBCUENCA", "CUENCA",
-        "NOM_MPIO", "MUNICIPIO", "NOM_VEREDA", "VEREDA", "NOMBRE_BARRIO", "BARRIO",
-        "NOM_SUBREG", "NAME", "name", "ETIQUETA",
+    ordenadas, _ = _ordenar_columnas_semanticas(cols)
+    return ordenadas[0] if ordenadas else cols[0]
+
+
+def _detectar_columna_filtro_padre(gdf: gpd.GeoDataFrame, col_nom: str) -> Optional[str]:
+    candidatas = [
+        "padre", "subregion", "car", "territoria", "territorio",
+        "comuna", "nombre_comuna", "corregimiento", "mpio_cnmbr", "municipio",
+        "nom_mpio", "nom_szh", "szh", "zh", "ah", "nss1", "nss2", "tipo",
     ]
-    for p in prioridad:
-        if p in cols:
-            return p
-    # Preferir columnas de texto
-    for c in cols:
-        if gdf[c].dtype == object:
-            return c
-    return cols[0]
+    col_map = {c.lower(): c for c in gdf.columns if c != "geometry"}
+    for cand in candidatas:
+        real_c = col_map.get(cand)
+        if real_c and real_c != col_nom:
+            n_u = int(gdf[real_c].dropna().astype(str).nunique())
+            if 2 <= n_u <= 150:
+                return real_c
+    return None
+
+
+def _disolver_unidades_por_columna(
+    gdf: gpd.GeoDataFrame,
+    col_nom: str,
+) -> Tuple[gpd.GeoDataFrame, bool]:
+    g = gdf.copy()
+    g[col_nom] = g[col_nom].fillna("Sin nombre").astype(str).str.strip()
+    n_rows = len(g)
+    n_uniq = int(g[col_nom].nunique())
+    if n_rows <= n_uniq:
+        return g, False
+
+    g["geometry"] = g.geometry.buffer(0)
+    g = g[g.geometry.notna() & (~g.geometry.is_empty)].copy()
+    g_dis = g[[col_nom, "geometry"]].dissolve(by=col_nom, as_index=False)
+    return g_dis, True
+
+
+def _render_graficos_y_descargas_matriz(
+    df_m: pd.DataFrame,
+    gdf_m: Optional[gpd.GeoDataFrame],
+    key_prefix: str,
+    titulo_reporte: str,
+) -> None:
+    """Renderiza tabla, Ranking Top 20 categórico, Plano Melton vs D2D y descargas."""
+    st.dataframe(df_m, width="stretch", hide_index=True)
+
+    if "Indice_Torrencialidad_ITMF" in df_m.columns and "Unidad_Analisis" in df_m.columns:
+        ch1, ch2 = st.columns(2)
+        with ch1:
+            top_df = df_m.head(20).copy()
+            top_df["Unidad_Label"] = top_df["Unidad_Analisis"].astype(str)
+            colores_bar = [
+                "#dc2626" if (pd.notna(v) and float(v) >= 75)
+                else ("#ea580c" if (pd.notna(v) and float(v) >= 55) else ("#d97706" if (pd.notna(v) and float(v) >= 30) else "#15803d"))
+                for v in top_df["Indice_Torrencialidad_ITMF"]
+            ]
+            fig_rk = go.Figure(data=[go.Bar(
+                x=top_df["Indice_Torrencialidad_ITMF"],
+                y=top_df["Unidad_Label"],
+                orientation="h",
+                marker_color=colores_bar,
+                text=[f"{float(v):.1f}" if pd.notna(v) else "" for v in top_df["Indice_Torrencialidad_ITMF"]],
+                textposition="auto",
+            )])
+            fig_rk.update_layout(
+                title="Ranking de Torrencialidad I_TMF (Top 20 unidades)",
+                xaxis=dict(title="I_TMF (0–100)", range=[0, 105]),
+                yaxis=dict(type="category", autorange="reversed"),
+                height=max(380, min(620, 26 * len(top_df) + 80)),
+                margin=dict(l=10, r=20, t=40, b=20),
+            )
+            st.plotly_chart(fig_rk, width="stretch")
+
+        with ch2:
+            if "Numero_Melton" in df_m.columns and "D2D_Fractal" in df_m.columns:
+                fig_sc = go.Figure(data=[go.Scatter(
+                    x=df_m["Numero_Melton"],
+                    y=df_m["D2D_Fractal"],
+                    mode="markers+text" if len(df_m) <= 15 else "markers",
+                    text=df_m["Unidad_Analisis"].astype(str) if len(df_m) <= 15 else None,
+                    textposition="top center",
+                    hovertext=[
+                        f"{r['Unidad_Analisis']}<br>I_TMF={r.get('Indice_Torrencialidad_ITMF')} ({r.get('Categoria_Torrencialidad')})<br>"
+                        f"Ct={r.get('Coef_Torrencialidad_Ct')} | Melton={r.get('Numero_Melton')}<br>"
+                        f"TWI={r.get('Area_Critica_Inundacion_TWI_pct')}% | SPI={r.get('Area_Critica_Torrencial_SPI_pct')}%"
+                        for _, r in df_m.iterrows()
+                    ],
+                    marker=dict(
+                        size=11,
+                        color=df_m["Indice_Torrencialidad_ITMF"],
+                        colorscale="YlOrRd",
+                        cmin=0, cmax=100,
+                        showscale=True,
+                        colorbar=dict(title="I_TMF"),
+                        line=dict(width=1, color="#0f172a"),
+                    ),
+                )])
+                fig_sc.add_vline(x=0.30, line_dash="dash", line_color="#dc2626", annotation_text="Melton = 0.30 (Detritos)")
+                fig_sc.update_layout(
+                    title="Plano Torrencialidad: Número de Melton (M) vs. Dimensión Fractal (D₂D)",
+                    xaxis_title="Número de Melton (M)",
+                    yaxis_title="Dimensión Fractal de Red (D₂D)",
+                    height=420,
+                    margin=dict(l=20, r=20, t=40, b=20),
+                )
+                st.plotly_chart(fig_sc, width="stretch")
+
+    ex1, ex2, ex3, ex4 = st.columns(4)
+    ex1.download_button(
+        "📊 Excel Matriz Maestra (.xlsx)",
+        data=fhr.exportar_matriz_maestra_excel_bytes(df_m),
+        file_name=f"{key_prefix}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        key=f"{key_prefix}_dl_xlsx",
+        width="stretch",
+    )
+    ex2.download_button(
+        "📄 CSV Matriz Maestra (.csv)",
+        data=df_m.to_csv(index=False).encode("utf-8"),
+        file_name=f"{key_prefix}.csv",
+        mime="text/csv",
+        key=f"{key_prefix}_dl_csv",
+        width="stretch",
+    )
+    if gdf_m is not None and not gdf_m.empty:
+        ex3.download_button(
+            "🌐 GeoJSON Temático (QGIS)",
+            data=gdf_m.to_json().encode("utf-8"),
+            file_name=f"{key_prefix}.geojson",
+            mime="application/geo+json",
+            key=f"{key_prefix}_dl_gj",
+            width="stretch",
+        )
+    elif {"Lat_Centroide", "Lon_Centroide"}.issubset(df_m.columns):
+        df_pt = df_m.dropna(subset=["Lat_Centroide", "Lon_Centroide"]).copy()
+        if not df_pt.empty:
+            gdf_pts = gpd.GeoDataFrame(
+                df_pt,
+                geometry=[Point(float(lon), float(lat)) for lon, lat in zip(df_pt["Lon_Centroide"], df_pt["Lat_Centroide"])],
+                crs="EPSG:4326",
+            )
+            for col in list(gdf_pts.columns):
+                if col != "geometry" and str(gdf_pts[col].dtype).startswith(("datetime", "datetimetz")):
+                    gdf_pts[col] = gdf_pts[col].astype(str)
+            ex3.download_button(
+                "🌐 GeoJSON Centroides (QGIS)",
+                data=gdf_pts.to_json().encode("utf-8"),
+                file_name=f"{key_prefix}_centroides.geojson",
+                mime="application/geo+json",
+                key=f"{key_prefix}_dl_gj_pts",
+                width="stretch",
+            )
+    ex4.download_button(
+        "🖨️ Reporte Ejecutivo (HTML → PDF)",
+        data=fhr.construir_reporte_html_matriz_maestra(df_m, titulo=titulo_reporte).encode("utf-8"),
+        file_name=f"{key_prefix}.html",
+        mime="text/html",
+        key=f"{key_prefix}_dl_html",
+        width="stretch",
+    )
 
 
 # ==============================================================================
-# VISTA PRINCIPAL (6ª VISTA DE LA FRACTALOTECA)
+# 3. VISTA PRINCIPAL (6ª VISTA DE LA FRACTALOTECA)
 # ==============================================================================
 def render_hidrorriesgo_y_matriz_maestra(
     nombre_territorio: str = "Territorio Activo",
@@ -161,12 +545,13 @@ def render_hidrorriesgo_y_matriz_maestra(
         "Separa visualmente **Calles**, **Estructuras Geológicas**, **Red de Drenaje D8** y **Red Real Integrada** "
         "con flechas de sentido de la pendiente, identifica **zonas críticas de inundación (TWI)** y "
         "**corredores de creciente/torrencialidad (SPI)**, calcula el **Índice de Torrencialidad ($C_t$, Melton $M$, $I_{TMF}$)** "
-        "y genera la **Matriz Maestra** para múltiples cuencas o unidades de análisis."
+        "y construye progresivamente la tabla SQL **`public.matriz_maestra_fractal`** en Supabase."
     )
 
-    tab_mapas, tab_matriz = st.tabs([
+    tab_mapas, tab_matriz, tab_sql = st.tabs([
         "🗺️ Mapas 2×2 (Calles · Geología · Drenaje · Red Real) y Torrencialidad",
-        "📊 Matriz Maestra Multi-Cuenca (Unidades de Análisis)",
+        "📊 Matriz Maestra Multi-Cuenca (Lotes Incrementales → Supabase)",
+        "🗄️ Tabla SQL Acumulada (public.matriz_maestra_fractal)",
     ])
 
     # ==========================================================================
@@ -255,7 +640,6 @@ def render_hidrorriesgo_y_matriz_maestra(
                 sc = res_hr["calles"]["stats_calles"]
                 col_t = torr["color_hex"]
 
-                # --- BANNER DE ÍNDICE DE TORRENCIALIDAD Y RIESGO ---
                 st.markdown(
                     f'<div style="border:1px solid #e2e8f0;border-left:6px solid {col_t};border-radius:10px;'
                     f'padding:12px 16px;background:#ffffff;margin:6px 0 12px 0;box-shadow:0 2px 6px rgba(15,23,42,0.05);">'
@@ -282,7 +666,6 @@ def render_hidrorriesgo_y_matriz_maestra(
                 k5.metric("💧 Zona Inundación (TWI)", f"{sd['pct_area_inundacion_twi']:.1f}%", f"{sd['area_inundacion_ha']:.1f} ha ({sd['n_zonas_inundacion']} zonas)")
                 k6.metric("⚡ Corredor Creciente (SPI)", f"{sd['pct_area_torrencial_spi']:.1f}%", f"{sd['area_torrencial_ha']:.1f} ha ({sd['n_zonas_torrencialidad']} corr.)")
 
-                # --- PANEL 2×2 DE MAPAS SINCRONIZADOS (2 COLUMNAS × 2 FILAS) ---
                 st.markdown("#### 🗺️ Panel Comparativo (2 Columnas): Calles · Geología · Drenaje · Red Real Integrada")
                 mp = res_hr["mapas_png"]
 
@@ -339,7 +722,6 @@ def render_hidrorriesgo_y_matriz_maestra(
                         unsafe_allow_html=True,
                     )
 
-                # --- DESGLOSE DEL ÍNDICE DE TORRENCIALIDAD ---
                 st.divider()
                 st.markdown("#### 📈 Desglose del Índice de Torrencialidad Morfométrica–Fractal ($I_{TMF}$)")
                 g_c1, g_c2 = st.columns([1.4, 1.0])
@@ -356,6 +738,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     fig_t.update_layout(
                         title=f"Aporte de cada componente a I_TMF = {torr['indice_torrencialidad_tmf']:.1f} / 100",
                         xaxis=dict(title="Sub-índice normalizado (0–100)", range=[0, 105]),
+                        yaxis=dict(type="category"),
                         height=280,
                         margin=dict(l=10, r=20, t=38, b=20),
                     )
@@ -366,7 +749,6 @@ def render_hidrorriesgo_y_matriz_maestra(
                     st.latex(r"M = \frac{(Z_{\max} - Z_{\min})_{\text{km}}}{\sqrt{A_{\text{km}^2}}}")
                     st.latex(r"\text{TWI} = \ln\!\left(\frac{a}{\tan\beta + 0.005}\right), \quad \text{SPI} = \ln(a\cdot\tan\beta + 1)")
 
-                # --- VISOR INTERACTIVO PANTALLA COMPLETA (FOLIUM CON FLECHAS SVG Y TWI/SPI) ---
                 st.divider()
                 st.markdown("#### 🛰️ Visor Interactivo de Escorrentía Real (Flechas de Sentido del Agua + Zonas TWI/SPI)")
                 from streamlit_folium import st_folium
@@ -413,28 +795,139 @@ def render_hidrorriesgo_y_matriz_maestra(
                 st_folium(m_hr, width=None, height=620, returned_objects=[], key=f"fhr_folium_{slug_t}")
 
     # ==========================================================================
-    # TAB B: MATRIZ MAESTRA MULTI-CUENCA / TODAS LAS UNIDADES DE ANÁLISIS
+    # TAB B: MATRIZ MAESTRA MULTI-CUENCA (LOTES INCREMENTALES -> SUPABASE SQL)
     # ==========================================================================
     with tab_matriz:
-        st.markdown("#### 📊 Generador de Matriz Maestra para Múltiples Cuencas / Unidades de Análisis")
+        st.markdown("#### 📊 Generador Incremental de Matriz Maestra (Cuencas y Unidades de Análisis → Supabase SQL)")
         st.caption(
-            "Calcula en lote los indicadores fractales ($D_{2D}$, $R^2$, $\\Lambda$, $R_b$, $D_d$, azimut, $R$, $H$), "
-            "coberturas (`Cob2026`), zonas críticas (`TWI`/`SPI`) y el **Índice de Torrencialidad ($C_t$, Melton $M$, $I_{TMF}$)** "
-            "para un conjunto completo de cuencas, microcuencas, veredas, barrios o municipios."
+            "Carga tus **Cuencas Hidrográficas** (`public.cuencas`, `public.territorio_unidades` o `TerritorioMaestro.geojson`) "
+            "o **Barrios/Veredas de Medellín** en 1 clic, procesa en lotes seguros sin repetir unidades ya calculadas "
+            "y acumula todo en la tabla raíz **`public.matriz_maestra_fractal`** de Supabase."
         )
 
-        catalogos = _descubrir_catalogos_unidades_sihcli()
-        fuentes_opc = list(catalogos.keys()) + [
+        catalogos_extra = _descubrir_catalogos_unidades_sihcli()
+        fuentes_opc = [
+            OPCION_POSTGIS_CUENCAS,
+            OPCION_POSTGIS_UNIDADES,
+            OPCION_TERRITORIO_MAESTRO,
+            OPCION_BARRIOS_MEDELLIN,
+            OPCION_ANTIOQUIA,
+        ] + list(catalogos_extra.keys()) + [
             "📂 Subir GeoJSON / GPKG de unidades de análisis",
             "🔗 Cargar catálogo desde URL (Supabase Storage / GeoJSON)",
-            "🗄️ Consolidar todas las fichas guardadas en Fractaloteca PostGIS",
         ]
 
-        f_sel = st.selectbox("Fuente de las unidades de análisis:", options=fuentes_opc, key="fhr_mm_fuente")
+        f_sel = st.selectbox("Catálogo de cuencas / unidades (precarga en 1 clic):", options=fuentes_opc, key="fhr_mm_fuente")
 
         gdf_lote: Optional[gpd.GeoDataFrame] = None
-        if f_sel in catalogos:
-            tipo_c, val_c = catalogos[f_sel]
+        es_pre_disuelto = False
+        nivel_etiqueta_sql = "General"
+        catalogo_etiqueta_sql = f_sel
+
+        if f_sel == OPCION_POSTGIS_CUENCAS:
+            catalogo_etiqueta_sql = "public.cuencas"
+            info_c, err_c = _inspeccionar_cuencas_postgis_cache()
+            if err_c or not info_c.get("geom_col"):
+                st.warning(
+                    f"No se pudo abrir `public.cuencas` ({err_c or 'sin columna geometry'}). "
+                    "Prueba **`🏛️ Unidades Pre-Disueltas (public.territorio_unidades)`** o **`🗺️ Territorio Maestro`**."
+                )
+            else:
+                cols_ord_c, cols_hidro_c = _ordenar_columnas_semanticas(info_c["attr_cols"])
+                if cols_hidro_c:
+                    st.caption(f"🌊 Columnas de cuencas detectadas en `public.cuencas` ({info_c['n_rows']:,} registros): `{'`, `'.join(cols_hidro_c)}`")
+                fc1, fc2 = st.columns([1.2, 1.4])
+                col_f_c = fc1.selectbox(
+                    "Filtrar `public.cuencas` por columna (opcional):",
+                    options=["(Sin filtro)"] + cols_ord_c,
+                    key="fhr_pg_c_colf",
+                )
+                val_f_c = "(Todas)"
+                if col_f_c != "(Sin filtro)":
+                    vals_c = ["(Todas)"] + fmdb.listar_valores_distintos_columna_postgis("cuencas", col_f_c)
+                    val_f_c = fc2.selectbox(f"Valor de `{col_f_c}`:", options=vals_c, key=f"fhr_pg_c_valf_{col_f_c}")
+                else:
+                    fc2.caption("Cargará las cuencas con su jerarquía completa (NSS3, NSS2, NSS1, SZH, ZH, AH).")
+
+                with st.spinner("Cargando cuencas desde `public.cuencas` (Supabase PostGIS)..."):
+                    gdf_lote, err_load_c = _cargar_cuencas_postgis_cache(
+                        info_c["geom_col"],
+                        tuple(info_c["attr_cols"]),
+                        col_filtro=None if col_f_c == "(Sin filtro)" else col_f_c,
+                        valor_filtro=val_f_c,
+                    )
+                if err_load_c:
+                    st.error(f"Error consultando `public.cuencas`: {err_load_c}")
+
+        elif f_sel == OPCION_POSTGIS_UNIDADES:
+            catalogo_etiqueta_sql = "public.territorio_unidades"
+            df_niv, err_niv = _listar_niveles_territorio_unidades_postgis()
+            if err_niv or df_niv.empty:
+                st.warning(
+                    f"No se pudo consultar `public.territorio_unidades` ({err_niv or 'tabla vacía'}). "
+                    "Puedes elegir **`🌊 Cuencas Hidrográficas (public.cuencas)`** o **`🗺️ Territorio Maestro`**."
+                )
+            else:
+                niveles_list = df_niv["nivel"].astype(str).tolist()
+                # Priorizar niveles de cuencas (NSS3 / NSS2 / NSS1 / SZH / cuenca) por defecto
+                idx_def_niv = 0
+                for kw_n in ("nss3", "nss2", "nss1", "cuenca", "szh"):
+                    hit = next((i for i, n in enumerate(niveles_list) if kw_n in n.lower()), None)
+                    if hit is not None:
+                        idx_def_niv = hit
+                        break
+                niv_labels = {
+                    str(r["nivel"]): f"{r['nivel']} ({int(r['n_unidades'])} unidades · {float(r['area_total_km2']):,.0f} km²)"
+                    for _, r in df_niv.iterrows()
+                }
+                p1, p2 = st.columns([1.3, 1.3])
+                niv_sel = p1.selectbox(
+                    "Nivel jerárquico en `territorio_unidades`:",
+                    options=niveles_list,
+                    index=idx_def_niv,
+                    format_func=lambda k: niv_labels.get(k, k),
+                    key="fhr_pg_tu_nivel",
+                )
+                nivel_etiqueta_sql = str(niv_sel)
+                padres_disp = _listar_padres_por_nivel_postgis(niv_sel)
+                pad_sel = p2.selectbox(
+                    "Filtrar por unidad padre (opcional):",
+                    options=["(Todos)"] + padres_disp,
+                    key=f"fhr_pg_tu_padre_{niv_sel}",
+                )
+                with st.spinner(f"Cargando polígonos pre-disueltos de nivel `{niv_sel}` desde Supabase PostGIS..."):
+                    gdf_lote, err_g = _cargar_territorio_unidades_postgis(niv_sel, pad_sel)
+                if err_g:
+                    st.error(f"Error cargando `territorio_unidades`: {err_g}")
+                else:
+                    es_pre_disuelto = True
+
+        elif f_sel == OPCION_TERRITORIO_MAESTRO:
+            catalogo_etiqueta_sql = "TerritorioMaestro.geojson"
+            with st.spinner("☁️ Cargando `TerritorioMaestro.geojson` desde Supabase Storage..."):
+                try:
+                    gdf_lote = _cargar_gdf_desde_fuente(URL_TERRITORIO_MAESTRO)
+                except Exception as exc:
+                    st.error(f"No se pudo descargar `TerritorioMaestro.geojson`: {exc}")
+
+        elif f_sel == OPCION_BARRIOS_MEDELLIN:
+            catalogo_etiqueta_sql = "PoblacionBarriosVeredasMedellin.geojson"
+            with st.spinner("☁️ Cargando `PoblacionBarriosVeredasMedellin.geojson` desde Supabase Storage..."):
+                try:
+                    gdf_lote = _cargar_gdf_desde_fuente(URL_BARRIOS_VEREDAS_MEDELLIN)
+                except Exception as exc:
+                    st.error(f"No se pudo descargar `PoblacionBarriosVeredasMedellin.geojson`: {exc}")
+
+        elif f_sel == OPCION_ANTIOQUIA:
+            catalogo_etiqueta_sql = "Antioquia.geojson"
+            with st.spinner("☁️ Cargando `Antioquia.geojson` desde Supabase Storage..."):
+                try:
+                    gdf_lote = _cargar_gdf_desde_fuente(URL_ANTIOQUIA_GEOJSON)
+                except Exception as exc:
+                    st.error(f"No se pudo descargar `Antioquia.geojson`: {exc}")
+
+        elif f_sel in catalogos_extra:
+            tipo_c, val_c = catalogos_extra[f_sel]
             if tipo_c == "gdf":
                 gdf_lote = val_c
             else:
@@ -442,136 +935,187 @@ def render_hidrorriesgo_y_matriz_maestra(
                     gdf_lote = _cargar_gdf_desde_fuente(str(val_c))
                 except Exception as exc:
                     st.error(f"No se pudo cargar el catálogo `{val_c}`: {exc}")
+
         elif f_sel.startswith("📂"):
+            catalogo_etiqueta_sql = "Archivo_Local"
             up_u = st.file_uploader(
                 "Sube un archivo `.geojson`, `.json` o `.gpkg` con los polígonos de tus cuencas/unidades:",
                 type=["geojson", "json", "gpkg"],
                 key="fhr_mm_upload",
             )
             if up_u is not None:
+                catalogo_etiqueta_sql = up_u.name
                 try:
                     gdf_lote = gpd.read_file(io.BytesIO(up_u.getvalue()))
                 except Exception as exc:
                     st.error(f"Error leyendo archivo espacial: {exc}")
+
         elif f_sel.startswith("🔗"):
             url_u = st.text_input(
                 "URL pública del GeoJSON / Parquet de cuencas o unidades (Supabase Storage):",
                 value="",
-                placeholder="https://.../storage/v1/object/public/geojson/subcuencas_nss3.geojson",
+                placeholder="https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/...",
                 key="fhr_mm_url",
             )
             if url_u.strip():
+                catalogo_etiqueta_sql = os.path.basename(url_u.strip())
                 try:
                     gdf_lote = _cargar_gdf_desde_fuente(url_u.strip())
                 except Exception as exc:
                     st.error(f"No se pudo leer la URL: {exc}")
-        else:
-            # Consolidado instantáneo de la Fractaloteca PostGIS
-            from modules.fractal_db import cargar_fractaloteca_completa
 
-            df_pg = cargar_fractaloteca_completa(limit=1000)
-            if df_pg.empty:
-                st.info("Aún no hay fichas guardadas en la Fractaloteca PostGIS.")
-            else:
-                st.success(f"Consolidado instantáneo desde Supabase PostGIS: **{len(df_pg)}** registros.")
-                cols_pg = [
-                    c for c in (
-                        "territorio", "especie_o_etiqueta", "tipologia", "subtipo",
-                        "dimension_fractal_2d", "r2_ajuste", "lacunaridad_media",
-                        "porosidad_optica_pct", "orden_strahler_max", "relacion_bifurcacion_rb",
-                        "angulo_mediano_deg", "sinuosidad_media", "azimut_dominante_deg",
-                        "anisotropia_direccional", "entropia_orientacion",
-                        "densidad_red_escalada", "unidad_escala", "latitud", "longitud",
-                    )
-                    if c in df_pg.columns
-                ]
-                df_pg_m = df_pg[cols_pg].copy()
-                st.dataframe(df_pg_m, width="stretch", hide_index=True)
-                cp1, cp2 = st.columns(2)
-                cp1.download_button(
-                    "📊 Descargar Matriz PostGIS (.xlsx)",
-                    data=fhr.exportar_matriz_maestra_excel_bytes(df_pg_m),
-                    file_name="Matriz_Maestra_PostGIS_Fractaloteca.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="fhr_dl_pg_xlsx",
-                    width="stretch",
-                )
-                cp2.download_button(
-                    "📄 Descargar Matriz PostGIS (.csv)",
-                    data=df_pg_m.to_csv(index=False).encode("utf-8"),
-                    file_name="Matriz_Maestra_PostGIS_Fractaloteca.csv",
-                    mime="text/csv",
-                    key="fhr_dl_pg_csv",
-                    width="stretch",
-                )
-            return
-
-        # --- CONFIGURACIÓN Y EJECUCIÓN DEL LOTE MULTI-CUENCA ---
+        # --- CONFIGURACIÓN Y EJECUCIÓN INCREMENTAL HACIA SUPABASE ---
         if gdf_lote is not None and not gdf_lote.empty:
-            st.success(f"Catálogo cargado: **{len(gdf_lote)} unidades espaciales** disponibles.")
-            cols_attr = [c for c in gdf_lote.columns if c != "geometry"]
-            col_def = _elegir_columna_nombre(gdf_lote)
+            cols_raw = [c for c in gdf_lote.columns if c != "geometry"]
+            cols_ordenadas, cols_hidro_det = _ordenar_columnas_semanticas(cols_raw)
+            col_def = cols_ordenadas[0] if cols_ordenadas else "index"
+            src_sig = f"{f_sel}_{len(gdf_lote)}_{','.join(cols_ordenadas[:3])}"
 
-            b1, b2, b3, b4 = st.columns([1.1, 1.4, 0.85, 0.85])
+            if cols_hidro_det and f_sel != OPCION_POSTGIS_CUENCAS:
+                st.caption(f"🌊 Columnas de cuencas detectadas automáticamente (al inicio de la lista): `{'`, `'.join(cols_hidro_det)}`")
+
+            b1, b2, b3, b4 = st.columns([1.25, 1.45, 0.75, 0.80])
             col_nom = b1.selectbox(
-                "Columna de nombre de unidad:",
-                options=cols_attr if cols_attr else ["index"],
-                index=cols_attr.index(col_def) if col_def in cols_attr else 0,
-                key="fhr_mm_col_nom",
+                "Columna de unidad / nivel (Cuencas primero):",
+                options=cols_ordenadas if cols_ordenadas else ["index"],
+                index=0,
+                key=f"fhr_mm_col_nom_v3_{hash(src_sig) & 0xFFFF}",
             )
+
+            # Nombre de nivel SQL (para `public.matriz_maestra_fractal`)
+            if not es_pre_disuelto:
+                nivel_etiqueta_sql = f"{col_nom}" if col_nom != "index" else "General"
+
+            gdf_work = gdf_lote
+            if not es_pre_disuelto:
+                col_pad_sug = _detectar_columna_filtro_padre(gdf_lote, col_nom)
+                if col_pad_sug:
+                    vals_pad = ["(Todas)"] + sorted(gdf_lote[col_pad_sug].dropna().astype(str).unique().tolist())
+                    val_pad_sel = st.selectbox(
+                        f"Filtro rápido por `{col_pad_sug}` (opcional):",
+                        options=vals_pad,
+                        key=f"fhr_mm_fpad_v3_{hash(src_sig) & 0xFFFF}_{col_pad_sug}",
+                    )
+                    if val_pad_sel != "(Todas)":
+                        gdf_work = gdf_lote[gdf_lote[col_pad_sug].astype(str) == val_pad_sel].copy()
+
             if col_nom == "index":
-                nombres_disp = [f"Unidad_{i+1}" for i in range(len(gdf_lote))]
+                nombres_unicos = [f"Unidad_{i+1}" for i in range(len(gdf_work))]
+                tiene_dups = False
             else:
-                nombres_disp = [str(v) for v in gdf_lote[col_nom].fillna("Sin nombre").tolist()]
+                serie_nom = gdf_work[col_nom].fillna("Sin nombre").astype(str).str.strip()
+                nombres_unicos = sorted(serie_nom.unique().tolist())
+                tiene_dups = len(gdf_work) > len(nombres_unicos)
+
+            # --- VERIFICAR PROGRESO ACUMULADO EN SUPABASE (`public.matriz_maestra_fractal`) ---
+            guardadas_sql = fmdb.listar_unidades_guardadas_por_nivel(nivel_etiqueta_sql)
+            ya_guardadas = [u for u in nombres_unicos if u in guardadas_sql]
+            pendientes_sql = [u for u in nombres_unicos if u not in guardadas_sql]
+
+            n_tot_u = len(nombres_unicos)
+            n_ok_sql = len(ya_guardadas)
+            n_pend_sql = len(pendientes_sql)
+            pct_done = n_ok_sql / float(max(1, n_tot_u))
+
+            st.progress(
+                pct_done,
+                text=(
+                    f"🗄️ Progreso en `public.matriz_maestra_fractal` (nivel **`{nivel_etiqueta_sql}`**): "
+                    f"**{n_ok_sql} / {n_tot_u} unidades guardadas** ({pct_done*100:.1f}%) · **{n_pend_sql} pendientes**"
+                    + (f" · Disolución automática desde {len(gdf_work):,} polígonos" if tiene_dups else "")
+                ),
+            )
 
             modo_sel_u = b2.radio(
                 "Alcance del lote:",
-                ["Seleccionar unidades específicas", "Primeras N unidades del catálogo"],
+                ["⏭️ Solo pendientes (próximo lote)", "Seleccionar unidades", "Todas las filtradas"],
                 horizontal=True,
-                key="fhr_mm_alcance",
+                key="fhr_mm_alcance_v3",
             )
-            res_batch = b3.selectbox("Resolución lote:", options=[192, 256, 320], index=1, key="fhr_mm_res")
+            res_batch = b3.selectbox("Resolución:", options=[192, 256, 320], index=1, key="fhr_mm_res")
             pct_batch = b4.slider("Umbral D8 (%):", 90.0, 97.5, 94.5, 0.5, key="fhr_mm_pct")
 
-            if modo_sel_u == "Seleccionar unidades específicas":
+            if modo_sel_u.startswith("⏭️"):
+                if n_pend_sql == 0:
+                    st.success(f"🎉 ¡Nivel `{nivel_etiqueta_sql}` 100% completado en Supabase ({n_tot_u}/{n_tot_u})! Puedes consultar la tabla completa en la pestaña **🗄️ Tabla SQL Acumulada**.")
+                    gdf_sel = gdf_work.iloc[0:0].copy()
+                    col_nom_run = col_nom if col_nom != "index" else "Unidad_Nombre"
+                else:
+                    n_lote_p = st.slider(
+                        "Tamaño del próximo lote de unidades pendientes a procesar y guardar en Supabase:",
+                        min_value=1,
+                        max_value=min(100, n_pend_sql),
+                        value=min(25, n_pend_sql),
+                        key=f"fhr_mm_npend_{nivel_etiqueta_sql}_{n_pend_sql}",
+                    )
+                    lote_noms = set(pendientes_sql[:n_lote_p])
+                    if col_nom == "index":
+                        idxs = [int(e.split("_")[-1]) - 1 for e in pendientes_sql[:n_lote_p]]
+                        gdf_sel = gdf_work.iloc[idxs].copy()
+                        gdf_sel["Unidad_Nombre"] = pendientes_sql[:n_lote_p]
+                        col_nom_run = "Unidad_Nombre"
+                    else:
+                        gdf_sel = gdf_work[gdf_work[col_nom].fillna("Sin nombre").astype(str).str.strip().isin(lote_noms)].copy()
+                        col_nom_run = col_nom
+            elif modo_sel_u == "Seleccionar unidades":
                 elegidas = st.multiselect(
-                    "Elige las cuencas / unidades a procesar en la Matriz Maestra:",
-                    options=sorted(set(nombres_disp)),
-                    default=sorted(set(nombres_disp))[: min(8, len(set(nombres_disp)))],
-                    key="fhr_mm_multi",
+                    "Elige las cuencas / unidades a procesar:",
+                    options=nombres_unicos,
+                    default=pendientes_sql[: min(10, len(pendientes_sql))] if pendientes_sql else nombres_unicos[: min(10, len(nombres_unicos))],
+                    key=f"fhr_mm_multi_v3_{hash(src_sig) & 0xFFFF}_{col_nom}_{len(nombres_unicos)}",
                 )
                 if col_nom == "index":
-                    gdf_run = gdf_lote.iloc[[int(e.split("_")[-1]) - 1 for e in elegidas]].copy()
-                    gdf_run["Unidad_Nombre"] = elegidas
+                    gdf_sel = gdf_work.iloc[[int(e.split("_")[-1]) - 1 for e in elegidas]].copy()
+                    gdf_sel["Unidad_Nombre"] = elegidas
                     col_nom_run = "Unidad_Nombre"
                 else:
-                    gdf_run = gdf_lote[gdf_lote[col_nom].astype(str).isin(elegidas)].drop_duplicates(subset=[col_nom]).copy()
+                    gdf_sel = gdf_work[gdf_work[col_nom].fillna("Sin nombre").astype(str).str.strip().isin(elegidas)].copy()
                     col_nom_run = col_nom
             else:
-                n_top = st.slider(
-                    "Número máximo de unidades a procesar en este lote (protege memoria en Streamlit Cloud):",
-                    min_value=1,
-                    max_value=min(120, len(gdf_lote)),
-                    value=min(15, len(gdf_lote)),
-                    key="fhr_mm_ntop",
-                )
-                gdf_run = gdf_lote.head(n_top).copy()
+                if len(nombres_unicos) > 120:
+                    st.warning(
+                        f"El nivel `{nivel_etiqueta_sql}` tiene **{len(nombres_unicos)} unidades**. "
+                        "Te recomendamos usar **⏭️ Solo pendientes (próximo lote)** en bloques de 25–80 para guardar "
+                        "progresivamente en Supabase sin riesgo de timeout."
+                    )
+                    top_cap = set(nombres_unicos[:120])
+                    gdf_sel = gdf_work[gdf_work[col_nom].fillna("Sin nombre").astype(str).str.strip().isin(top_cap)].copy() if col_nom != "index" else gdf_work.head(120).copy()
+                else:
+                    gdf_sel = gdf_work.copy()
                 if col_nom == "index":
-                    gdf_run["Unidad_Nombre"] = [f"Unidad_{i+1}" for i in range(len(gdf_run))]
+                    gdf_sel["Unidad_Nombre"] = [f"Unidad_{i+1}" for i in range(len(gdf_sel))]
                     col_nom_run = "Unidad_Nombre"
                 else:
                     col_nom_run = col_nom
 
-            inc_cov_lote = st.checkbox(
-                "Incluir % Bosque natural y % Urbano desde Cob2026_Actualizada.tif (recomendado para I_TMF completo)",
+            n_unidades_ejec = (
+                int(gdf_sel[col_nom_run].fillna("Sin nombre").astype(str).str.strip().nunique())
+                if not gdf_sel.empty
+                else 0
+            )
+
+            o1, o2, o3 = st.columns([1.3, 1.4, 1.0])
+            inc_cov_lote = o1.checkbox(
+                "Incluir % Bosque y % Urbano (Cob2026)",
                 value=True,
                 key="fhr_mm_inc_cov",
             )
+            auto_save_sql = o2.checkbox(
+                "💾 Guardar automáticamente en Supabase (`public.matriz_maestra_fractal`)",
+                value=True,
+                key="fhr_mm_auto_sql",
+                help="Hace UPSERT automático en la raíz de Supabase cada 10 unidades y al finalizar el lote.",
+            )
+            nivel_sql_custom = o3.text_input(
+                "Etiqueta `nivel_analisis` SQL:",
+                value=nivel_etiqueta_sql,
+                key=f"fhr_mm_niv_sql_{hash(src_sig) & 0xFFFF}_{nivel_etiqueta_sql}",
+            )
 
             if st.button(
-                f"🚀 Ejecutar Matriz Maestra sobre {len(gdf_run)} unidades",
+                f"🚀 Ejecutar Lote ({n_unidades_ejec} unidades)" + (" y Guardar en Supabase" if auto_save_sql else ""),
                 type="primary",
-                disabled=len(gdf_run) == 0,
+                disabled=n_unidades_ejec == 0,
                 key="fhr_mm_run_btn",
                 width="stretch",
             ):
@@ -579,127 +1123,185 @@ def render_hidrorriesgo_y_matriz_maestra(
                 if not p_dem or not os.path.isfile(p_dem):
                     st.error("No se pudo localizar el raster DEM para procesar el lote.")
                 else:
+                    with st.spinner("Consolidando y disolviendo geometrías por unidad..."):
+                        gdf_run, se_disolvio = _disolver_unidades_por_columna(gdf_sel, col_nom_run)
+                    if se_disolvio:
+                        st.caption(f"Geometrías disueltas: {len(gdf_sel):,} polígonos → **{len(gdf_run)} unidades completas**.")
+
                     prog = st.progress(0.0, text="Iniciando cálculo morfométrico en lote...")
+                    filas_acum: List[Dict[str, Any]] = []
+                    geoms_acum: List[Any] = []
+                    errs_acum: List[str] = []
+                    total_r = len(gdf_run)
+                    n_saved_sql = 0
+                    niv_sql_eff = str(nivel_sql_custom or nivel_etiqueta_sql).strip() or "General"
 
-                    def _cb(i_cur: int, tot: int, nom_u: str) -> None:
-                        prog.progress(i_cur / float(max(1, tot)), text=f"Procesando ({i_cur}/{tot}): **{nom_u}**")
+                    buffer_sql: List[Dict[str, Any]] = []
+                    for idx_i, (_, row) in enumerate(gdf_run.iterrows(), 1):
+                        nom_u = str(row.get(col_nom_run) or f"Unidad_{idx_i}").strip()
+                        prog.progress(
+                            idx_i / float(max(1, total_r)),
+                            text=f"Procesando ({idx_i}/{total_r}): **{nom_u}**" + (f" · Guardadas SQL: {n_saved_sql}" if auto_save_sql else ""),
+                        )
+                        try:
+                            g_one = gpd.GeoDataFrame([row], crs=gdf_run.crs)
+                            fila = fhr.evaluar_unidad_para_matriz_maestra(
+                                gdf_unidad=g_one,
+                                nombre_unidad=nom_u,
+                                path_dem=p_dem,
+                                path_cov=p_cov if inc_cov_lote else None,
+                                percentil_drenaje=float(pct_batch),
+                                max_dim=int(res_batch),
+                            )
+                            filas_acum.append(fila)
+                            geoms_acum.append(row.geometry)
+                            buffer_sql.append(fila)
+                        except Exception as exc:
+                            errs_acum.append(f"{nom_u}: {exc}")
 
-                    df_m, gdf_m, errs = fhr.ejecutar_matriz_maestra_lote(
-                        gdf_unidades=gdf_run,
-                        col_nombre=col_nom_run,
-                        path_dem=p_dem,
-                        path_cov=p_cov if inc_cov_lote else None,
-                        percentil_drenaje=float(pct_batch),
-                        max_dim=int(res_batch),
-                        progress_cb=_cb,
-                    )
+                        # Guardado incremental por bloques de 10 unidades para máxima seguridad
+                        if auto_save_sql and len(buffer_sql) >= 10:
+                            ok_s, _, n_s = fmdb.guardar_lote_matriz_maestra_supabase(
+                                pd.DataFrame(buffer_sql),
+                                nivel_analisis=niv_sql_eff,
+                                catalogo_origen=catalogo_etiqueta_sql,
+                                resolucion_px=int(res_batch),
+                                umbral_d8_pct=float(pct_batch),
+                            )
+                            if ok_s:
+                                n_saved_sql += n_s
+                            buffer_sql = []
+
+                    # Guardar remanente final del lote
+                    msg_sql_final = ""
+                    if auto_save_sql and buffer_sql:
+                        ok_s, msg_s, n_s = fmdb.guardar_lote_matriz_maestra_supabase(
+                            pd.DataFrame(buffer_sql),
+                            nivel_analisis=niv_sql_eff,
+                            catalogo_origen=catalogo_etiqueta_sql,
+                            resolucion_px=int(res_batch),
+                            umbral_d8_pct=float(pct_batch),
+                        )
+                        if ok_s:
+                            n_saved_sql += n_s
+                            msg_sql_final = f" · 🗄️ **{n_saved_sql} registros guardados en `public.matriz_maestra_fractal`** (nivel `{niv_sql_eff}`)."
+                        else:
+                            st.warning(msg_s)
+                    elif auto_save_sql and n_saved_sql > 0:
+                        msg_sql_final = f" · 🗄️ **{n_saved_sql} registros guardados en `public.matriz_maestra_fractal`** (nivel `{niv_sql_eff}`)."
+
                     prog.empty()
+                    df_m = pd.DataFrame(filas_acum)
+                    if not df_m.empty:
+                        df_m = df_m.sort_values("Indice_Torrencialidad_ITMF", ascending=False).reset_index(drop=True)
+                        geom_map = {f["Unidad_Analisis"]: g for f, g in zip(filas_acum, geoms_acum)}
+                        gdf_m = gpd.GeoDataFrame(
+                            df_m.copy(),
+                            geometry=[geom_map[u] for u in df_m["Unidad_Analisis"]],
+                            crs=gdf_run.crs,
+                        )
+                        try:
+                            if gdf_m.crs is not None and gdf_m.crs.to_epsg() != 4326:
+                                gdf_m = gdf_m.to_crs("+proj=longlat +datum=WGS84 +no_defs")
+                        except Exception:
+                            pass
+                    else:
+                        gdf_m = gpd.GeoDataFrame()
+
                     st.session_state["fhr_matriz_maestra_df"] = df_m
                     st.session_state["fhr_matriz_maestra_gdf"] = gdf_m
-                    st.session_state["fhr_matriz_maestra_errs"] = errs
+                    st.session_state["fhr_matriz_maestra_errs"] = errs_acum
+                    st.session_state["fhr_matriz_maestra_meta"] = {
+                        "nivel": niv_sql_eff,
+                        "catalogo": catalogo_etiqueta_sql,
+                        "res": int(res_batch),
+                        "pct": float(pct_batch),
+                        "msg_sql": msg_sql_final,
+                    }
 
             df_m_res = st.session_state.get("fhr_matriz_maestra_df")
             gdf_m_res = st.session_state.get("fhr_matriz_maestra_gdf")
             errs_res = st.session_state.get("fhr_matriz_maestra_errs") or []
+            meta_res = st.session_state.get("fhr_matriz_maestra_meta") or {}
 
             if df_m_res is not None and not df_m_res.empty:
-                st.success(f"✅ Matriz Maestra generada con **{len(df_m_res)} unidades** (ordenadas por Índice de Torrencialidad $I_{{TMF}}$).")
+                st.success(
+                    f"✅ Lote actual completado con **{len(df_m_res)} unidades** (ordenadas por $I_{{TMF}}$)"
+                    + str(meta_res.get("msg_sql") or ".")
+                )
                 if errs_res:
                     with st.expander(f"⚠️ {len(errs_res)} unidades omitidas (fuera del DEM o polígono muy pequeño)"):
                         for e in errs_res[:25]:
                             st.markdown(f"- {e}")
 
-                st.dataframe(df_m_res, width="stretch", hide_index=True)
-
-                # Gráficos comparativos del ranking multi-cuenca
-                ch1, ch2 = st.columns(2)
-                with ch1:
-                    top_df = df_m_res.head(20)
-                    colores_bar = [
-                        "#dc2626" if v >= 75 else ("#ea580c" if v >= 55 else ("#d97706" if v >= 30 else "#15803d"))
-                        for v in top_df["Indice_Torrencialidad_ITMF"]
-                    ]
-                    fig_rk = go.Figure(data=[go.Bar(
-                        x=top_df["Indice_Torrencialidad_ITMF"],
-                        y=top_df["Unidad_Analisis"],
-                        orientation="h",
-                        marker_color=colores_bar,
-                        text=[f"{v:.1f}" for v in top_df["Indice_Torrencialidad_ITMF"]],
-                        textposition="auto",
-                    )])
-                    fig_rk.update_layout(
-                        title="Ranking de Torrencialidad I_TMF (Top 20 unidades)",
-                        xaxis=dict(title="I_TMF (0–100)", range=[0, 105]),
-                        yaxis=dict(autorange="reversed"),
-                        height=380,
-                        margin=dict(l=10, r=20, t=40, b=20),
+                # Botón manual de respaldo para guardar/actualizar en Supabase
+                if st.button("💾 Guardar / Actualizar este lote en Supabase (`public.matriz_maestra_fractal`)", key="fhr_btn_save_manual_sql"):
+                    ok_m, msg_m, _ = fmdb.guardar_lote_matriz_maestra_supabase(
+                        df_m_res,
+                        nivel_analisis=meta_res.get("nivel") or nivel_etiqueta_sql,
+                        catalogo_origen=meta_res.get("catalogo") or catalogo_etiqueta_sql,
+                        resolucion_px=int(meta_res.get("res") or 256),
+                        umbral_d8_pct=float(meta_res.get("pct") or 94.5),
                     )
-                    st.plotly_chart(fig_rk, width="stretch")
+                    if ok_m:
+                        st.success(f"✅ {msg_m}")
+                    else:
+                        st.error(msg_m)
 
-                with ch2:
-                    fig_sc = go.Figure(data=[go.Scatter(
-                        x=df_m_res["Numero_Melton"],
-                        y=df_m_res["D2D_Fractal"],
-                        mode="markers+text" if len(df_m_res) <= 15 else "markers",
-                        text=df_m_res["Unidad_Analisis"] if len(df_m_res) <= 15 else None,
-                        textposition="top center",
-                        hovertext=[
-                            f"{r['Unidad_Analisis']}<br>I_TMF={r['Indice_Torrencialidad_ITMF']} ({r['Categoria_Torrencialidad']})<br>Ct={r['Coef_Torrencialidad_Ct']} | Melton={r['Numero_Melton']}<br>TWI={r['Area_Critica_Inundacion_TWI_pct']}% | SPI={r['Area_Critica_Torrencial_SPI_pct']}%"
-                            for _, r in df_m_res.iterrows()
-                        ],
-                        marker=dict(
-                            size=11,
-                            color=df_m_res["Indice_Torrencialidad_ITMF"],
-                            colorscale="YlOrRd",
-                            cmin=0, cmax=100,
-                            showscale=True,
-                            colorbar=dict(title="I_TMF"),
-                            line=dict(width=1, color="#0f172a"),
-                        ),
-                    )])
-                    fig_sc.add_vline(x=0.30, line_dash="dash", line_color="#dc2626", annotation_text="Melton = 0.30 (Detritos)")
-                    fig_sc.update_layout(
-                        title="Plano Torrencialidad: Número de Melton (M) vs. Dimensión Fractal (D₂D)",
-                        xaxis_title="Número de Melton (M)",
-                        yaxis_title="Dimensión Fractal de Red (D₂D)",
-                        height=380,
-                        margin=dict(l=20, r=20, t=40, b=20),
-                    )
-                    st.plotly_chart(fig_sc, width="stretch")
-
-                # Exportaciones de la Matriz Maestra
-                ex1, ex2, ex3, ex4 = st.columns(4)
-                ex1.download_button(
-                    "📊 Excel Matriz Maestra (.xlsx)",
-                    data=fhr.exportar_matriz_maestra_excel_bytes(df_m_res),
-                    file_name="Matriz_Maestra_Fractal_Torrencialidad.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
-                    key="fhr_dl_mm_xlsx",
-                    width="stretch",
+                _render_graficos_y_descargas_matriz(
+                    df_m=df_m_res,
+                    gdf_m=gdf_m_res,
+                    key_prefix=f"Matriz_Maestra_Lote_{str(meta_res.get('nivel') or 'Cuencas').replace(' ', '_')}",
+                    titulo_reporte=f"Matriz Maestra Morfométrica y de Torrencialidad — {meta_res.get('nivel') or 'Lote'}",
                 )
-                ex2.download_button(
-                    "📄 CSV Matriz Maestra (.csv)",
-                    data=df_m_res.to_csv(index=False).encode("utf-8"),
-                    file_name="Matriz_Maestra_Fractal_Torrencialidad.csv",
-                    mime="text/csv",
-                    key="fhr_dl_mm_csv",
-                    width="stretch",
-                )
-                if gdf_m_res is not None and not gdf_m_res.empty:
-                    ex3.download_button(
-                        "🌐 GeoJSON Temático (QGIS)",
-                        data=gdf_m_res.to_json().encode("utf-8"),
-                        file_name="Matriz_Maestra_Fractal_Torrencialidad.geojson",
-                        mime="application/geo+json",
-                        key="fhr_dl_mm_gj",
-                        width="stretch",
-                    )
-                ex4.download_button(
-                    "🖨️ Reporte Ejecutivo (HTML → PDF)",
-                    data=fhr.construir_reporte_html_matriz_maestra(df_m_res).encode("utf-8"),
-                    file_name="Reporte_Matriz_Maestra_Torrencialidad.html",
-                    mime="text/html",
-                    key="fhr_dl_mm_html",
-                    width="stretch",
+
+    # ==========================================================================
+    # TAB C: TABLA SQL ACUMULADA EN SUPABASE RAÍZ (`public.matriz_maestra_fractal`)
+    # ==========================================================================
+    with tab_sql:
+        st.markdown("#### 🗄️ Tabla SQL Maestra en Supabase Raíz (`public.matriz_maestra_fractal`)")
+        st.caption(
+            "Consulta, analiza y exporta la **Matriz Maestra completa** que vas construyendo incrementalmente "
+            "en la base de datos SQL de Supabase (`public.matriz_maestra_fractal`), lista para cruzar en QGIS, "
+            "Power BI, SQL o con `public.territorio_unidades`."
+        )
+
+        cs1, cs2 = st.columns([1.2, 2.2], vertical_alignment="center")
+        with cs1:
+            if st.button("🔧 Crear / Verificar tabla SQL en Supabase", key="fhr_btn_ensure_sql", width="stretch"):
+                ok_t, msg_t = fmdb.asegurar_tabla_matriz_maestra()
+                if ok_t:
+                    st.success(f"✅ {msg_t}")
+                else:
+                    st.error(msg_t)
+        with cs2:
+            with st.expander("📋 Ver / Copiar SQL DDL de `public.matriz_maestra_fractal` (para Supabase SQL Editor)"):
+                st.code(fmdb.obtener_ddl_matriz_maestra_sql("extensions"), language="sql")
+
+        df_resumen_sql, err_res_sql = fmdb.listar_resumen_niveles_matriz_supabase()
+        if err_res_sql:
+            st.error(f"Error consultando `public.matriz_maestra_fractal`: {err_res_sql}")
+        elif df_resumen_sql.empty:
+            st.info(
+                "La tabla `public.matriz_maestra_fractal` aún no tiene registros. "
+                "Ve a la pestaña **📊 Matriz Maestra Multi-Cuenca**, elige tus cuencas (p. ej. `public.cuencas` o "
+                "`public.territorio_unidades`) y ejecuta tu primer lote con **💾 Guardar automáticamente en Supabase** activado."
+            )
+        else:
+            tot_reg = int(df_resumen_sql["n_unidades"].sum())
+            st.success(f"📊 Total acumulado en `public.matriz_maestra_fractal`: **{tot_reg:,} unidades** distribuidas en **{len(df_resumen_sql)} niveles**.")
+            st.dataframe(df_resumen_sql, width="stretch", hide_index=True)
+
+            nivs_sql = ["(Todos los niveles)"] + df_resumen_sql["nivel_analisis"].astype(str).tolist()
+            niv_q = st.selectbox("Filtrar consulta SQL por `nivel_analisis`:", options=nivs_sql, key="fhr_sql_filt_niv")
+
+            df_sql_full, err_full = fmdb.cargar_matriz_maestra_desde_supabase(nivel_analisis=niv_q, limit=5000)
+            if err_full:
+                st.error(f"Error leyendo registros: {err_full}")
+            elif not df_sql_full.empty:
+                _render_graficos_y_descargas_matriz(
+                    df_m=df_sql_full,
+                    gdf_m=None,
+                    key_prefix=f"Supabase_Matriz_Maestra_{niv_q.replace(' ', '_').replace('(', '').replace(')', '')}",
+                    titulo_reporte=f"Matriz Maestra Acumulada Supabase — {niv_q}",
                 )
