@@ -1035,22 +1035,24 @@ def render_hidrorriesgo_y_matriz_maestra(
             res_batch = b3.selectbox("Resolución:", options=[192, 256, 320], index=1, key="fhr_mm_res")
             pct_batch = b4.slider("Umbral D8 (%):", 90.0, 97.5, 94.5, 0.5, key="fhr_mm_pct")
 
+            gdf_sel = gdf_work.iloc[0:0].copy()
+            col_nom_run = col_nom if col_nom != "index" else "Unidad_Nombre"
+
             if modo_sel_u.startswith("⏭️"):
                 if n_pend_sql == 0:
                     st.success(f"🎉 ¡Nivel `{nivel_etiqueta_sql}` 100% completado en Supabase ({n_tot_u}/{n_tot_u})! Puedes consultar la tabla completa en la pestaña **🗄️ Tabla SQL Acumulada**.")
-                    gdf_sel = gdf_work.iloc[0:0].copy()
-                    col_nom_run = col_nom if col_nom != "index" else "Unidad_Nombre"
-                elif n_pend_sql == 1:
-                    n_lote_p = 1
-                    st.info(f"Queda **1 sola unidad pendiente** en `{nivel_etiqueta_sql}`: **`{pendientes_sql[0]}`** (lista para completar el 100%).")
                 else:
-                    n_lote_p = st.slider(
-                        "Tamaño del próximo lote de unidades pendientes a procesar y guardar en Supabase:",
-                        min_value=1,
-                        max_value=min(100, n_pend_sql),
-                        value=min(25, n_pend_sql),
-                        key=f"fhr_mm_npend_{nivel_etiqueta_sql}_{n_pend_sql}",
-                    )
+                    if n_pend_sql == 1:
+                        n_lote_p = 1
+                        st.info(f"Queda **1 sola unidad pendiente** en `{nivel_etiqueta_sql}`: **`{pendientes_sql[0]}`** (lista para completar el 100%).")
+                    else:
+                        n_lote_p = st.slider(
+                            "Tamaño del próximo lote de unidades pendientes a procesar y guardar en Supabase:",
+                            min_value=1,
+                            max_value=min(100, n_pend_sql),
+                            value=min(25, n_pend_sql),
+                            key=f"fhr_mm_npend_{nivel_etiqueta_sql}_{n_pend_sql}",
+                        )
                     lote_noms = set(pendientes_sql[:n_lote_p])
                     if col_nom == "index":
                         idxs = [int(e.split("_")[-1]) - 1 for e in pendientes_sql[:n_lote_p]]
