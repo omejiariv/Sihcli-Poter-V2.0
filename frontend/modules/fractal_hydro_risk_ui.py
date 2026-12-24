@@ -1040,6 +1040,9 @@ def render_hidrorriesgo_y_matriz_maestra(
                     st.success(f"🎉 ¡Nivel `{nivel_etiqueta_sql}` 100% completado en Supabase ({n_tot_u}/{n_tot_u})! Puedes consultar la tabla completa en la pestaña **🗄️ Tabla SQL Acumulada**.")
                     gdf_sel = gdf_work.iloc[0:0].copy()
                     col_nom_run = col_nom if col_nom != "index" else "Unidad_Nombre"
+                elif n_pend_sql == 1:
+                    n_lote_p = 1
+                    st.info(f"Queda **1 sola unidad pendiente** en `{nivel_etiqueta_sql}`: **`{pendientes_sql[0]}`** (lista para completar el 100%).")
                 else:
                     n_lote_p = st.slider(
                         "Tamaño del próximo lote de unidades pendientes a procesar y guardar en Supabase:",
