@@ -325,6 +325,36 @@ _TOKENS_TERR = ("etiqueta_unidad", "barrio", "vereda", "comuna", "corregim", "mp
 _TOKENS_TECNICOS = ("fid", "id", "ogc_fid", "objectid", "gid", "shape_area", "shape_leng", "area_ha", "area_km2", "cod_subreg", "dpto_ccdgo", "mpio_ccdgo")
 
 
+def _enriquecer_claves_unicas_cuencas(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Si el catálogo tiene columnas de nombre de cuenca y código único (p. ej. `nom_nss3` + `nss3`,
+    `nom_nss2` + `nss2`, `nom_nss1` + `nss1` o `nombre_cuenca` + `id_cuenca`), crea columnas
+    compuestas únicas (`Nombre (Código)`) para evitar disolver homónimos (como varias
+    'Q. La Esperanza' o 'SN' dispersas por todo Antioquia) en un solo multipolígono vacío.
+    """
+    if gdf is None or gdf.empty:
+        return gdf
+    col_map = {c.lower(): c for c in gdf.columns if c != "geometry"}
+    pares = [
+        ("nom_nss3", "nss3", "cuenca_nss3_unica"),
+        ("nombre_cuenca", "id_cuenca", "cuenca_unica"),
+        ("nom_nss2", "nss2", "cuenca_nss2_unica"),
+        ("nom_nss1", "nss1", "cuenca_nss1_unica"),
+    ]
+    g_out = None
+    for c_nom_l, c_cod_l, c_dest in pares:
+        if c_nom_l in col_map and c_cod_l in col_map and c_dest not in gdf.columns:
+            if g_out is None:
+                g_out = gdf.copy()
+            s_nom = g_out[col_map[c_nom_l]].fillna("").astype(str).str.strip()
+            s_cod = g_out[col_map[c_cod_l]].fillna("").astype(str).str.strip()
+            g_out[c_dest] = [
+                f"{n} ({k})" if (n and k and k not in n) else (n or k or "Sin nombre")
+                for n, k in zip(s_nom.tolist(), s_cod.tolist())
+            ]
+    return g_out if g_out is not None else gdf
+
+
 def _ordenar_columnas_semanticas(cols: List[str]) -> Tuple[List[str], List[str]]:
     """
     Ordena las columnas poniendo PRIMERO las de Cuencas/Hidrología (NSS3, NSS2, NSS1, SZH, ZH, AH,
@@ -351,7 +381,7 @@ def _ordenar_columnas_semanticas(cols: List[str]) -> Tuple[List[str], List[str]]
     # Ordenar hidrográficas de lo más fino (NSS3/cuenca) a lo más macro (AH)
     def _rank_hidro(name: str) -> int:
         nl = name.lower()
-        for idx, k in enumerate(("nom_nss3", "nss3", "subc", "cuenca", "quebrad", "nom_nss2", "nss2", "nom_nss1", "nss1", "nom_szh", "szh", "zh", "ah")):
+        for idx, k in enumerate(("cuenca_nss3_unica", "cuenca_unica", "cuenca_nss2_unica", "cuenca_nss1_unica", "nom_nss3", "nss3", "subc", "cuenca", "quebrad", "nom_nss2", "nss2", "nom_nss1", "nss1", "nom_szh", "szh", "zh", "ah")):
             if k in nl:
                 return idx
         return 50
@@ -529,6 +559,221 @@ def _render_graficos_y_descargas_matriz(
 
 
 # ==============================================================================
+# 2B. MAPA POLIGONAL TEMÁTICO INTERACTIVO DESDE VISTA SQL (1,597+ CUENCAS NSS3)
+# ==============================================================================
+_TEMATICAS_VISTA_SQL: Dict[str, Dict[str, Any]] = {
+    "indice_torrencialidad_itmf": {
+        "label": "⚡ Índice de Torrencialidad I_TMF (0–100)",
+        "unidad": "/ 100",
+        "cortes": [30.0, 55.0, 75.0],
+        "colores": ["#15803d", "#d97706", "#ea580c", "#dc2626"],
+        "etiquetas": ["Baja (<30)", "Moderada (30–55)", "Alta (55–75)", "Muy Alta / Crítica (≥75)"],
+    },
+    "numero_melton": {
+        "label": "🏔️ Número de Melton (M — Flujos de detritos ≥0.30)",
+        "unidad": "",
+        "cortes": [0.10, 0.20, 0.30],
+        "colores": ["#0d9488", "#eab308", "#f97316", "#b91c1c"],
+        "etiquetas": ["Fluvial suave (<0.10)", "Moderado (0.10–0.20)", "Creciente rápida (0.20–0.30)", "Detritos / Torrencial (≥0.30)"],
+    },
+    "d2d_fractal": {
+        "label": "🌊 Dimensión Fractal de Red (D₂D)",
+        "unidad": "",
+        "cortes": [1.20, 1.32, 1.45],
+        "colores": ["#bae6fd", "#38bdf8", "#0284c7", "#1e3a8a"],
+        "etiquetas": ["Simple (<1.20)", "Media (1.20–1.32)", "Ramificada (1.32–1.45)", "Muy densa (≥1.45)"],
+    },
+    "area_critica_inundacion_twi_pct": {
+        "label": "💧 Zonas Críticas de Acumulación / Inundación TWI (%)",
+        "unidad": "%",
+        "cortes": [5.0, 8.5, 11.5],
+        "colores": ["#e0f2fe", "#38bdf8", "#0284c7", "#1d4ed8"],
+        "etiquetas": ["Baja (<5%)", "Moderada (5–8.5%)", "Alta (8.5–11.5%)", "Muy Alta (≥11.5%)"],
+    },
+    "area_critica_torrencial_spi_pct": {
+        "label": "🔥 Corredores Críticos de Torrencialidad SPI (%)",
+        "unidad": "%",
+        "cortes": [1.5, 3.5, 6.0],
+        "colores": ["#fef3c7", "#f59e0b", "#ea580c", "#b91c1c"],
+        "etiquetas": ["Bajo (<1.5%)", "Moderado (1.5–3.5%)", "Alto (3.5–6%)", "Crítico (≥6%)"],
+    },
+    "bosque_natural_pct": {
+        "label": "🌳 Cobertura de Bosque / Vegetación Natural (%)",
+        "unidad": "%",
+        "cortes": [25.0, 50.0, 75.0],
+        "colores": ["#fef08a", "#86efac", "#16a34a", "#14532d"],
+        "etiquetas": ["Muy baja (<25%)", "Media-baja (25–50%)", "Alta (50–75%)", "Muy alta (≥75%)"],
+    },
+    "urbano_impermeable_pct": {
+        "label": "🏙️ Huella Urbana / Impermeable (%)",
+        "unidad": "%",
+        "cortes": [5.0, 20.0, 50.0],
+        "colores": ["#e2e8f0", "#c084fc", "#9333ea", "#581c87"],
+        "etiquetas": ["Rural (<5%)", "Periurbana (5–20%)", "Urbana (20–50%)", "Altamente impermeable (≥50%)"],
+    },
+}
+
+
+def _color_valor_tematico(val: Any, cfg_tema: Dict[str, Any]) -> str:
+    if val is None:
+        return "#cbd5e1"
+    try:
+        fv = float(val)
+        if pd.isna(fv):
+            return "#cbd5e1"
+    except Exception:
+        return "#cbd5e1"
+    cortes = cfg_tema["cortes"]
+    colores = cfg_tema["colores"]
+    for idx_c, lim in enumerate(cortes):
+        if fv < lim:
+            return colores[idx_c]
+    return colores[-1]
+
+
+def _construir_mapa_coropletico_vista_sql(
+    geojson_dict: Dict[str, Any],
+    campo_tematico: str,
+    titulo_capa: str,
+    fondo_inicial: str = "Mapa Claro (Esri)",
+) -> Any:
+    """Construye un mapa Folium coroplético interactivo (Pantalla Completa) desde la Vista SQL."""
+    import html as _html
+    import folium
+    from folium import plugins
+
+    cfg = _TEMATICAS_VISTA_SQL.get(campo_tematico, _TEMATICAS_VISTA_SQL["indice_torrencialidad_itmf"])
+
+    # Calcular bounds globales del GeoJSON para centrar con precisión
+    lons: List[float] = []
+    lats: List[float] = []
+    for feat in geojson_dict.get("features") or []:
+        geom = feat.get("geometry") or {}
+        coords = geom.get("coordinates") or []
+        gtype = geom.get("type", "")
+        if gtype == "Polygon" and coords and coords[0]:
+            for pt in coords[0][:: max(1, len(coords[0]) // 8)]:
+                lons.append(float(pt[0]))
+                lats.append(float(pt[1]))
+        elif gtype == "MultiPolygon":
+            for poly in coords:
+                if poly and poly[0]:
+                    for pt in poly[0][:: max(1, len(poly[0]) // 6)]:
+                        lons.append(float(pt[0]))
+                        lats.append(float(pt[1]))
+
+    if lons and lats:
+        lat_c = 0.5 * (min(lats) + max(lats))
+        lon_c = 0.5 * (min(lons) + max(lons))
+        bounds_fit = [[min(lats), min(lons)], [max(lats), max(lons)]]
+    else:
+        lat_c, lon_c = 6.55, -75.55
+        bounds_fit = None
+
+    m = folium.Map(location=[lat_c, lon_c], zoom_start=8, tiles=None, control_scale=True, prefer_canvas=True)
+
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Gray Canvas",
+        name="⬜ Mapa Claro (Esri)",
+        overlay=False, control=True, show=(fondo_inicial == "Mapa Claro (Esri)"), max_zoom=16,
+    ).add_to(m)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri World Imagery",
+        name="🛰️ Satelital (Esri)",
+        overlay=False, control=True, show=(fondo_inicial == "Satelital (Esri)"), max_zoom=19,
+    ).add_to(m)
+    folium.TileLayer(
+        tiles="OpenStreetMap",
+        name="🗺️ OpenStreetMap",
+        overlay=False, control=True, show=(fondo_inicial == "OpenStreetMap"),
+    ).add_to(m)
+    folium.TileLayer(
+        tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png",
+        attr="© OpenTopoMap",
+        name="⛰️ Topográfico (OpenTopoMap)",
+        overlay=False, control=True, show=(fondo_inicial == "Topográfico (OpenTopoMap)"), max_zoom=17,
+    ).add_to(m)
+
+    feats = geojson_dict.get("features") or []
+    props_ej = (feats[0].get("properties") or {}) if feats else {}
+    campos_tt_cand = [
+        ("unidad_analisis", "Unidad / Cuenca:"),
+        ("padre_territorio", "Subzona / Padre:"),
+        ("area_km2", "Área (km²):"),
+        ("indice_torrencialidad_itmf", "I_TMF (0–100):"),
+        ("categoria_torrencialidad", "Categoría:"),
+        ("numero_melton", "Melton (M):"),
+        ("d2d_fractal", "D₂D Fractal:"),
+        ("area_critica_inundacion_twi_pct", "Inundación TWI (%):"),
+        ("area_critica_torrencial_spi_pct", "Torrencialidad SPI (%):"),
+        ("bosque_natural_pct", "Bosque (%):"),
+        ("fuente_geometria", "Fuente geom:"),
+    ]
+    tt_fields = [c for c, _ in campos_tt_cand if c in props_ej]
+    tt_aliases = [al for c, al in campos_tt_cand if c in props_ej]
+
+    def _style_fn(feat: Dict[str, Any]) -> Dict[str, Any]:
+        props = feat.get("properties") or {}
+        fill_c = _color_valor_tematico(props.get(campo_tematico), cfg)
+        return {
+            "fillColor": fill_c,
+            "color": "#334155",
+            "weight": 0.55,
+            "fillOpacity": 0.72,
+        }
+
+    def _highlight_fn(_: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "color": "#0f172a",
+            "weight": 2.2,
+            "fillOpacity": 0.88,
+        }
+
+    fg_coro = folium.FeatureGroup(name=f"🗺️ {titulo_capa} ({len(feats):,} polígonos)", show=True)
+    folium.GeoJson(
+        data=geojson_dict,
+        style_function=_style_fn,
+        highlight_function=_highlight_fn,
+        tooltip=folium.GeoJsonTooltip(
+            fields=tt_fields,
+            aliases=tt_aliases,
+            sticky=True,
+            style="font-family:Segoe UI,Arial,sans-serif;font-size:11.5px;",
+        ) if tt_fields else None,
+    ).add_to(fg_coro)
+    fg_coro.add_to(m)
+
+    plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
+    plugins.MeasureControl(position="topleft", primary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
+    plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
+    folium.LayerControl(collapsed=True, position="topright").add_to(m)
+
+    if bounds_fit is not None:
+        m.fit_bounds(bounds_fit, padding=(14, 14))
+
+    filas_ley = [
+        f"<div style='font-weight:700;margin-bottom:4px;color:#0f172a;'>{_html.escape(cfg['label'])}</div>",
+        f"<div style='font-size:10px;color:#475569;margin-bottom:5px;'>{_html.escape(titulo_capa)} · {len(feats):,} polígonos</div>",
+    ]
+    for col_hex, etq in zip(cfg["colores"], cfg["etiquetas"]):
+        filas_ley.append(
+            f"<div><span style='display:inline-block;width:11px;height:11px;background:{col_hex};"
+            f"border:1px solid #334155;vertical-align:middle;margin-right:6px;'></span>{_html.escape(etq)}</div>"
+        )
+    leyenda_html = (
+        '<div style="position:fixed;bottom:22px;left:14px;z-index:999;background:rgba(255,255,255,0.95);'
+        'border:1px solid #cbd5e1;border-radius:8px;padding:9px 12px;font-family:Segoe UI,Arial,sans-serif;'
+        'font-size:11px;color:#0f172a;box-shadow:0 2px 8px rgba(15,23,42,0.18);line-height:1.5;">'
+        + "".join(filas_ley)
+        + "</div>"
+    )
+    m.get_root().html.add_child(folium.Element(leyenda_html))
+    return m
+
+
+# ==============================================================================
 # 3. VISTA PRINCIPAL (6ª VISTA DE LA FRACTALOTECA)
 # ==============================================================================
 def render_hidrorriesgo_y_matriz_maestra(
@@ -650,7 +895,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     f'{torr["tipo_amenaza_dominante"]}</div>'
                     f'</div>'
                     f'<div style="font-size:0.83rem;color:#475569;margin-top:4px;">'
-                    f'Territorio: <b>{res_hr["nombre_territorio"]}</b> · Área DEM: <b>{sd["area_km2"]:.2f} km²</b> · '
+                    f'Territorio: <b>{res_hr["nombre_territorio"]}</b> · Área DEM: <b>{sd["area_km2"]:.2f} km²</b>' + (f' · <span style="color:#0f766e;">🔬 Rescate bilineal ×{sd.get("factor_remuestreo", 1)} ({sd.get("n_valid_nativos", 0)} px nativos)</span>' if sd.get('remuestreado_bilineal') else '') + ' · '
                     f'Relieve: <b>{sd["relieve_m"]:.0f} m</b> ({sd["z_min_m"]:.0f}–{sd["z_max_m"]:.0f} m s.n.m.) · '
                     f'Bosque natural: <b>{res_hr["pct_bosque"] if res_hr["pct_bosque"] is not None else "N/D"}%</b> · '
                     f'Urbano/impermeable: <b>{res_hr["pct_urbano"] if res_hr["pct_urbano"] is not None else "N/D"}%</b>'
@@ -966,6 +1211,8 @@ def render_hidrorriesgo_y_matriz_maestra(
 
         # --- CONFIGURACIÓN Y EJECUCIÓN INCREMENTAL HACIA SUPABASE ---
         if gdf_lote is not None and not gdf_lote.empty:
+            if not es_pre_disuelto:
+                gdf_lote = _enriquecer_claves_unicas_cuencas(gdf_lote)
             cols_raw = [c for c in gdf_lote.columns if c != "geometry"]
             cols_ordenadas, cols_hidro_det = _ordenar_columnas_semanticas(cols_raw)
             col_def = cols_ordenadas[0] if cols_ordenadas else "index"
@@ -1264,32 +1511,36 @@ def render_hidrorriesgo_y_matriz_maestra(
     # TAB C: TABLA SQL ACUMULADA EN SUPABASE RAÍZ (`public.matriz_maestra_fractal`)
     # ==========================================================================
     with tab_sql:
-        st.markdown("#### 🗄️ Tabla SQL Maestra en Supabase Raíz (`public.matriz_maestra_fractal`)")
+        st.markdown("#### 🗄️ Tabla SQL Maestra y Vista Poligonal GIS (`public.vw_matriz_maestra_fractal_geom`)")
         st.caption(
-            "Consulta, analiza y exporta la **Matriz Maestra completa** que vas construyendo incrementalmente "
-            "en la base de datos SQL de Supabase (`public.matriz_maestra_fractal`), lista para cruzar en QGIS, "
-            "Power BI, SQL o con `public.territorio_unidades`."
+            "Consulta, audita la cobertura poligonal y visualiza en mapa temático interactivo la **Matriz Maestra completa** "
+            "acumulada en Supabase (`public.matriz_maestra_fractal`), cruzada automáticamente con `public.cuencas` "
+            "(las 1,597+ cuencas NSS3) y `public.territorio_unidades` para abrir en vivo desde **QGIS**."
         )
 
-        cs1, cs2 = st.columns([1.35, 2.05], vertical_alignment="center")
+        cs1, cs2 = st.columns([1.45, 1.95], vertical_alignment="center")
         with cs1:
-            if st.button("🔧 Crear / Verificar Tabla y Vista GIS SQL (QGIS)", key="fhr_btn_ensure_sql", width="stretch"):
+            if st.button("🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)", key="fhr_btn_ensure_sql", type="primary", width="stretch"):
                 ok_t, msg_t = fmdb.asegurar_tabla_matriz_maestra()
                 if ok_t:
                     st.success(f"✅ {msg_t}")
                     ok_v, msg_v = fmdb.asegurar_vista_gis_matriz_maestra()
                     if ok_v:
                         st.info(f"🗺️ {msg_v}")
+                        # Limpiar cachés de vista en sesión para reflejar la vista recién actualizada
+                        st.session_state.pop("fhr_vista_gj_cache", None)
+                        st.session_state.pop("fhr_vista_map_cache", None)
+                        st.session_state.pop("fhr_vista_diag_cache", None)
                     else:
                         st.warning(msg_v)
                 else:
                     st.error(msg_t)
         with cs2:
-            with st.expander("📋 Ver / Copiar SQL DDL completo (Tabla + Vista GIS `vw_matriz_maestra_fractal_geom`)"):
+            with st.expander("📋 Ver / Copiar SQL DDL completo (Tabla + Vista GIS Dual `vw_matriz_maestra_fractal_geom`)"):
                 ddl_completo = (
                     fmdb.obtener_ddl_matriz_maestra_sql("extensions")
                     + "\n\n"
-                    + fmdb.obtener_ddl_vista_gis_sql("")
+                    + fmdb.obtener_ddl_vista_gis_sql("", incluir_cuencas=True, cuencas_geom_col="geom")
                 )
                 st.code(ddl_completo, language="sql")
 
@@ -1307,9 +1558,201 @@ def render_hidrorriesgo_y_matriz_maestra(
             st.success(f"📊 Total acumulado en `public.matriz_maestra_fractal`: **{tot_reg:,} unidades** distribuidas en **{len(df_resumen_sql)} niveles**.")
             st.dataframe(df_resumen_sql, width="stretch", hide_index=True)
 
-            nivs_sql = ["(Todos los niveles)"] + df_resumen_sql["nivel_analisis"].astype(str).tolist()
-            niv_q = st.selectbox("Filtrar consulta SQL por `nivel_analisis`:", options=nivs_sql, key="fhr_sql_filt_niv")
+            nivs_list_sql = df_resumen_sql["nivel_analisis"].astype(str).tolist()
+            nivs_sql = ["(Todos los niveles)"] + nivs_list_sql
+            # Preseleccionar `cuenca_nss3_unica` si ya existe para revisión inmediata de las 1,597 cuencas
+            idx_def_sql = nivs_sql.index("cuenca_nss3_unica") if "cuenca_nss3_unica" in nivs_sql else 0
+            niv_q = st.selectbox(
+                "Filtrar consulta SQL y Vista Poligonal por `nivel_analisis`:",
+                options=nivs_sql,
+                index=idx_def_sql,
+                key="fhr_sql_filt_niv",
+            )
 
+            # --- DEPURACIÓN OPCIONAL DE NIVELES REDUNDANTES (SIN CÓDIGO IDEAM) ---
+            redundantes_sug = [n for n in ("nom_nss3", "nom_nss2", "nom_nss1") if n in nivs_list_sql]
+            with st.expander("🧹 Gestionar / Depurar niveles redundantes en `public.matriz_maestra_fractal` (opcional)"):
+                st.caption(
+                    "Los niveles `nom_nss3`, `nom_nss2` y `nom_nss1` corresponden a corridas previas sin código IDEAM "
+                    "(donde homónimos como *Q. La Esperanza* o *SN* colisionaban). Los niveles definitivos con código IDEAM "
+                    "son `cuenca_nss3_unica`, `cuenca_nss2_unica` y `cuenca_nss1_unica`."
+                )
+                nivs_del = st.multiselect(
+                    "Selecciona niveles a eliminar de `public.matriz_maestra_fractal`:",
+                    options=nivs_list_sql,
+                    default=redundantes_sug,
+                    key="fhr_sql_del_nivs",
+                )
+                del_sn = st.checkbox(
+                    "Eliminar también filas residuales `Sin nombre` (polígonos sin código/nombre en el catálogo)",
+                    value=True,
+                    key="fhr_sql_del_sn",
+                )
+                if st.button("🗑️ Eliminar seleccionados de Supabase", key="fhr_btn_del_nivs", disabled=(not nivs_del and not del_sn)):
+                    ok_d, msg_d, _ = fmdb.eliminar_niveles_matriz_supabase(nivs_del, eliminar_sin_nombre=del_sn)
+                    if ok_d:
+                        st.success(f"✅ {msg_d}")
+                        st.session_state.pop("fhr_vista_diag_cache", None)
+                        st.session_state.pop("fhr_vista_map_cache", None)
+                        st.session_state.pop("fhr_vista_gj_cache", None)
+                        st.rerun()
+                    else:
+                        st.error(msg_d)
+
+            # --- AUDITORÍA DE COBERTURA POLIGONAL BAJO DEMANDA (SIN BLOQUEAR LA CARGA) ---
+            au1, au2 = st.columns([1.3, 2.1], vertical_alignment="center")
+            with au1:
+                if st.button(f"🔍 Auditar Cobertura Poligonal (`{niv_q}`)", key=f"fhr_btn_audit_{niv_q}", width="stretch"):
+                    with st.spinner(f"Auditando cruce poligonal en `public.vw_matriz_maestra_fractal_geom` para `{niv_q}`..."):
+                        diag_v, err_dv = fmdb.diagnosticar_cobertura_vista_gis(nivel_analisis=niv_q)
+                    st.session_state["fhr_vista_diag_cache"] = {"niv": niv_q, "diag": diag_v, "err": err_dv}
+            with au2:
+                st.caption("Primero pulsa **🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)** arriba para activar la vista rápida (Hash Joins).")
+
+            d_cache = st.session_state.get("fhr_vista_diag_cache")
+            if d_cache and d_cache.get("niv") == niv_q:
+                diag_v = d_cache.get("diag") or {}
+                err_dv = d_cache.get("err")
+                if err_dv:
+                    st.warning(f"No se pudo auditar la vista GIS (`{err_dv}`). Pulsa **🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)** arriba.")
+                elif not diag_v.get("vista_existe"):
+                    st.info("La vista aún no existe. Pulsa **🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)** arriba.")
+                else:
+                    n_mat = int(diag_v.get("total_matriz", 0))
+                    n_enl = int(diag_v.get("total_enlazadas", 0))
+                    pct_cob = float(diag_v.get("pct_cobertura", 0.0))
+                    por_fnt = diag_v.get("por_fuente") or {}
+                    fnt_txt = " · ".join(f"**{k}**: `{v:,}`" for k, v in por_fnt.items()) if por_fnt else "Sin fuentes"
+
+                    ca1, ca2, ca3 = st.columns([1.0, 1.0, 2.0])
+                    ca1.metric("Polígonos enlazados", f"{n_enl:,} / {n_mat:,}", f"{pct_cob:.1f}% cobertura")
+                    ca2.metric("Sin polígono", f"{max(0, n_mat - n_enl):,}", "Listo QGIS" if n_enl == n_mat else "Revisar")
+                    with ca3:
+                        st.markdown(f"**Origen geométrico en `public.vw_matriz_maestra_fractal_geom`:**  \n{fnt_txt}")
+
+                    if diag_v.get("sin_geometria"):
+                        with st.expander(f"🔍 Ver unidades sin cruce poligonal ({len(diag_v['sin_geometria'])} mostradas)"):
+                            for nm_miss in diag_v["sin_geometria"]:
+                                st.markdown(f"- `{nm_miss}`")
+
+            # --- MAPA POLIGONAL TEMÁTICO INTERACTIVO EN VIVO + GEOJSON FULL-RES QGIS ---
+            st.divider()
+            st.markdown("##### 🗺️ Mapa Poligonal Temático Departamental y Exportación QGIS (`public.vw_matriz_maestra_fractal_geom`)")
+            mc1, mc2, mc3, mc4 = st.columns([1.45, 1.0, 1.0, 1.05], vertical_alignment="bottom")
+            tema_sel = mc1.selectbox(
+                "Variable temática a cartografiar:",
+                options=list(_TEMATICAS_VISTA_SQL.keys()),
+                format_func=lambda k: _TEMATICAS_VISTA_SQL[k]["label"],
+                key="fhr_sql_map_tema",
+            )
+            cat_map_sel = mc2.selectbox(
+                "Filtrar categoría I_TMF:",
+                options=["(Todas)", "Muy Alta / Crítica", "Alta", "Moderada", "Baja"],
+                key="fhr_sql_map_cat",
+            )
+            fondo_map_sel = mc3.selectbox(
+                "Fondo del mapa:",
+                options=["Mapa Claro (Esri)", "Satelital (Esri)", "OpenStreetMap", "Topográfico (OpenTopoMap)"],
+                key="fhr_sql_map_fondo",
+            )
+            lanzar_mapa_sql = mc4.button(
+                "🗺️ Renderizar Mapa Poligonal",
+                type="primary",
+                key=f"fhr_btn_map_view_{niv_q}",
+                width="stretch",
+            )
+
+            map_sig = (niv_q, cat_map_sel)
+            if lanzar_mapa_sql:
+                with st.spinner(f"Consultando polígonos de `{niv_q}` desde `public.vw_matriz_maestra_fractal_geom` (simplificación web ~55 m)..."):
+                    gj_web_txt, n_poly_web, err_web = fmdb.exportar_geojson_vista_gis(
+                        nivel_analisis=niv_q,
+                        limit=2500,
+                        simplify_tol=0.0005,
+                        categoria=cat_map_sel,
+                    )
+                if err_web:
+                    st.warning(err_web)
+                elif gj_web_txt and n_poly_web > 0:
+                    st.session_state["fhr_vista_map_cache"] = {
+                        "sig": map_sig,
+                        "n_poly": n_poly_web,
+                        "geojson": json.loads(gj_web_txt),
+                    }
+                    st.success(f"✅ Mapa poligonal cargado con **{n_poly_web:,} cuencas/unidades** desde `public.vw_matriz_maestra_fractal_geom`.")
+                else:
+                    st.info("No se encontraron polígonos en la vista SQL para ese filtro. Verifica haber pulsado **🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)**.")
+
+            m_cache = st.session_state.get("fhr_vista_map_cache")
+            if m_cache and m_cache.get("sig") == map_sig:
+                from streamlit_folium import st_folium
+
+                titulo_m = f"{niv_q}" + (f" · {cat_map_sel}" if cat_map_sel != "(Todas)" else "")
+                m_coro = _construir_mapa_coropletico_vista_sql(
+                    geojson_dict=m_cache["geojson"],
+                    campo_tematico=tema_sel,
+                    titulo_capa=titulo_m,
+                    fondo_inicial=fondo_map_sel,
+                )
+                html_coro = m_coro.get_root().render()
+                slug_m = f"{niv_q}_{tema_sel}".replace(" ", "_").replace("(", "").replace(")", "")
+
+                dm1, dm2 = st.columns([1.2, 2.2], vertical_alignment="center")
+                dm1.download_button(
+                    f"🖥️ Mapa Pantalla Completa (.HTML · {m_cache['n_poly']:,} polígonos)",
+                    data=html_coro.encode("utf-8"),
+                    file_name=f"Mapa_Tematico_{slug_m}.html",
+                    mime="text/html",
+                    type="primary",
+                    key=f"fhr_dl_coro_html_{slug_m}",
+                    width="stretch",
+                )
+                dm2.caption(
+                    "Usa **`[ ⛶ ]`** (arriba a la izquierda del mapa) para Pantalla Completa o pasa el cursor sobre "
+                    "cualquier cuenca para inspeccionar $I_{TMF}$, Melton, $D_{2D}$, TWI, SPI y % Bosque."
+                )
+                st_folium(m_coro, width=None, height=640, returned_objects=[], key=f"fhr_folium_coro_{slug_m}_{fondo_map_sel}")
+
+            # Descarga de GeoJSON Full-Resolution para QGIS
+            vq1, vq2 = st.columns([1.3, 2.0], vertical_alignment="center")
+            with vq1:
+                if st.button("📦 Preparar GeoJSON Full-Res para QGIS", key=f"fhr_btn_gj_view_{niv_q}", width="stretch"):
+                    with st.spinner("Exportando geometrías completas (sin simplificar) desde `public.vw_matriz_maestra_fractal_geom`..."):
+                        gj_txt, n_poly, err_v = fmdb.exportar_geojson_vista_gis(
+                            nivel_analisis=niv_q,
+                            limit=2500,
+                            simplify_tol=0.0,
+                            categoria=cat_map_sel,
+                        )
+                    if err_v:
+                        st.warning(err_v)
+                    elif gj_txt and n_poly > 0:
+                        st.session_state["fhr_vista_gj_cache"] = (map_sig, n_poly, gj_txt)
+                        st.success(f"✅ {n_poly:,} polígonos Full-Res listos para QGIS.")
+                    else:
+                        st.info("No se encontraron polígonos para exportar con ese filtro.")
+            with vq2:
+                v_cache = st.session_state.get("fhr_vista_gj_cache")
+                if v_cache and v_cache[0] == map_sig:
+                    slug_v = niv_q.replace(" ", "_").replace("(", "").replace(")", "")
+                    st.download_button(
+                        f"⬇️ Descargar GeoJSON Poligonal Full-Res ({v_cache[1]:,} polígonos)",
+                        data=v_cache[2].encode("utf-8"),
+                        file_name=f"vw_matriz_maestra_fractal_{slug_v}.geojson",
+                        mime="application/geo+json",
+                        type="primary",
+                        key=f"fhr_dl_gj_view_{slug_v}",
+                        width="stretch",
+                    )
+                else:
+                    st.caption(
+                        "En **QGIS → Capa → Añadir capa PostGIS**, conecta directamente a "
+                        "`public.vw_matriz_maestra_fractal_geom` (geometría: `geom`, llave primaria: `fid`, EPSG:4326) "
+                        "para simbolizar las 1,597+ cuencas en vivo sin descargar archivos."
+                    )
+
+            # --- TABLA COMPLETA, GRÁFICOS Y EXPORTACIONES TABULARES ---
+            st.divider()
             df_sql_full, err_full = fmdb.cargar_matriz_maestra_desde_supabase(nivel_analisis=niv_q, limit=5000)
             if err_full:
                 st.error(f"Error leyendo registros: {err_full}")
@@ -1320,39 +1763,3 @@ def render_hidrorriesgo_y_matriz_maestra(
                     key_prefix=f"Supabase_Matriz_Maestra_{niv_q.replace(' ', '_').replace('(', '').replace(')', '')}",
                     titulo_reporte=f"Matriz Maestra Acumulada Supabase — {niv_q}",
                 )
-                st.divider()
-                st.markdown("##### 🗺️ Conexión Poligonal en Vivo para QGIS (`public.vw_matriz_maestra_fractal_geom`)")
-                vq1, vq2 = st.columns([1.3, 2.0], vertical_alignment="center")
-                with vq1:
-                    if st.button("📦 Preparar GeoJSON Poligonal desde Vista SQL", key=f"fhr_btn_gj_view_{niv_q}", width="stretch"):
-                        with st.spinner("Consultando polígonos en `public.vw_matriz_maestra_fractal_geom`..."):
-                            gj_txt, n_poly, err_v = fmdb.exportar_geojson_vista_gis(nivel_analisis=niv_q, limit=2000)
-                        if err_v:
-                            st.warning(err_v)
-                        elif gj_txt and n_poly > 0:
-                            st.session_state["fhr_vista_gj_cache"] = (niv_q, n_poly, gj_txt)
-                            st.success(f"✅ {n_poly:,} polígonos enlazados desde la vista SQL.")
-                        else:
-                            st.info(
-                                "La vista SQL no encontró coincidencia poligonal directa para este nivel en "
-                                "`public.territorio_unidades` (si cargaste desde otra tabla, usa el GeoJSON de centroides arriba)."
-                            )
-                with vq2:
-                    v_cache = st.session_state.get("fhr_vista_gj_cache")
-                    if v_cache and v_cache[0] == niv_q:
-                        slug_v = niv_q.replace(" ", "_").replace("(", "").replace(")", "")
-                        st.download_button(
-                            f"⬇️ Descargar GeoJSON Poligonal Vista SQL ({v_cache[1]:,} polígonos)",
-                            data=v_cache[2].encode("utf-8"),
-                            file_name=f"vw_matriz_maestra_fractal_{slug_v}.geojson",
-                            mime="application/geo+json",
-                            type="primary",
-                            key=f"fhr_dl_gj_view_{slug_v}",
-                            width="stretch",
-                        )
-                    else:
-                        st.caption(
-                            "En **QGIS → Capa → Añadir capa PostGIS**, selecciona directamente la vista "
-                            "`public.vw_matriz_maestra_fractal_geom` (columna geometría: `geom`, llave primaria: `fid`) "
-                            "para visualizar y simbolizar $I_{TMF}$ en vivo."
-                        )
