@@ -283,7 +283,7 @@ def generar_portafolio_arcoiris(
             "Solucion": "Cosecha Comunitaria y Urbana de Agua Lluvia (Reservorios Prediales / Escuelas / Huertas)",
             "Amenaza_Principal": "Sequía / Regulación Hídrica",
             "Cobeneficios": "Inundación / Anegamiento · Seguridad alimentaria",
-            "Puntaje": float(np.clip(0.62 * st_seq + 0.25 * st_inund, 22.0, 94.0)),
+            "Puntaje": float(np.clip(0.50 * st_seq + 0.32 * st_inund + (10.0 if ctx["pct_urb"] >= 35.0 else 0.0), 22.0, 96.0)),
             "Meta_Fisica": f"Capacidad sugerida: {max(500, int(round(ctx['area_km2'] * 250))):,} m³ distribuidos en cabeceras/centros poblados",
             "Efecto_Hidrologico": "Asegura reserva durante déficits ENSO (El Niño) y desconecta picos de techos hacia el alcantarillado.",
             "Disparador": f"Vulnerabilidad a sequía {st_seq:.0f}/100 · Cobertura natural {ctx['pct_bosq']:.1f}%",
@@ -503,7 +503,125 @@ def exportar_portafolio_excel_bytes(port: Dict[str, Any]) -> bytes:
     return buf.getvalue()
 
 
-def construir_reporte_html_portafolio(port: Dict[str, Any]) -> str:
+def construir_caja_sintesis_ejecutiva_html(
+    port: Dict[str, Any],
+    sim_runoff: Optional[Dict[str, Any]] = None,
+) -> str:
+    """
+    Genera la Caja de Diagnóstico y Síntesis Ejecutiva Integrada (Fase 6D + Fase 6E)
+    con lectura territorial automática (rural / periurbana / urbana), ranking de
+    amenazas, familia rectora Arcoíris con sus medidas clave y sensibilidad hidrológica AMC.
+    """
+    nom = _esc(port["nombre_territorio"])
+    diag = port["diagnostico_amenazas"]
+    ctx = diag["contexto"]
+    df_p = port["df_portafolio"]
+    df_mix = port["df_mix_arcoiris"]
+
+    # 1) Carácter territorial
+    pct_urb = float(ctx["pct_urb"])
+    pct_bosq = float(ctx["pct_bosq"])
+    if pct_urb >= 45.0:
+        caracter = f"altamente urbanizada ({pct_urb:.1f}% impermeable · {pct_bosq:.1f}% cobertura natural)"
+    elif pct_urb >= 20.0:
+        caracter = f"urbano–rural mixta ({pct_urb:.1f}% urbana · {pct_bosq:.1f}% cobertura natural)"
+    elif pct_urb >= 8.0:
+        caracter = f"rural–periurbana en transición ({pct_urb:.1f}% urbana · {pct_bosq:.1f}% cobertura natural)"
+    else:
+        caracter = f"predominantemente rural ({pct_bosq:.1f}% cobertura natural · {pct_urb:.1f}% urbana)"
+
+    # 2) Ranking de los 3 ejes de amenaza
+    ejes_ord = sorted(diag["scores"].items(), key=lambda kv: float(kv[1]), reverse=True)
+    e1_k, e1_v = ejes_ord[0]
+    e2_k, e2_v = ejes_ord[1]
+    e3_k, e3_v = ejes_ord[2]
+    n1_l, n2_l, n3_l = diag["niveles"][e1_k], diag["niveles"][e2_k], diag["niveles"][e3_k]
+
+    # 3) Familia rectora + top soluciones concretas de esa familia + complementarias
+    fam1 = str(df_mix.iloc[0]["Familia"])
+    f1_inf = FAMILIAS_ARCOIRIS[fam1]
+    peso1 = float(df_mix.iloc[0]["Peso_Recomendado_pct"])
+
+    sols_f1 = df_p[df_p["Familia"] == fam1]["Solucion"].head(3).tolist()
+    sols_short = []
+    for s in sols_f1:
+        s_clean = s.split("(")[0].strip()
+        if len(s_clean) > 58:
+            s_clean = s_clean[:55].rsplit(" ", 1)[0] + "…"
+        sols_short.append(s_clean)
+    sols_txt = ", ".join(_esc(s) for s in sols_short)
+
+    comp_txt = ""
+    if len(df_mix) >= 3:
+        fam2 = str(df_mix.iloc[1]["Familia"])
+        fam3 = str(df_mix.iloc[2]["Familia"])
+        f2_inf, f3_inf = FAMILIAS_ARCOIRIS[fam2], FAMILIAS_ARCOIRIS[fam3]
+        comp_txt = (
+            f" complementada con <b>{f2_inf['emoji']} {_esc(fam2)}</b> ({df_mix.iloc[1]['Peso_Recomendado_pct']:.1f}%) "
+            f"y <b>{f3_inf['emoji']} {_esc(fam3)}</b> ({df_mix.iloc[2]['Peso_Recomendado_pct']:.1f}%)"
+        )
+    elif len(df_mix) == 2:
+        fam2 = str(df_mix.iloc[1]["Familia"])
+        f2_inf = FAMILIAS_ARCOIRIS[fam2]
+        comp_txt = f" complementada con <b>{f2_inf['emoji']} {_esc(fam2)}</b> ({df_mix.iloc[1]['Peso_Recomendado_pct']:.1f}%)"
+
+    # 4) Bloque de sensibilidad hidrológica acoplado desde Fase 6D (si está disponible)
+    bloque_6d = ""
+    if sim_runoff:
+        cfg6 = sim_runoff.get("config") or {}
+        res6 = sim_runoff.get("resumen_enfoque") or {}
+        s_amc = sim_runoff.get("sensibilidad_amc") or {}
+        s1 = s_amc.get("AMC_I") or {}
+        s2 = s_amc.get("AMC_II") or {}
+        s3 = s_amc.get("AMC_III") or {}
+        tr_n = res6.get("tr_anos", 25)
+        clim_lbl = _esc(str(cfg6.get("clima_etiqueta") or f"{cfg6.get('factor_clima_pct', 0):+.0f}%"))
+        est = sim_runoff.get("estacion_ideam")
+        est_txt = (
+            f" (calibrado con estación <b>[{_esc(est.get('entidad') or 'Red Regional')}] {_esc(est['nombre'])}</b> a {est['distancia_km']:.1f} km)"
+            if est
+            else ""
+        )
+        if s1 and s2 and s3:
+            reds = [v for v in (s1.get("reduccion_arcoiris_pct", 0.0), s2.get("reduccion_arcoiris_pct", 0.0), s3.get("reduccion_arcoiris_pct", 0.0)) if v > 0]
+            if reds:
+                arc_txt = f", mientras el escenario Arcoíris amortigua entre <b>-{min(reds):.1f}%</b> y <b>-{max(reds):.1f}%</b> de Q<sub>max</sub> en toda la curva Tr = 2–100 años"
+            else:
+                arc_txt = ""
+            bulk_txt = (
+                f"; por su rugosidad (Melton M = {ctx['melton']:.3f}), el <b>Bulking Factor ×{res6['factor_bulking']:.2f}</b> eleva el caudal de diseño a <b>{res6['q_torr_actual_m3s']:,.1f} m³/s</b>"
+                if float(res6.get("factor_bulking") or 1.0) > 1.01
+                else ""
+            )
+            bloque_6d = (
+                f"<li><b>🌧️ Sensibilidad hidrológica (Fase 6D):</b> bajo escenario <b>{clim_lbl}</b> y <b>Tr = {tr_n} años</b>{est_txt}, "
+                f"el paso de <b>AMC II (Normal)</b> a <b>AMC I (Seco)</b> reduce la Curva Número de <b>{s2['cn']:.1f}</b> a <b>{s1['cn']:.1f}</b>, "
+                f"desplaza T<sub>c</sub> antropizado de <b>{s2['tc_antrop_min']:.1f} min</b> a <b>{s1['tc_antrop_min']:.1f} min</b> y ajusta el caudal pico "
+                f"de <b>{s2['q_liquido_m3s']:,.1f} m³/s</b> a <b>{s1['q_liquido_m3s']:,.1f} m³/s</b> (escalando a <b>{s3['q_liquido_m3s']:,.1f} m³/s</b> en saturación AMC III)"
+                f"{bulk_txt}{arc_txt}.</li>"
+            )
+
+    bloque_6e = (
+        f"<li><b>🌈 Lectura territorial (Fase 6E — Portafolio Arcoíris):</b> en esta cuenca de carácter <b>{caracter}</b>, "
+        f"el diagnóstico multi-amenaza detecta que el mayor reto es <b>{_esc(e1_k)} ({e1_v:.1f} / 100 — {_esc(n1_l)})</b>, "
+        f"seguido de <b>{_esc(e2_k)} ({e2_v:.1f} / 100 — {_esc(n2_l)})</b> y <b>{_esc(e3_k)} ({e3_v:.1f} / 100 — {_esc(n3_l)})</b>; "
+        f"esto posiciona automáticamente a la familia <b style='color:{f1_inf['color']};'>{f1_inf['emoji']} {_esc(fam1)} ({peso1:.1f}%)</b> "
+        f"como rectora del portafolio ({sols_txt}),{comp_txt}.</li>"
+    )
+
+    return (
+        f'<div style="border:1px solid #cbd5e1;border-left:6px solid {f1_inf["color"]};border-radius:10px;'
+        f'padding:12px 16px;background:linear-gradient(90deg, {f1_inf["bg"]} 0%, #ffffff 32%);'
+        f'margin:8px 0 14px 0;box-shadow:0 2px 6px rgba(15,23,42,0.05);">'
+        f'<div style="font-weight:700;font-size:0.93rem;color:#0f172a;margin-bottom:6px;">'
+        f'✨ Síntesis Ejecutiva Integrada (Hidrología + Portafolio Arcoíris) — {nom}</div>'
+        f'<ul style="margin:0;padding-left:18px;font-size:0.825rem;color:#1e293b;line-height:1.56;">'
+        f'{bloque_6d}{bloque_6e}'
+        f'</ul></div>'
+    )
+
+
+def construir_reporte_html_portafolio(port: Dict[str, Any], sim_runoff: Optional[Dict[str, Any]] = None) -> str:
     """Genera una ficha ejecutiva autocontenida HTML -> PDF del Portafolio Arcoíris."""
     nom = _esc(port["nombre_territorio"])
     fecha = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -563,6 +681,7 @@ def construir_reporte_html_portafolio(port: Dict[str, Any]) -> str:
   <h1>🌈 Portafolio de Infraestructura Arcoíris — {nom}</h1>
   <div class="sub">SIHCLI-POTER · Soluciones Verdes (SbN), Azules (SUDS), Híbridas (SbE), Grises Estratégicas y Amarillas (Gobernanza/SATC) · {_esc(fecha)}</div>
   <div class="ejes">{cards_ejes}</div>
+  {construir_caja_sintesis_ejecutiva_html(port, sim_runoff=sim_runoff)}
   <table>
     <thead><tr><th>Familia Arcoíris</th><th>Solución y Disparador Territorial</th><th>Prioridad</th><th>Amenaza Principal</th><th>Meta Física Indicativa</th><th>Efecto Hidrológico Esperado</th><th>Horizonte · Costo</th></tr></thead>
     <tbody>{trs}</tbody>
@@ -631,6 +750,9 @@ def render_portafolio_arcoiris_ui(
         f"{df_mix.iloc[0]['Peso_Recomendado_pct']:.1f}% del mix",
         help="Familia de infraestructura Arcoíris con mayor pertinencia técnica promedio para el perfil de riesgo de este territorio.",
     )
+
+    # Caja de Síntesis Ejecutiva Integrada (Fase 6D + Fase 6E — "cereza del pastel")
+    st.markdown(construir_caja_sintesis_ejecutiva_html(port, sim_runoff=sim_runoff), unsafe_allow_html=True)
 
     # Gráficos: Perfil de Amenazas (3 ejes) + Mix Arcoíris recomendado
     c_g1, c_g2 = st.columns([1.05, 1.35])
@@ -751,7 +873,7 @@ def render_portafolio_arcoiris_ui(
     )
     e2.download_button(
         "🖨️ Ficha Ejecutiva Arcoíris (HTML → PDF)",
-        data=construir_reporte_html_portafolio(port).encode("utf-8"),
+        data=construir_reporte_html_portafolio(port, sim_runoff=sim_runoff).encode("utf-8"),
         file_name=f"Portafolio_Arcoiris_{slug}.html",
         mime="text/html",
         key=f"fhr6e_dl_html_{slug}",
@@ -772,27 +894,71 @@ def render_portafolio_arcoiris_ui(
 
 
 if __name__ == "__main__":
-    print("Ejecutando autodiagnóstico de fractal_rainbow_portfolio.py (Fase 6E)...")
-    res_mock = {
+    print("Ejecutando autodiagnóstico de fractal_rainbow_portfolio.py (Fase 6E v2 — Rural vs. Urbana Empinada)...")
+    try:
+        from modules import fractal_hydro_runoff as fhr_run
+    except ImportError:
+        try:
+            import fractal_hydro_runoff as fhr_run
+        except ImportError:
+            import fractal_hydro_runoff_v2 as fhr_run
+
+    # Caso 1: Cuenca rural de montaña (Q. La Honda)
+    res_rural = {
         "nombre_territorio": "Q. La Honda (2308-01-04-24)",
-        "pct_bosque": 41.1,
-        "pct_urbano": 4.9,
-        "fractal": {"dimension_fractal_2d": 1.224, "sinuosidad_media": 1.18},
+        "bbox_wgs84": (-75.46, 6.25, -75.41, 6.31),
+        "ancho_km": 4.8, "alto_km": 7.6,
+        "pct_bosque": 41.1, "pct_urbano": 4.9,
+        "fractal": {"dimension_fractal_2d": 1.224, "orden_strahler_max": 4, "relacion_bifurcacion_rb": 4.30, "sinuosidad_media": 1.18},
         "torrencialidad": {"indice_torrencialidad_tmf": 52.1, "numero_melton": 0.129, "coef_torrencialidad_ct": 9.0, "densidad_drenaje_dd": 2.56, "n_cauces_orden1": 84},
         "hidro": {"stats_dem": {
-            "area_km2": 23.86, "pendiente_media_pct": 42.7, "pendiente_p90_pct": 62.2,
+            "area_km2": 23.86, "relieve_m": 625.0, "pendiente_media_pct": 42.7, "pendiente_p90_pct": 62.2,
             "pct_area_inundacion_twi": 6.8, "area_inundacion_ha": 162.2,
             "pct_area_torrencial_spi": 1.5, "area_torrencial_ha": 35.8,
+            "orden_strahler_d8": 4, "longitud_red_d8_km": 61.0,
         }},
-        "calles": {"stats_calles": {"longitud_vial_km": 18.5, "n_tramos_torrenciales": 8, "n_tramos_anegamiento": 3}},
+        "calles": {"stats_calles": {"longitud_vial_km": 18.5, "pendiente_vial_media_pct": 11.4, "n_tramos_torrenciales": 8, "n_tramos_anegamiento": 3}},
     }
-    port = generar_portafolio_arcoiris(res_mock)
-    print("  [Amenazas Q. La Honda]", port["diagnostico_amenazas"]["scores"])
-    print("  [Mix Arcoíris]\n", port["df_mix_arcoiris"].to_string(index=False))
-    print("  [Top 3 Soluciones]", port["df_portafolio"][["Codigo", "Familia", "Puntaje", "Solucion"]].head(3).to_dict("records"))
-    xlsx_b = exportar_portafolio_excel_bytes(port)
-    html_s = construir_reporte_html_portafolio(port)
-    assert len(port["df_portafolio"]) == 15
-    assert len(xlsx_b) > 4500 and "Portafolio de Infraestructura Arcoíris" in html_s
-    print(f"  [Exports] Excel={len(xlsx_b):,} bytes | HTML={len(html_s):,} chars OK")
-    print("Autodiagnóstico Fase 6E completado con éxito.")
+    sim_r = fhr_run.simular_escenarios_hidrologicos(
+        res_rural, perfil_idf=fhr_run.OPCION_IDF_IDEAM_AUTO, factor_clima_pct=20.0,
+        clima_etiqueta="Cambio Climático SSP2-4.5 (+20%)", pct_suds_urbano=25.0, pct_restauracion_bosque=20.0, tr_enfoque=50,
+    )
+    port_r = generar_portafolio_arcoiris(res_rural, sim_runoff=sim_r)
+    box_r = construir_caja_sintesis_ejecutiva_html(port_r, sim_runoff=sim_r)
+    print(f"  [Caso 1 — Rural Q. La Honda] Amenazas={port_r['diagnostico_amenazas']['scores']} | Rectora={port_r['df_mix_arcoiris'].iloc[0]['Familia']} ({port_r['df_mix_arcoiris'].iloc[0]['Peso_Recomendado_pct']}%)")
+    assert port_r["df_mix_arcoiris"].iloc[0]["Familia"] == "Verde (SbN)"
+    assert "predominantemente rural" in box_r and "Sensibilidad hidrológica" in box_r
+
+    # Caso 2: Microcuenca urbana empinada (Q. La Presidenta / El Poblado — Melton 0.36, 58% urbano)
+    res_urb = {
+        "nombre_territorio": "Q. La Presidenta / El Poblado (Urbana Empinada)",
+        "bbox_wgs84": (-75.58, 6.19, -75.53, 6.22),
+        "ancho_km": 3.4, "alto_km": 2.6,
+        "pct_bosque": 20.0, "pct_urbano": 58.0,
+        "fractal": {"dimension_fractal_2d": 1.48, "orden_strahler_max": 4, "relacion_bifurcacion_rb": 4.2, "sinuosidad_media": 1.11},
+        "torrencialidad": {"indice_torrencialidad_tmf": 79.4, "numero_melton": 0.36, "coef_torrencialidad_ct": 6.2, "densidad_drenaje_dd": 3.15, "n_cauces_orden1": 42},
+        "hidro": {"stats_dem": {
+            "area_km2": 6.8, "relieve_m": 940.0, "pendiente_media_pct": 31.5, "pendiente_p90_pct": 54.0,
+            "pct_area_inundacion_twi": 9.8, "area_inundacion_ha": 66.6,
+            "pct_area_torrencial_spi": 6.2, "area_torrencial_ha": 42.2,
+            "orden_strahler_d8": 4, "longitud_red_d8_km": 21.4,
+        }},
+        "calles": {"stats_calles": {"longitud_vial_km": 74.0, "pendiente_vial_media_pct": 14.2, "n_tramos_torrenciales": 52, "n_tramos_anegamiento": 14}},
+    }
+    sim_u = fhr_run.simular_escenarios_hidrologicos(
+        res_urb, perfil_idf=fhr_run.OPCION_IDF_IDEAM_AUTO, factor_clima_pct=20.0,
+        clima_etiqueta="Cambio Climático SSP2-4.5 (+20%)", pct_suds_urbano=40.0, pct_restauracion_bosque=25.0, tr_enfoque=50,
+    )
+    port_u = generar_portafolio_arcoiris(res_urb, sim_runoff=sim_u)
+    box_u = construir_caja_sintesis_ejecutiva_html(port_u, sim_runoff=sim_u)
+    print(f"  [Caso 2 — Urbana Empinada]   Amenazas={port_u['diagnostico_amenazas']['scores']}")
+    print("  [Mix Urbano Empinado]\n", port_u["df_mix_arcoiris"].to_string(index=False))
+    print("  [Top 4 Medidas Urbanas]", port_u["df_portafolio"][["Codigo", "Familia", "Puntaje", "Solucion"]].head(4).to_dict("records"))
+    assert "altamente urbanizada" in box_u and "Bulking Factor" in box_u
+    assert "Azul (SUDS)" in port_u["df_mix_arcoiris"]["Familia"].head(3).tolist()
+
+    xlsx_b = exportar_portafolio_excel_bytes(port_u)
+    html_s = construir_reporte_html_portafolio(port_u, sim_runoff=sim_u)
+    assert len(xlsx_b) > 4500 and "Síntesis Ejecutiva Integrada" in html_s
+    print(f"  [Exports con Síntesis Ejecutiva] Excel={len(xlsx_b):,} bytes | HTML={len(html_s):,} chars OK")
+    print("Autodiagnóstico Fase 6E v2 completado con éxito.")
