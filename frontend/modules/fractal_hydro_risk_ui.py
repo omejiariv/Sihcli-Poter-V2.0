@@ -35,12 +35,14 @@ try:
     from modules import fractal_hydro_runoff as fhr_runoff
     from modules import fractal_matriz_db as fmdb
     from modules import fractal_rainbow_portfolio as fhr_rainbow
+    from modules import fractal_library_ui as flib_ui
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_hydro_risk as fhr
     import fractal_hydro_runoff as fhr_runoff
     import fractal_matriz_db as fmdb
     import fractal_rainbow_portfolio as fhr_rainbow
+    import fractal_library_ui as flib_ui
 
 
 # ==============================================================================
@@ -1328,6 +1330,8 @@ def render_hidrorriesgo_y_matriz_maestra(
                     with st.expander(f"🔍 Vista ampliada: {zoom_fb[0]}", expanded=True):
                         st.image(zoom_fb[1], width="stretch")
                         st.markdown(zoom_fb[2], unsafe_allow_html=True)
+
+                flib_ui.render_barra_archivar_panel_2x2(res_hr)
 
                 st.divider()
                 st.markdown("#### 📈 Desglose del Índice de Torrencialidad Morfométrica–Fractal ($I_{TMF}$)")

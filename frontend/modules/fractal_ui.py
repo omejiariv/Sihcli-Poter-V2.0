@@ -52,6 +52,7 @@ from modules import fractal_aleph_ingest as fai
 from modules import fractal_manual_ui as fman
 from modules import fractal_map_viewer as fmv
 from modules import fractal_hydro_risk_ui as fhr_ui
+from modules import fractal_library_ui as flib_ui
 
 # Compatibilidad segura con versiones de Streamlit anteriores a 1.37
 _fragment_compat = getattr(st, "fragment", lambda fn: fn)
@@ -784,6 +785,7 @@ def render_tab_morfometria_fractal(
         [
             "🔬 Laboratorio de Análisis",
             "⚡ Redes, Torrencialidad y Matriz Maestra",
+            "🏛️ Biblioteca de Alejandría",
             "🗂️ Explorador Fractaloteca",
             "📊 Atlas Comparativo",
             "📓 Cuadernos de Sesión",
@@ -802,6 +804,12 @@ def render_tab_morfometria_fractal(
             path_dem=path_dem,
             url_cov=url_cov,
             url_dem=url_dem,
+        )
+        return
+    if vista.startswith("🏛️"):
+        flib_ui.render_biblioteca_alejandria(
+            nombre_territorio=nombre_territorio,
+            gdf_aleph=gdf_aleph,
         )
         return
     if vista.startswith("🗂️"):
