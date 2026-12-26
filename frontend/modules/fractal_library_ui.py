@@ -38,11 +38,13 @@ import streamlit as st
 try:
     from modules import fractal_aleph_ingest as fai
     from modules import fractal_batch_publisher as fbp
+    from modules import fractal_hydro_groundwater as fhgw
     from modules import fractal_hydro_risk_ui as fhr_ui
     from modules import fractal_library_db as flib
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_batch_publisher as fbp
+    import fractal_hydro_groundwater as fhgw
     import fractal_library_db as flib
     fhr_ui = None
 
@@ -56,6 +58,55 @@ def _cargar_catalogo_cacheado(
         incluir_matriz_maestra=incluir_matriz,
         incluir_fichas_lab=incluir_lab,
     )
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _cargar_atributos_cuencas_cache(
+    attr_cols: Tuple[str, ...],
+    col_filtro: Optional[str] = None,
+    valor_filtro: Optional[str] = None,
+) -> Tuple[pd.DataFrame, Optional[str]]:
+    """Carga solo atributos de `public.cuencas` (sin geometrías) en <150 ms sin saturar SSL."""
+    try:
+        from modules import fractal_matriz_db as fmdb
+    except ImportError:
+        import fractal_matriz_db as fmdb
+    return fmdb.cargar_atributos_tabla_postgis(
+        tabla="cuencas",
+        attr_cols=list(attr_cols),
+        col_filtro=col_filtro,
+        valor_filtro=valor_filtro,
+        limit=5000,
+    )
+
+
+def _resolver_columna_sql_y_valores_lote(
+    df_attrs: pd.DataFrame,
+    col_nom_pub: str,
+    lista_lote: List[str],
+) -> Tuple[str, List[str]]:
+    """
+    Traduce las etiquetas del lote (p. ej. `cuenca_nss3_unica`: `Q. La Honda (2308-01-04-24)`)
+    a la columna física real en `public.cuencas` (`nss3`) y sus valores exactos para traer
+    ÚNICAMENTE las 10–40 geometrías del lote mediante `WHERE col IN (...)`.
+    """
+    col_map_l = {c.lower(): c for c in df_attrs.columns}
+    pares_comp = {
+        "cuenca_nss3_unica": "nss3",
+        "cuenca_nss2_unica": "nss2",
+        "cuenca_nss1_unica": "nss1",
+        "cuenca_unica": "id_cuenca",
+    }
+    sub_df = df_attrs[df_attrs[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().isin(set(lista_lote))]
+
+    if col_nom_pub in pares_comp and pares_comp[col_nom_pub] in col_map_l:
+        col_sql = col_map_l[pares_comp[col_nom_pub]]
+        vals = sorted(sub_df[col_sql].dropna().astype(str).str.strip().replace("", pd.NA).dropna().unique().tolist())
+        return col_sql, vals
+
+    col_sql = col_nom_pub
+    vals = sorted(sub_df[col_sql].dropna().astype(str).str.strip().replace("", pd.NA).dropna().unique().tolist())
+    return col_sql, vals
 
 
 def _resolver_rasters_biblioteca(
@@ -379,13 +430,14 @@ def render_biblioteca_alejandria(
         help="Muestras guardadas en `public.fichas_fractales_vegetales`, heredando sus miniaturas reales en la Biblioteca.",
     )
 
-    tab_salas, tab_arbol, tab_riesgos, tab_archivar, tab_gen_redes, tab_cov_frac = st.tabs([
+    tab_salas, tab_arbol, tab_riesgos, tab_archivar, tab_gen_redes, tab_cov_frac, tab_gw = st.tabs([
         "🏛️ Salas (100–900)",
         "🌳 Árbol Territorial e IDEAM",
         "⚠️ Sala Riesgos (900 · RIE)",
         "📥 Archivar y Autoclasificar",
         "🏭 Generador de Redes (7B)",
         "🗺️ Fractales Cob2026 (7B)",
+        "💧 Humedales y Acuíferos (7D)",
     ])
 
     # ==========================================================================
@@ -932,6 +984,8 @@ def render_biblioteca_alejandria(
             )
 
             gdf_pub = None
+            df_attrs_cuencas = None
+            cuencas_meta_sql: Optional[Dict[str, Any]] = None
             col_nom_pub = "etiqueta_unidad"
             niv_pub_lbl = "cuenca_nss3_unica"
 
@@ -953,18 +1007,21 @@ def render_biblioteca_alejandria(
                         from modules import fractal_matriz_db as fmdb
                         vals_f = ["(Todas)"] + fmdb.listar_valores_distintos_columna_postgis("cuencas", col_f)
                         val_f = p2.selectbox(f"Valor de `{col_f}`:", options=vals_f, key=f"flib7b_cu_valf_{col_f}")
-                    with st.spinner("Cargando catálogo `public.cuencas`..."):
-                        gdf_raw_c, err_lc = fhr_ui._cargar_cuencas_postgis_cache(
-                            info_c["geom_col"],
+                    else:
+                        p2.caption("⚡ Carga instantánea en 2 etapas: solo lee atributos aquí y descarga geometrías del lote activo al ejecutar.")
+
+                    # ETAPA 1 (instantánea, 0 geometrías): cargar solo atributos para listar unidades y progreso sin saturar SSL
+                    with st.spinner("Consultando índice ligero de `public.cuencas` (solo atributos, sin saturar SSL)..."):
+                        df_raw_c, err_lc = _cargar_atributos_cuencas_cache(
                             tuple(info_c["attr_cols"]),
                             col_filtro=None if col_f == "(Todas)" else col_f,
                             valor_filtro=val_f,
                         )
                     if err_lc:
                         st.error(err_lc)
-                    elif gdf_raw_c is not None and not gdf_raw_c.empty:
-                        gdf_pub = fhr_ui._enriquecer_claves_unicas_cuencas(gdf_raw_c)
-                        cols_p, _ = fhr_ui._ordenar_columnas_semanticas([c for c in gdf_pub.columns if c != "geometry"])
+                    elif df_raw_c is not None and not df_raw_c.empty:
+                        df_attrs_cuencas = fhr_ui._enriquecer_claves_unicas_cuencas(df_raw_c)
+                        cols_p, _ = fhr_ui._ordenar_columnas_semanticas(list(df_attrs_cuencas.columns))
                         col_nom_pub = st.selectbox(
                             "Escala de cuencas a publicar:",
                             options=cols_p,
@@ -973,6 +1030,12 @@ def render_biblioteca_alejandria(
                             help="Elige `cuenca_nss3_unica` (microcuencas), `cuenca_nss2_unica`, `cuenca_nss1_unica`, `nom_szh`, `nomzh` o `nomah`.",
                         )
                         niv_pub_lbl = str(col_nom_pub)
+                        cuencas_meta_sql = {
+                            "geom_col": info_c["geom_col"],
+                            "attr_cols": info_c["attr_cols"],
+                            "col_filtro": None if col_f == "(Todas)" else col_f,
+                            "valor_filtro": val_f,
+                        }
             else:
                 df_nivs, err_n = fhr_ui._listar_niveles_territorio_unidades_postgis()
                 if err_n or df_nivs.empty:
@@ -990,8 +1053,9 @@ def render_biblioteca_alejandria(
                     col_nom_pub = "etiqueta_unidad"
                     niv_pub_lbl = str(niv_sel_u)
 
-            if gdf_pub is not None and not gdf_pub.empty:
-                nombres_u = sorted(gdf_pub[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().unique().tolist())
+            df_ref_nombres = df_attrs_cuencas if df_attrs_cuencas is not None else gdf_pub
+            if df_ref_nombres is not None and not df_ref_nombres.empty:
+                nombres_u = sorted(df_ref_nombres[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().unique().tolist())
                 ya_lam = flib.listar_unidades_con_lamina_biblioteca(sala_codigo="100 · HID", nivel_unidad=niv_pub_lbl)
                 pend_lam = [u for u in nombres_u if u not in ya_lam and u.lower() not in ya_lam]
                 n_ya = len(nombres_u) - len(pend_lam)
@@ -1035,36 +1099,62 @@ def render_biblioteca_alejandria(
                     type="primary",
                     key="flib7b_btn_run",
                     width="stretch",
-                    help="Extrae el DEM con la mejor fuente, genera láminas PNG HD con signatura oficial, archiva en la Biblioteca y crea paquete ZIP descargable.",
+                    help="Descarga únicamente las geometrías del lote seleccionado, extrae el DEM, genera láminas PNG HD con signatura oficial, archiva en la Biblioteca y crea paquete ZIP.",
                 ):
                     p_dem_run, p_cov_run = _resolver_rasters_biblioteca(path_dem=path_dem, path_cov=path_cov, necesita_dem=True, necesita_cov=False)
                     if not p_dem_run or not os.path.isfile(p_dem_run):
                         st.error("No se encontró el DEM local ni en Smart Cache para generar las láminas.")
                     else:
-                        gdf_sub = gdf_pub[gdf_pub[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().isin(set(lista_lote))].copy()
-                        gdf_dis, _ = fhr_ui._disolver_unidades_por_columna(gdf_sub, col_nom_pub)
+                        gdf_sub = None
+                        if cuencas_meta_sql is not None and df_attrs_cuencas is not None:
+                            # ETAPA 2: descargar ÚNICAMENTE las 10–40 geometrías del lote activo (rápido y a prueba de SSL)
+                            from modules import fractal_matriz_db as fmdb
 
-                        prog = st.progress(0.0, text="Iniciando publicación masiva de redes hídricas...")
+                            col_sql_k, vals_k = _resolver_columna_sql_y_valores_lote(df_attrs_cuencas, col_nom_pub, lista_lote)
+                            with st.spinner(f"Descargando solo {len(vals_k)} geometrías del lote desde `public.cuencas`..."):
+                                gdf_lote_raw, err_gl = fmdb.cargar_geometrias_lote_postgis(
+                                    tabla="cuencas",
+                                    geom_col=cuencas_meta_sql["geom_col"],
+                                    attr_cols=cuencas_meta_sql["attr_cols"],
+                                    col_clave_sql=col_sql_k,
+                                    valores_clave=vals_k,
+                                    col_filtro=cuencas_meta_sql["col_filtro"],
+                                    valor_filtro=cuencas_meta_sql["valor_filtro"],
+                                    simplify_tol=0.00005,
+                                )
+                            if err_gl:
+                                st.error(f"Error descargando geometrías del lote: {err_gl}")
+                            elif gdf_lote_raw is not None and not gdf_lote_raw.empty:
+                                gdf_lote_enr = fhr_ui._enriquecer_claves_unicas_cuencas(gdf_lote_raw)
+                                gdf_sub = gdf_lote_enr[gdf_lote_enr[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().isin(set(lista_lote))].copy()
+                        elif gdf_pub is not None:
+                            gdf_sub = gdf_pub[gdf_pub[col_nom_pub].fillna("Sin nombre").astype(str).str.strip().isin(set(lista_lote))].copy()
 
-                        def _cb_p(i_c: int, tot_c: int, nom_c: str) -> None:
-                            prog.progress(i_c / float(max(1, tot_c)), text=f"Generando lámina ({i_c}/{tot_c}): **{nom_c}**")
+                        if gdf_sub is not None and not gdf_sub.empty:
+                            gdf_dis, _ = fhr_ui._disolver_unidades_por_columna(gdf_sub, col_nom_pub)
+                            prog = st.progress(0.0, text="Iniciando publicación masiva de redes hídricas...")
 
-                        res_pub = fbp.ejecutar_lote_publicacion_redes(
-                            gdf_unidades=gdf_dis,
-                            col_nombre=col_nom_pub,
-                            nivel_unidad=niv_pub_lbl,
-                            path_dem=p_dem_run,
-                            path_cov=p_cov_run,
-                            sesion_coleccion=ses_pub,
-                            bucket_storage=bucket_in.strip() or "fractaloteca",
-                            subir_storage=bool(subir_st),
-                            guardar_biblioteca_sql=True,
-                            modo_enrutador_auto=bool(enrut_auto),
-                            progress_cb=_cb_p,
-                        )
-                        prog.empty()
-                        _cargar_catalogo_cacheado.clear()
-                        st.session_state["flib7b_last_pub"] = res_pub
+                            def _cb_p(i_c: int, tot_c: int, nom_c: str) -> None:
+                                prog.progress(i_c / float(max(1, tot_c)), text=f"Generando lámina ({i_c}/{tot_c}): **{nom_c}**")
+
+                            res_pub = fbp.ejecutar_lote_publicacion_redes(
+                                gdf_unidades=gdf_dis,
+                                col_nombre=col_nom_pub,
+                                nivel_unidad=niv_pub_lbl,
+                                path_dem=p_dem_run,
+                                path_cov=p_cov_run,
+                                sesion_coleccion=ses_pub,
+                                bucket_storage=bucket_in.strip() or "fractaloteca",
+                                subir_storage=bool(subir_st),
+                                guardar_biblioteca_sql=True,
+                                modo_enrutador_auto=bool(enrut_auto),
+                                progress_cb=_cb_p,
+                            )
+                            prog.empty()
+                            _cargar_catalogo_cacheado.clear()
+                            st.session_state["flib7b_last_pub"] = res_pub
+                        elif cuencas_meta_sql is not None:
+                            st.warning("No se encontraron geometrías válidas para este lote en `public.cuencas`.")
 
                 res_pub = st.session_state.get("flib7b_last_pub")
                 if res_pub and res_pub.get("n_generadas", 0) > 0:
@@ -1275,3 +1365,14 @@ def render_biblioteca_alejandria(
                         width="stretch",
                         help="Exporta a Excel el perfil fractal completo (D₂D masa, D_borde, Lacunaridad, parches y lectura ecológica) de todas las coberturas.",
                     )
+
+    # ==========================================================================
+    # TAB 7 (FASE 7D): HUMEDALES (HAND + TWI) Y POTENCIAL DE ACUÍFEROS (GWP)
+    # ==========================================================================
+    with tab_gw:
+        fhgw.render_humedales_y_acuiferos_ui(
+            nombre_territorio=nombre_territorio,
+            gdf_aleph=gdf_aleph,
+            path_dem=path_dem,
+            path_cov=path_cov,
+        )

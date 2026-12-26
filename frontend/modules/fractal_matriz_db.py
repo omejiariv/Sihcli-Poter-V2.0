@@ -1121,6 +1121,172 @@ def inspeccionar_tabla_postgis_generica(tabla: str = "cuencas") -> Tuple[Dict[st
         return {}, str(exc)
 
 
+def _es_error_conexion_transitorio(exc: Exception) -> bool:
+    """Detecta caídas transitorias de socket/SSL en Supabase PgBouncer/PostgreSQL."""
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "ssl connection has been closed",
+            "server closed the connection",
+            "connection already closed",
+            "terminating connection",
+            "eof detected",
+            "broken pipe",
+            "connection reset by peer",
+            "bad record mac",
+            "decryption failed",
+            "ssl syscall error",
+        )
+    )
+
+
+def cargar_atributos_tabla_postgis(
+    tabla: str,
+    attr_cols: List[str],
+    col_filtro: Optional[str] = None,
+    valor_filtro: Optional[str] = None,
+    limit: int = 5000,
+) -> Tuple[pd.DataFrame, Optional[str]]:
+    """
+    Carga ÚNICAMENTE las columnas de atributos (sin geometrías) de una tabla en `public`
+    con reintento automático ante cierre SSL. Ideal para poblar selectores y barras de
+    progreso en <150 ms antes de descargar las geometrías del lote activo.
+    """
+    cols_safe = [c for c in attr_cols if c.replace("_", "").isalnum()][:24]
+    if not cols_safe:
+        return pd.DataFrame(), "No hay columnas de atributos válidas."
+    if not tabla or not tabla.replace("_", "").isalnum():
+        return pd.DataFrame(), "Nombre de tabla no válido."
+
+    from sqlalchemy import text
+    from modules.db_manager import get_engine
+
+    sel_cols = ", ".join(f'"{c}"' for c in cols_safe)
+    where_sql = "WHERE TRUE"
+    params: Dict[str, Any] = {"lim": int(limit)}
+    if col_filtro and valor_filtro and valor_filtro != "(Todas)" and col_filtro in cols_safe:
+        where_sql += f' AND CAST("{col_filtro}" AS TEXT) = :fval'
+        params["fval"] = str(valor_filtro)
+
+    q = text(f'SELECT {sel_cols} FROM public."{tabla}" {where_sql} LIMIT :lim')
+
+    last_err: Optional[Exception] = None
+    for intento in range(2):
+        try:
+            engine = get_engine()
+            with engine.begin() as conn:
+                conn.execute(text("SET LOCAL statement_timeout = '20s'"))
+                rows = conn.execute(q, params).fetchall()
+            if not rows:
+                return pd.DataFrame(columns=cols_safe), None
+            return pd.DataFrame(rows, columns=cols_safe), None
+        except Exception as exc:
+            last_err = exc
+            if intento == 0 and _es_error_conexion_transitorio(exc):
+                try:
+                    get_engine().dispose()
+                except Exception:
+                    pass
+                continue
+            break
+    return pd.DataFrame(), str(last_err)
+
+
+def cargar_geometrias_lote_postgis(
+    tabla: str,
+    geom_col: str,
+    attr_cols: List[str],
+    col_clave_sql: str,
+    valores_clave: List[str],
+    col_filtro: Optional[str] = None,
+    valor_filtro: Optional[str] = None,
+    simplify_tol: float = 0.0,
+) -> Tuple[gpd.GeoDataFrame, Optional[str]]:
+    """
+    Carga únicamente las geometrías EPSG:4326 correspondientes al subconjunto `valores_clave`
+    (p. ej. las 10–40 cuencas del lote activo), evitando transferir toda la tabla por SSL.
+    Incluye reintento automático con `engine.dispose()` ante caídas SSL.
+    """
+    if not valores_clave:
+        return gpd.GeoDataFrame(), None
+    cols_safe = [c for c in attr_cols if c.replace("_", "").isalnum()][:18]
+    if not geom_col or not geom_col.replace("_", "").isalnum():
+        return gpd.GeoDataFrame(), "Columna de geometría no válida."
+    if not col_clave_sql or not col_clave_sql.replace("_", "").isalnum():
+        return gpd.GeoDataFrame(), "Columna clave de filtrado no válida."
+
+    from sqlalchemy import bindparam, text
+    from modules.db_manager import get_engine
+
+    vals_clean = sorted({str(v).strip() for v in valores_clave if str(v).strip()})
+    if not vals_clean:
+        return gpd.GeoDataFrame(), None
+
+    last_err: Optional[Exception] = None
+    for intento in range(2):
+        try:
+            engine = get_engine()
+            with engine.begin() as conn:
+                conn.execute(text("SET LOCAL statement_timeout = '40s'"))
+                p = _detectar_prefijo_st(conn)
+                g_id = f'"{geom_col}"'
+                geom_4326 = (
+                    f"CASE WHEN {p}ST_SRID({g_id}) IN (0, 4326) "
+                    f"THEN {p}ST_SetSRID({g_id}, 4326) "
+                    f"ELSE {p}ST_Transform({g_id}, 4326) END"
+                )
+                if float(simplify_tol) > 0.0:
+                    geom_expr = f"{p}ST_AsGeoJSON({p}ST_SimplifyPreserveTopology({geom_4326}, :stol), 6)"
+                else:
+                    geom_expr = f"{p}ST_AsGeoJSON({geom_4326}, 6)"
+
+                sel_cols = ", ".join(f'"{c}"' for c in cols_safe)
+                sel_expr = f"{sel_cols}, {geom_expr} AS __geom_json" if sel_cols else f"{geom_expr} AS __geom_json"
+
+                where_parts = [f"{g_id} IS NOT NULL", f'TRIM(CAST("{col_clave_sql}" AS TEXT)) IN :vals']
+                params: Dict[str, Any] = {"vals": vals_clean}
+                if float(simplify_tol) > 0.0:
+                    params["stol"] = float(simplify_tol)
+                if col_filtro and valor_filtro and valor_filtro != "(Todas)" and col_filtro in cols_safe:
+                    where_parts.append(f'CAST("{col_filtro}" AS TEXT) = :fval')
+                    params["fval"] = str(valor_filtro)
+
+                q = text(
+                    f'SELECT {sel_expr} FROM public."{tabla}" WHERE ' + " AND ".join(where_parts)
+                ).bindparams(bindparam("vals", expanding=True))
+                rows = conn.execute(q, params).fetchall()
+
+            recs: List[Dict[str, Any]] = []
+            geoms: List[Any] = []
+            for r in rows:
+                g_txt = r[-1]
+                if not g_txt:
+                    continue
+                try:
+                    gm = shape(json.loads(g_txt))
+                    if gm.is_empty:
+                        continue
+                except Exception:
+                    continue
+                recs.append({cols_safe[i]: r[i] for i in range(len(cols_safe))})
+                geoms.append(gm)
+
+            if not geoms:
+                return gpd.GeoDataFrame(), None
+            return gpd.GeoDataFrame(recs, geometry=geoms, crs="EPSG:4326"), None
+        except Exception as exc:
+            last_err = exc
+            if intento == 0 and _es_error_conexion_transitorio(exc):
+                try:
+                    get_engine().dispose()
+                except Exception:
+                    pass
+                continue
+            break
+    return gpd.GeoDataFrame(), str(last_err)
+
+
 def cargar_tabla_postgis_como_gdf(
     tabla: str,
     geom_col: str,
@@ -1128,58 +1294,111 @@ def cargar_tabla_postgis_como_gdf(
     col_filtro: Optional[str] = None,
     valor_filtro: Optional[str] = None,
     limit: int = 3500,
+    chunk_size: int = 350,
+    simplify_tol: float = 0.00008,
 ) -> Tuple[gpd.GeoDataFrame, Optional[str]]:
-    """Carga una tabla PostGIS de `public` en EPSG:4326 con filtro opcional."""
+    """
+    Carga una tabla PostGIS de `public` en EPSG:4326 con:
+      - Paginación segura por bloques (`chunk_size=350`) para evitar saturar el socket SSL de Supabase.
+      - Precisión GeoJSON de 6 decimales (~11 cm) y simplificación topológica imperceptible
+        (`0.00008° ≈ 9 m` para evitar payloads de >50 MB sobre SSL).
+      - Reintento automático (`engine.dispose()`) ante caídas transitorias SSL/PgBouncer.
+    """
     try:
         from sqlalchemy import text
         from modules.db_manager import get_engine
 
-        # Validar nombres de columna contra caracteres inválidos
         cols_safe = [c for c in attr_cols if c.replace("_", "").isalnum()][:18]
         if not geom_col or not geom_col.replace("_", "").isalnum():
             return gpd.GeoDataFrame(), "Columna de geometría no válida."
-
-        engine = get_engine()
-        with engine.connect() as conn:
-            p = _detectar_prefijo_st(conn)
-            g_id = f'"{geom_col}"'
-            geom_expr = (
-                f"CASE WHEN {p}ST_SRID({g_id}) IN (0, 4326) "
-                f"THEN {p}ST_AsGeoJSON({g_id}) "
-                f"ELSE {p}ST_AsGeoJSON({p}ST_Transform({g_id}, 4326)) END"
-            )
-            sel_cols = ", ".join(f'"{c}"' for c in cols_safe)
-            sel_expr = f"{sel_cols}, {geom_expr} AS __geom_json" if sel_cols else f"{geom_expr} AS __geom_json"
-
-            where_sql = f"WHERE {g_id} IS NOT NULL"
-            params: Dict[str, Any] = {"lim": int(limit)}
-            if col_filtro and valor_filtro and valor_filtro != "(Todas)" and col_filtro in cols_safe:
-                where_sql += f' AND CAST("{col_filtro}" AS TEXT) = :fval'
-                params["fval"] = str(valor_filtro)
-
-            q = text(f'SELECT {sel_expr} FROM public."{tabla}" {where_sql} LIMIT :lim')
-            rows = conn.execute(q, params).fetchall()
-
-        if not rows:
-            return gpd.GeoDataFrame(), None
+        if not tabla or not tabla.replace("_", "").isalnum():
+            return gpd.GeoDataFrame(), "Nombre de tabla no válido."
 
         recs: List[Dict[str, Any]] = []
         geoms: List[Any] = []
-        for r in rows:
-            g_txt = r[-1]
-            if not g_txt:
-                continue
-            try:
-                gm = shape(json.loads(g_txt))
-                if gm.is_empty:
+        lim_tot = max(1, int(limit))
+        step = max(50, min(int(chunk_size), lim_tot))
+        offset = 0
+
+        # Determinar columna de orden determinista para paginación consistente
+        order_col = next(
+            (c for c in cols_safe if c.lower() in ("objectid_1", "objectid", "fid", "gid", "id", "nss3")),
+            cols_safe[0] if cols_safe else None,
+        )
+        order_sql = f'ORDER BY "{order_col}"' if order_col else ""
+
+        while offset < lim_tot:
+            take = min(step, lim_tot - offset)
+            rows_chunk = None
+            last_err: Optional[Exception] = None
+
+            for intento in range(2):
+                try:
+                    engine = get_engine()
+                    with engine.begin() as conn:
+                        conn.execute(text("SET LOCAL statement_timeout = '35s'"))
+                        p = _detectar_prefijo_st(conn)
+                        g_id = f'"{geom_col}"'
+                        geom_4326 = (
+                            f"CASE WHEN {p}ST_SRID({g_id}) IN (0, 4326) "
+                            f"THEN {p}ST_SetSRID({g_id}, 4326) "
+                            f"ELSE {p}ST_Transform({g_id}, 4326) END"
+                        )
+                        if float(simplify_tol) > 0.0:
+                            geom_expr = f"{p}ST_AsGeoJSON({p}ST_SimplifyPreserveTopology({geom_4326}, :stol), 6)"
+                        else:
+                            geom_expr = f"{p}ST_AsGeoJSON({geom_4326}, 6)"
+
+                        sel_cols = ", ".join(f'"{c}"' for c in cols_safe)
+                        sel_expr = f"{sel_cols}, {geom_expr} AS __geom_json" if sel_cols else f"{geom_expr} AS __geom_json"
+
+                        where_sql = f"WHERE {g_id} IS NOT NULL"
+                        params: Dict[str, Any] = {"lim": take, "off": offset}
+                        if float(simplify_tol) > 0.0:
+                            params["stol"] = float(simplify_tol)
+                        if col_filtro and valor_filtro and valor_filtro != "(Todas)" and col_filtro in cols_safe:
+                            where_sql += f' AND CAST("{col_filtro}" AS TEXT) = :fval'
+                            params["fval"] = str(valor_filtro)
+
+                        q = text(
+                            f'SELECT {sel_expr} FROM public."{tabla}" {where_sql} {order_sql} LIMIT :lim OFFSET :off'
+                        )
+                        rows_chunk = conn.execute(q, params).fetchall()
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if intento == 0 and _es_error_conexion_transitorio(exc):
+                        try:
+                            get_engine().dispose()
+                        except Exception:
+                            pass
+                        continue
+                    raise
+
+            if rows_chunk is None:
+                return gpd.GeoDataFrame(), str(last_err)
+            if not rows_chunk:
+                break
+
+            for r in rows_chunk:
+                g_txt = r[-1]
+                if not g_txt:
                     continue
-            except Exception:
-                continue
-            recs.append({cols_safe[i]: r[i] for i in range(len(cols_safe))})
-            geoms.append(gm)
+                try:
+                    gm = shape(json.loads(g_txt))
+                    if gm.is_empty:
+                        continue
+                except Exception:
+                    continue
+                recs.append({cols_safe[i]: r[i] for i in range(len(cols_safe))})
+                geoms.append(gm)
+
+            if len(rows_chunk) < take:
+                break
+            offset += take
 
         if not geoms:
-            return gpd.GeoDataFrame(), "No se encontraron geometrías válidas."
+            return gpd.GeoDataFrame(), None
 
         return gpd.GeoDataFrame(recs, geometry=geoms, crs="EPSG:4326"), None
     except Exception as exc:
