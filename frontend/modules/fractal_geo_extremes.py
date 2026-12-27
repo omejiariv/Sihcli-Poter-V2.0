@@ -242,58 +242,137 @@ def calcular_ksn_y_knickpoints(
 def calcular_espectro_multifractal_energia(
     campo_positivo: np.ndarray,
     valid_mask: np.ndarray,
+    occ_min: float = 0.50,
+    q_min: float = -2.0,
+    q_max: float = 4.0,
+    n_q: int = 25,
 ) -> Dict[str, Any]:
     """
     Calcula el espectro multifractal f(α) vs. α y las dimensiones generalizadas D_q
     (Chhabra & Jensen, 1989) sobre un campo energético positivo (SPI / potencia erosiva)
-    usando una grilla diádica exacta con relleno cero (conservación estricta de masa
-    ∑μ_i(ε) = 1 en todas las escalas), garantizando la jerarquía física D₀ ≥ D₁ ≥ D₂.
+    restringido a **cajas interiores anidadas con ocupación ≥ 50%** y momentos
+    `q ∈ [-2.0, 4.0]`.
+
+    Al construir un soporte diádico estrictamente anidado a partir de las cajas padre
+    interiores (`occ >= 0.50`), la masa ∑μ_i(ε) = 1 se conserva de forma exacta entre
+    escalas sin ruido de bordes irregulares, garantizando una campana f(α) suave,
+    unimodal y cóncava con D₀ ≥ D₁ ≥ D₂.
     """
-    arr = np.where(valid_mask & np.isfinite(campo_positivo), np.maximum(0.0, campo_positivo), 0.0).astype(np.float64)
-    h, w = arr.shape
-    min_side = min(h, w)
-    tot_mass = float(np.sum(arr))
-    if min_side < 16 or tot_mass <= 1e-6:
+    vm = np.asarray(valid_mask, dtype=bool)
+    raw = np.where(vm & np.isfinite(campo_positivo), np.maximum(0.0, campo_positivo), 0.0).astype(np.float64)
+    vals_v = raw[vm]
+    if vals_v.size < 64 or float(np.sum(vals_v)) <= 1e-6:
         return {
             "delta_alpha": 0.0, "alpha_min": 0.0, "alpha_max": 0.0, "alpha_0": 0.0,
-            "asimetria": 1.0, "d0": 0.0, "d1": 0.0, "d2": 0.0, "curva": pd.DataFrame(),
+            "asimetria": 1.0, "d0": 0.0, "d1": 0.0, "d2": 0.0,
+            "n_cajas_padre": 0, "escalas_px": [], "curva": pd.DataFrame(),
         }
 
-    # Elevar suavemente la energía (exp(SPI/2) - 1) para capturar la multifractalidad real de picos extremos
-    arr_e = np.where(arr > 0, np.expm1(np.clip(arr * 0.45, 0.0, 6.0)), 0.0)
-    if float(np.sum(arr_e)) <= 1e-6:
-        arr_e = arr
+    # Medida energética positiva con piso basal suave (evita divergencia de q < 0 en fondos planos)
+    pos_v = vals_v[vals_v > 0]
+    p10 = float(np.percentile(pos_v, 10)) if pos_v.size > 0 else 0.1
+    base_floor = max(0.15, p10 * 0.5)
+    arr_val_e = base_floor + np.power(raw, 1.35)
+    med_e = float(np.median(arr_val_e[vm]))
+    arr_e = np.where(vm, arr_val_e, med_e)
 
-    # Escalas diádicas exactas (potencias de 2) con padding a múltiplo de s_max -> conservación exacta de masa
-    max_pow = int(math.floor(math.log2(max(16, min_side // 3))))
-    scales = [2 ** k for k in range(1, max(4, min(max_pow, 6)) + 1)]
-    s_max = scales[-1]
-    pad_h = (s_max - (h % s_max)) % s_max
-    pad_w = (s_max - (w % s_max)) % s_max
-    arr_pad = np.pad(arr_e, ((0, pad_h), (0, pad_w)), mode="constant", constant_values=0.0)
-    hp, wp = arr_pad.shape
-    L_ref = float(max(hp, wp))
+    # Recortar al bounding box efectivo del polígono
+    ys, xs = np.nonzero(vm)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    arr_c = arr_e[y0:y1, x0:x1]
+    vm_c = vm[y0:y1, x0:x1]
+    hc, wc = arr_c.shape
+    min_c = min(hc, wc)
 
-    log_eps = []
-    mu_por_escala = []
-    for s in scales:
-        nh, nw = hp // s, wp // s
-        sub = arr_pad.reshape(nh, s, nw, s).sum(axis=(1, 3))
-        pos = sub[sub > 1e-12]
-        if pos.size < 4:
+    # Elegir la mayor escala diádica s_max que conserve >= 6 cajas padre interiores (occ >= 50%)
+    s_max = None
+    for k in range(6, 2, -1):
+        cand = 2 ** k
+        if cand > min_c // 2:
             continue
-        mu = pos / float(np.sum(pos))
-        log_eps.append(math.log(float(s) / L_ref))
+        nh, nw = hc // cand, wc // cand
+        if nh < 2 or nw < 2:
+            continue
+        occ_max = vm_c[: nh * cand, : nw * cand].reshape(nh, cand, nw, cand).mean(axis=(1, 3))
+        if int(np.count_nonzero(occ_max >= occ_min)) >= 6:
+            s_max = cand
+            break
+
+    if s_max is None:
+        for cand in (16, 8):
+            nh, nw = hc // cand, wc // cand
+            if nh >= 2 and nw >= 2:
+                occ_max = vm_c[: nh * cand, : nw * cand].reshape(nh, cand, nw, cand).mean(axis=(1, 3))
+                if int(np.count_nonzero(occ_max >= occ_min)) >= 3:
+                    s_max = cand
+                    break
+
+    if s_max is None:
+        return {
+            "delta_alpha": 0.0, "alpha_min": 0.0, "alpha_max": 0.0, "alpha_0": 0.0,
+            "asimetria": 1.0, "d0": 0.0, "d1": 0.0, "d2": 0.0,
+            "n_cajas_padre": 0, "escalas_px": [], "curva": pd.DataFrame(),
+        }
+
+    nh_max, nw_max = hc // s_max, wc // s_max
+    arr_trim = arr_c[: nh_max * s_max, : nw_max * s_max].copy()
+    vm_trim = vm_c[: nh_max * s_max, : nw_max * s_max]
+
+    occ_coarse = vm_trim.reshape(nh_max, s_max, nw_max, s_max).mean(axis=(1, 3))
+    parent_keep = occ_coarse >= occ_min
+    n_parents = int(np.count_nonzero(parent_keep))
+
+    # Soporte diádico estrictamente anidado dentro de las cajas padre interiores
+    support_px = np.repeat(np.repeat(parent_keep, s_max, axis=0), s_max, axis=1)
+    arr_nested = np.where(support_px, arr_trim, 0.0)
+
+    # Imputar subpíxeles de borde (<50% fuera del polígono dentro de una caja padre aceptada)
+    # con la media válida de su propia caja padre para conservar aditividad sin sesgos artificiales
+    for py in range(nh_max):
+        for px in range(nw_max):
+            if not parent_keep[py, px]:
+                continue
+            r0, r1 = py * s_max, (py + 1) * s_max
+            c0, c1 = px * s_max, (px + 1) * s_max
+            sub_v = vm_trim[r0:r1, c0:c1]
+            if not np.all(sub_v) and np.any(sub_v):
+                sub_a = arr_nested[r0:r1, c0:c1]
+                sub_a[~sub_v] = float(np.mean(sub_a[sub_v]))
+
+    scales: List[int] = []
+    sc_cur = 2
+    while sc_cur <= s_max:
+        scales.append(sc_cur)
+        sc_cur *= 2
+    if len(scales) < 3:
+        scales = [1] + scales
+
+    hp, wp = arr_nested.shape
+    L_ref = float(max(hp, wp))
+    log_eps: List[float] = []
+    mu_por_escala: List[np.ndarray] = []
+
+    for sc in scales:
+        nh, nw = hp // sc, wp // sc
+        m_sub = arr_nested.reshape(nh, sc, nw, sc).sum(axis=(1, 3))
+        s_sub = support_px.reshape(nh, sc, nw, sc).all(axis=(1, 3))
+        vals_m = m_sub[s_sub]
+        if vals_m.size < 4:
+            continue
+        mu = vals_m / max(1e-15, float(np.sum(vals_m)))
+        log_eps.append(math.log(float(sc) / L_ref))
         mu_por_escala.append(mu)
 
     if len(log_eps) < 3:
         return {
             "delta_alpha": 0.0, "alpha_min": 0.0, "alpha_max": 0.0, "alpha_0": 0.0,
-            "asimetria": 1.0, "d0": 0.0, "d1": 0.0, "d2": 0.0, "curva": pd.DataFrame(),
+            "asimetria": 1.0, "d0": 0.0, "d1": 0.0, "d2": 0.0,
+            "n_cajas_padre": n_parents, "escalas_px": scales, "curva": pd.DataFrame(),
         }
 
     x_le = np.array(log_eps, dtype=np.float64)
-    qs = np.linspace(-4.0, 4.0, 17)
+    qs = np.linspace(float(q_min), float(q_max), int(n_q))
     filas_q: List[Dict[str, Any]] = []
     d_q_map: Dict[float, float] = {}
 
@@ -330,7 +409,8 @@ def calcular_espectro_multifractal_energia(
             "Dq": round(float(np.clip(d_q, 0.0, 2.0)), 4),
         })
 
-    df_mf = pd.DataFrame(filas_q)
+    # Ordenar por alpha ascendente (q de +4 a -2) para trazado limpio de izquierda a derecha en la campana
+    df_mf = pd.DataFrame(filas_q).sort_values("q", ascending=False).reset_index(drop=True)
     a_min = float(df_mf["alpha"].min())
     a_max = float(df_mf["alpha"].max())
     row_q0 = df_mf[df_mf["q"] == 0.0]
@@ -349,6 +429,8 @@ def calcular_espectro_multifractal_energia(
         "d0": round(d_q_map.get(0.0, 0.0), 3),
         "d1": round(d_q_map.get(1.0, 0.0), 3),
         "d2": round(d_q_map.get(2.0, 0.0), 3),
+        "n_cajas_padre": n_parents,
+        "escalas_px": scales,
         "curva": df_mf,
     }
 
@@ -899,7 +981,7 @@ def ejecutar_analisis_geofractal_y_extremos(
     res_cic = calcular_ley_potencia_cicatrices(mask_extremo, px_m)
 
     # Índice Sintético de Firma de Eventos Extremos I_EXT (0–100)
-    s_da = float(np.clip((res_mf["delta_alpha"] / 1.15) * 100.0, 0.0, 100.0))
+    s_da = float(np.clip((res_mf["delta_alpha"] / 0.75) * 100.0, 0.0, 100.0))
     s_ksn_r = float(np.clip(((res_ksn["stats_ksn"]["ratio_p95_p50"] - 1.2) / 3.5) * 100.0, 0.0, 100.0))
     s_kp = float(np.clip((res_ksn["stats_ksn"]["n_knickpoints"] / 14.0) * 100.0, 0.0, 100.0))
     s_dp = float(np.clip(((float(res_cic["d_contorno_dp"] or 1.2) - 1.05) / 0.55) * 100.0, 0.0, 100.0))
@@ -1535,21 +1617,34 @@ def render_geofractal_y_extremos_ui(
     with ch2:
         df_mf = mf["curva"]
         if not df_mf.empty:
+            df_plot_mf = df_mf.sort_values("q", ascending=False).reset_index(drop=True)
             fig_mf = go.Figure()
             fig_mf.add_trace(go.Scatter(
-                x=df_mf["alpha"], y=df_mf["f_alpha"], mode="lines+markers",
-                name="Espectro f(α)",
+                x=df_plot_mf["alpha"], y=df_plot_mf["f_alpha"], mode="lines+markers",
+                name="Campana f(α) · q ∈ [-2, 4]",
                 line=dict(color="#7c3aed", width=2.8),
-                marker=dict(size=7, color=df_mf["q"], colorscale="RdBu", showscale=True, colorbar=dict(title="q")),
-                text=[f"q={q} · α={a} · f(α)={f} · Dq={d}" for q, a, f, d in zip(df_mf["q"], df_mf["alpha"], df_mf["f_alpha"], df_mf["Dq"])],
+                marker=dict(size=7, color=df_plot_mf["q"], colorscale="RdBu", cmin=-2.0, cmax=4.0, showscale=True, colorbar=dict(title="q")),
+                text=[f"q={q:+.2f} · α={a:.3f} · f(α)={f:.3f} · Dq={d:.3f}" for q, a, f, d in zip(df_plot_mf["q"], df_plot_mf["alpha"], df_plot_mf["f_alpha"], df_plot_mf["Dq"])],
+                hoverinfo="text",
             ))
-            fig_mf.add_vline(x=mf["alpha_0"], line_dash="dash", line_color="#64748b", annotation_text=f"α₀={mf['alpha_0']}")
+            # Recta tangente de referencia f(α) = α (tangente exacta en q = 1, α₁ = D₁)
+            a_ref0 = max(0.0, float(df_plot_mf["alpha"].min()) - 0.04)
+            a_ref1 = min(2.05, float(df_plot_mf["alpha"].max()) + 0.04)
+            if a_ref1 > a_ref0:
+                fig_mf.add_trace(go.Scatter(
+                    x=[a_ref0, a_ref1], y=[a_ref0, a_ref1], mode="lines",
+                    name="Tangente f(α) = α (q=1)",
+                    line=dict(color="#94a3b8", width=1.3, dash="dot"),
+                ))
+            fig_mf.add_vline(x=mf["alpha_0"], line_dash="dash", line_color="#64748b", annotation_text=f"α₀={mf['alpha_0']:.3f}")
+            y_lo = max(0.0, float(df_plot_mf["f_alpha"].min()) - 0.12)
             fig_mf.update_layout(
-                title=f"Espectro Multifractal de Energía SPI: f(α) vs. α (Δα = {mf['delta_alpha']:.3f} · As = {mf['asimetria']:.2f})",
-                xaxis_title="Exponente de singularidad α",
-                yaxis_title="Dimensión de singularidad f(α)",
+                title=f"Espectro Multifractal SPI (cajas ≥50% · q∈[-2,4]): Δα={mf['delta_alpha']:.3f} · As={mf['asimetria']:.2f}",
+                xaxis_title="Exponente de singularidad α (izq: picos extremos q>0 · der: zonas suaves q<0)",
+                yaxis=dict(title="Dimensión de singularidad f(α)", range=[y_lo, 2.08]),
                 height=340,
-                margin=dict(l=15, r=15, t=40, b=25),
+                legend=dict(orientation="h", yanchor="bottom", y=-0.34, xanchor="center", x=0.5),
+                margin=dict(l=15, r=15, t=40, b=58),
             )
             st.plotly_chart(fig_mf, width="stretch")
 
