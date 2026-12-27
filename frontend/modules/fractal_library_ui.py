@@ -38,12 +38,14 @@ import streamlit as st
 try:
     from modules import fractal_aleph_ingest as fai
     from modules import fractal_batch_publisher as fbp
+    from modules import fractal_geo_extremes as fgeo
     from modules import fractal_hydro_groundwater as fhgw
     from modules import fractal_hydro_risk_ui as fhr_ui
     from modules import fractal_library_db as flib
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_batch_publisher as fbp
+    import fractal_geo_extremes as fgeo
     import fractal_hydro_groundwater as fhgw
     import fractal_library_db as flib
     fhr_ui = None
@@ -430,13 +432,14 @@ def render_biblioteca_alejandria(
         help="Muestras guardadas en `public.fichas_fractales_vegetales`, heredando sus miniaturas reales en la Biblioteca.",
     )
 
-    tab_salas, tab_arbol, tab_riesgos, tab_archivar, tab_gen_redes, tab_cov_frac, tab_gw = st.tabs([
+    tab_salas, tab_arbol, tab_riesgos, tab_archivar, tab_gen_redes, tab_cov_frac, tab_geo_ext, tab_gw = st.tabs([
         "🏛️ Salas (100–900)",
         "🌳 Árbol Territorial e IDEAM",
         "⚠️ Sala Riesgos (900 · RIE)",
         "📥 Archivar y Autoclasificar",
         "🏭 Generador de Redes (7B)",
         "🗺️ Fractales Cob2026 (7B)",
+        "🪨 Geo-Fractal y Extremos (7C)",
         "💧 Humedales y Acuíferos (7D)",
     ])
 
@@ -1365,6 +1368,16 @@ def render_biblioteca_alejandria(
                         width="stretch",
                         help="Exporta a Excel el perfil fractal completo (D₂D masa, D_borde, Lacunaridad, parches y lectura ecológica) de todas las coberturas.",
                     )
+
+    # ==========================================================================
+    # TAB 7C: GEO-FRACTAL, DISCORDANCIAS SGC Y EVENTOS EXTREMOS (k_sn, Δα, β)
+    # ==========================================================================
+    with tab_geo_ext:
+        fgeo.render_geofractal_y_extremos_ui(
+            nombre_territorio=nombre_territorio,
+            gdf_aleph=gdf_aleph,
+            path_dem=path_dem,
+        )
 
     # ==========================================================================
     # TAB 7 (FASE 7D): HUMEDALES (HAND + TWI) Y POTENCIAL DE ACUÍFEROS (GWP)
