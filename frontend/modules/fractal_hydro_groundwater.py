@@ -139,6 +139,239 @@ def calcular_hand_desde_d8(
     return hand_m, z_dr_2d
 
 
+SGC_WMS_MGC_2023 = (
+    "https://srvags.sgc.gov.co/arcgis/services/Mapa_Geologico_Colombia/"
+    "Mapa_Geologico_Colombia_V2023/MapServer/WMSServer"
+)
+
+
+def cargar_y_cruzar_zonas_hidrogeologicas_supabase(
+    gdf_poligono: Any,
+    gwp_grid: np.ndarray,
+    valid_mask: np.ndarray,
+    bbox_wgs84: Tuple[float, float, float, float],
+    pixel_size_m: float,
+) -> Dict[str, Any]:
+    """
+    Consulta `public.zonas_hidrogeologicas` en Supabase PostGIS (`cod`, `sigla`, `unidad_geo`,
+    `potencial`, `geom`) dentro del polígono activo y valida/cruza el Índice GWP modelado
+    contra las clases reales de `potencial` hidrogeológico (`Muy alto`, `Alto`, `Moderado`, `Bajo`).
+    """
+    vacio = {
+        "disponible": False,
+        "n_poligonos": 0,
+        "pct_cobertura": 0.0,
+        "df_validacion_potencial": pd.DataFrame(),
+        "df_unidades_geo": pd.DataFrame(),
+        "geojson_zh": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []},
+    }
+    try:
+        from shapely.geometry import mapping, shape
+        from shapely.ops import unary_union
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        lon0, lat0, lon1, lat1 = [float(v) for v in bbox_wgs84]
+        engine = get_engine()
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '15s'"))
+            if not bool(conn.execute(text("SELECT to_regclass('public.zonas_hidrogeologicas') IS NOT NULL")).scalar()):
+                return vacio
+
+            cols_info = conn.execute(
+                text(
+                    "SELECT column_name, data_type, udt_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'zonas_hidrogeologicas'"
+                )
+            ).fetchall()
+            gcol = None
+            cmap: Dict[str, str] = {}
+            for cname, dt, udt in cols_info:
+                if str(udt).lower() == "geometry" or str(dt).lower() == "user-defined":
+                    if gcol is None or "geom" in str(cname).lower():
+                        gcol = str(cname)
+                else:
+                    cmap[str(cname).lower()] = str(cname)
+            if not gcol or not gcol.replace("_", "").isalnum():
+                return vacio
+
+            p = ""
+            for sch in ("public", "extensions"):
+                if conn.execute(
+                    text(
+                        "SELECT 1 FROM pg_proc pr JOIN pg_namespace n ON pr.pronamespace=n.oid "
+                        "WHERE n.nspname=:s AND pr.proname='st_asgeojson' LIMIT 1"
+                    ),
+                    {"s": sch},
+                ).scalar():
+                    p = f"{sch}."
+                    break
+
+            def _c(k: str) -> str:
+                return f'CAST("{cmap[k]}" AS TEXT)' if k in cmap else "''::text"
+
+            g_id = f'"{gcol}"'
+            g_4326 = (
+                f"CASE WHEN {p}ST_SRID({g_id}) IN (0, 4326) "
+                f"THEN {p}ST_SetSRID({g_id}, 4326) "
+                f"ELSE {p}ST_Transform({g_id}, 4326) END"
+            )
+            env = f"{p}ST_MakeEnvelope(:x0, :y0, :x1, :y1, 4326)"
+            q = text(
+                f"SELECT {_c('cod')}, {_c('sigla')}, {_c('unidad_geo')}, {_c('potencial')}, "
+                f"{p}ST_AsGeoJSON({g_4326}, 6) AS __gjson "
+                f"FROM public.zonas_hidrogeologicas "
+                f"WHERE {g_id} IS NOT NULL AND {p}ST_Intersects({g_4326}, {env}) LIMIT 1500"
+            )
+            rows = conn.execute(q, {"x0": lon0, "y0": lat0, "x1": lon1, "y1": lat1}).fetchall()
+
+        if not rows:
+            return vacio
+
+        z_poly = gdf_poligono.copy()
+        if z_poly.crs is None:
+            z_poly = z_poly.set_crs(epsg=4326)
+        elif z_poly.crs.to_epsg() != 4326:
+            z_poly = z_poly.to_crs("+proj=longlat +datum=WGS84 +no_defs")
+        poly_u = unary_union(z_poly.geometry.buffer(0))
+
+        h, w = valid_mask.shape
+        n_valid = max(1, int(np.count_nonzero(valid_mask)))
+        px_ha = (float(pixel_size_m) ** 2) / 10000.0
+
+        # Rasterizar `potencial` y `unidad_geo` sobre la grilla GWP exacta (h, w)
+        pot_labels: List[str] = []
+        pot_to_id: Dict[str, int] = {}
+        ug_to_id: Dict[str, int] = {}
+        id_to_ug: Dict[int, str] = {}
+        im_pot = Image.new("I", (w, h), 0)
+        dr_pot = ImageDraw.Draw(im_pot)
+        im_ug = Image.new("I", (w, h), 0)
+        dr_ug = ImageDraw.Draw(im_ug)
+        feats_zh: List[Dict[str, Any]] = []
+
+        def _draw_g(pg: Any, dr_a: Any, val_a: int, dr_b: Any, val_b: int) -> None:
+            if pg is None or pg.is_empty:
+                return
+            if pg.geom_type == "Polygon":
+                pts = [fhr._lonlat_a_px(x, y, bbox_wgs84, w, h) for x, y in pg.exterior.coords]
+                if len(pts) >= 3:
+                    dr_a.polygon(pts, fill=val_a)
+                    dr_b.polygon(pts, fill=val_b)
+            elif pg.geom_type in ("MultiPolygon", "GeometryCollection"):
+                for sg in pg.geoms:
+                    _draw_g(sg, dr_a, val_a, dr_b, val_b)
+
+        for cod_v, sig_v, ug_v, pot_v, g_txt in rows:
+            if not g_txt:
+                continue
+            try:
+                gm = shape(json.loads(g_txt)).buffer(0)
+                if gm.is_empty or not gm.intersects(poly_u):
+                    continue
+                gm_clip = gm.intersection(poly_u)
+                if gm_clip.is_empty:
+                    continue
+            except Exception:
+                continue
+
+            pot_s = str(pot_v or "Sin clasificar").strip() or "Sin clasificar"
+            ug_s = str(ug_v or sig_v or cod_v or "Sin clasificar").strip()
+            sig_s = str(sig_v or cod_v or "").strip()
+            if pot_s not in pot_to_id:
+                pot_labels.append(pot_s)
+                pot_to_id[pot_s] = len(pot_labels)
+            ug_key = f"{sig_s} — {ug_s}" if (sig_s and sig_s.lower() not in ug_s.lower()) else ug_s
+            if ug_key not in ug_to_id:
+                nid = len(ug_to_id) + 1
+                ug_to_id[ug_key] = nid
+                id_to_ug[nid] = ug_key
+
+            _draw_g(gm_clip, dr_pot, pot_to_id[pot_s], dr_ug, ug_to_id[ug_key])
+
+            if len(feats_zh) < 450:
+                try:
+                    gm_s = gm_clip.simplify(0.00008, preserve_topology=True)
+                    feats_zh.append({
+                        "type": "Feature",
+                        "geometry": mapping(gm_s),
+                        "properties": {
+                            "sigla": sig_s or "—",
+                            "unidad_geo": ug_s,
+                            "potencial": pot_s,
+                        },
+                    })
+                except Exception:
+                    pass
+
+        if not feats_zh:
+            return vacio
+
+        arr_pot = np.where(valid_mask, np.asarray(im_pot, dtype=np.int32), 0)
+        arr_ug = np.where(valid_mask, np.asarray(im_ug, dtype=np.int32), 0)
+        m_cub = valid_mask & (arr_pot > 0)
+        n_cub = int(np.count_nonzero(m_cub))
+        pct_cob = round(n_cub / float(n_valid) * 100.0, 1)
+
+        if n_cub < 10:
+            return vacio
+
+        orden_pot = {"muy alto": 1, "alto": 2, "moderado": 3, "medio": 3, "bajo": 4, "muy bajo": 5}
+        filas_pot: List[Dict[str, Any]] = []
+        for idx_p, plbl in enumerate(pot_labels, 1):
+            mp_i = m_cub & (arr_pot == idx_p)
+            cnt_p = int(np.count_nonzero(mp_i))
+            if cnt_p < 4:
+                continue
+            gvals = gwp_grid[mp_i & np.isfinite(gwp_grid)]
+            filas_pot.append({
+                "Potencial_Hidrogeologico": plbl,
+                "Area_ha": round(cnt_p * px_ha, 1),
+                "Pct_Poligono": round(cnt_p / float(n_valid) * 100.0, 1),
+                "GWP_Modelado_Medio": round(float(np.mean(gvals)), 1) if gvals.size else None,
+                "GWP_Modelado_P90": round(float(np.percentile(gvals, 90)), 1) if gvals.size else None,
+                "_ord": orden_pot.get(plbl.lower(), 9),
+            })
+
+        df_pot = pd.DataFrame(filas_pot).sort_values(["_ord", "Area_ha"], ascending=[True, False]).drop(columns=["_ord"]).reset_index(drop=True) if filas_pot else pd.DataFrame()
+
+        filas_ug: List[Dict[str, Any]] = []
+        for uid, ukey in id_to_ug.items():
+            mu_i = m_cub & (arr_ug == uid)
+            cnt_u = int(np.count_nonzero(mu_i))
+            if cnt_u < 6:
+                continue
+            gvals = gwp_grid[mu_i & np.isfinite(gwp_grid)]
+            # Potencial modal dentro de esta unidad geológica
+            pots_u = arr_pot[mu_i]
+            p_mode_id = int(np.bincount(pots_u[pots_u > 0]).argmax()) if np.any(pots_u > 0) else 0
+            p_mode = pot_labels[p_mode_id - 1] if 1 <= p_mode_id <= len(pot_labels) else "—"
+            filas_ug.append({
+                "Unidad_Geologica_Hidro": ukey,
+                "Potencial_Supabase": p_mode,
+                "Area_ha": round(cnt_u * px_ha, 1),
+                "Pct_Poligono": round(cnt_u / float(n_valid) * 100.0, 1),
+                "GWP_Medio": round(float(np.mean(gvals)), 1) if gvals.size else None,
+            })
+
+        df_ug = pd.DataFrame(filas_ug).sort_values("Area_ha", ascending=False).reset_index(drop=True) if filas_ug else pd.DataFrame()
+
+        return {
+            "disponible": True,
+            "n_poligonos": len(feats_zh),
+            "pct_cobertura": pct_cob,
+            "df_validacion_potencial": df_pot,
+            "df_unidades_geo": df_ug,
+            "geojson_zh": {
+                "type": "FeatureCollection",
+                "metadata": {"crs": "EPSG:4326", "source": "public.zonas_hidrogeologicas"},
+                "features": feats_zh,
+            },
+        }
+    except Exception:
+        return vacio
+
+
 # ==============================================================================
 # 2. MOTOR INTEGRADO FASE 7D: HUMEDALES (HAND+TWI) + ACUÍFEROS (GWP+LINEAMIENTOS)
 # ==============================================================================
@@ -456,6 +689,13 @@ def analizar_humedales_y_acuiferos(
         "manantiales": manantiales,
         "geojson_humedales": gj_hum,
         "geojson_recarga_acuiferos": gj_rec,
+        "zonas_hidrogeologicas": cargar_y_cruzar_zonas_hidrogeologicas_supabase(
+            gdf_poligono=gdf_poligono,
+            gwp_grid=gwp,
+            valid_mask=vm,
+            bbox_wgs84=bbox,
+            pixel_size_m=px_m,
+        ),
         "mapas_png": mapas,
     }
 
@@ -683,6 +923,50 @@ def construir_mapa_subterraneo_folium(
                 ),
             ).add_to(fg_m)
         fg_m.add_to(m)
+
+    zh_info = res_gw.get("zonas_hidrogeologicas") or {}
+    gj_zh = zh_info.get("geojson_zh") or {}
+    if gj_zh.get("features"):
+        _col_pot_zh = {
+            "muy alto": "#1d4ed8",
+            "alto": "#0284c7",
+            "moderado": "#10b981",
+            "medio": "#10b981",
+            "bajo": "#d97706",
+            "muy bajo": "#9ca3af",
+        }
+        fg_zh = folium.FeatureGroup(
+            name=f"🪨 Zonas Hidrogeológicas Supabase ({len(gj_zh['features'])} · {zh_info.get('pct_cobertura', 0):.0f}%)",
+            show=False,
+        )
+        folium.GeoJson(
+            data=gj_zh,
+            style_function=lambda ft: {
+                "color": "#0f172a",
+                "weight": 0.85,
+                "fillColor": _col_pot_zh.get(str((ft.get("properties") or {}).get("potencial", "")).strip().lower(), "#64748b"),
+                "fillOpacity": 0.48,
+            },
+            tooltip=folium.GeoJsonTooltip(
+                fields=["sigla", "unidad_geo", "potencial"],
+                aliases=["Sigla:", "Unidad Geológica:", "Potencial Hidrogeológico:"],
+            ),
+        ).add_to(fg_zh)
+        fg_zh.add_to(m)
+
+    folium.WmsTileLayer(
+        url=SGC_WMS_MGC_2023,
+        name="🗺️ Mapa Geológico Oficial SGC V2023 (WMS)",
+        layers="733",
+        fmt="image/png",
+        transparent=True,
+        version="1.3.0",
+        attr="Servicio Geológico Colombiano (SGC)",
+        overlay=True,
+        control=True,
+        show=False,
+        opacity=0.62,
+    ).add_to(m)
 
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="meters", secondary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
@@ -1106,6 +1390,31 @@ def render_humedales_y_acuiferos_ui(
             st.dataframe(pd.DataFrame(mans), width="stretch", hide_index=True, height=250)
         else:
             st.info("No se detectaron convergencias fuertes de manantiales con los umbrales actuales.")
+
+    # Validación Cruzada contra `public.zonas_hidrogeologicas` (Supabase) si hay cobertura
+    zh_res = res_gw.get("zonas_hidrogeologicas") or {}
+    if zh_res.get("disponible"):
+        st.divider()
+        st.markdown(
+            f"##### 🪨 Validación Cruzada: Índice GWP Modelado vs. `public.zonas_hidrogeologicas` "
+            f"(Supabase · **{zh_res['pct_cobertura']:.1f}% cubierto** · {zh_res['n_poligonos']} polígonos)"
+        )
+        st.caption(
+            "Contrasta el Índice de Potencial Acuífero modelado desde el DEM (`GWP 0–100`) contra la clasificación "
+            "hidrogeológica oficial almacenada en tu tabla `public.zonas_hidrogeologicas` (`potencial` y `unidad_geo`). "
+            "También puedes activar esta capa en el selector derecho del Visor Interactivo inferior."
+        )
+        zc1, zc2 = st.columns([1.0, 1.35])
+        with zc1:
+            df_vp = zh_res.get("df_validacion_potencial")
+            if df_vp is not None and not df_vp.empty:
+                st.markdown("**Resumen por Potencial Hidrogeológico (`potencial`):**")
+                st.dataframe(df_vp, width="stretch", hide_index=True)
+        with zc2:
+            df_ug = zh_res.get("df_unidades_geo")
+            if df_ug is not None and not df_ug.empty:
+                st.markdown("**Desglose por Unidad Geológica (`sigla` · `unidad_geo`):**")
+                st.dataframe(df_ug.head(15), width="stretch", hide_index=True, height=250)
 
     # Receta GEE de validación satelital
     with st.expander("🛰️ Receta Google Earth Engine — Validación Satelital (MNDWI + NDMI Estiaje/El Niño + Radar Sentinel-1)"):

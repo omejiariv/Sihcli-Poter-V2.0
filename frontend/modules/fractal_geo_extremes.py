@@ -517,7 +517,7 @@ def autodescubrir_tablas_geologia_supabase() -> List[Dict[str, Any]]:
         por_tb: Dict[str, Dict[str, Any]] = {}
         for tb, col, dt, udt in rows:
             tl = str(tb).lower()
-            if not any(kw in tl for kw in ("geolog", "litolog", "sgc", "ingeom", "roca", "unidad_geo", "falla")):
+            if not any(kw in tl for kw in ("hidrogeol", "geolog", "litolog", "sgc", "ingeom", "roca", "unidad_geo", "falla", "acuifer")):
                 continue
             d = por_tb.setdefault(str(tb), {"tabla": str(tb), "geom_col": None, "cols": []})
             if str(udt).lower() == "geometry" or str(dt).lower() == "user-defined":
@@ -526,7 +526,10 @@ def autodescubrir_tablas_geologia_supabase() -> List[Dict[str, Any]]:
             else:
                 d["cols"].append(str(col))
 
-        return [v for v in por_tb.values() if v["geom_col"]]
+        return sorted(
+            [v for v in por_tb.values() if v["geom_col"]],
+            key=lambda x: (0 if "zonas_hidrogeologicas" in x["tabla"].lower() else (1 if "geolog" in x["tabla"].lower() else 2), x["tabla"]),
+        )
     except Exception:
         return []
 
@@ -593,9 +596,190 @@ def cargar_geologia_desde_postgis_bbox(
             geoms.append(gm)
         if not geoms:
             return gpd.GeoDataFrame(), None
-        return gpd.GeoDataFrame(recs, geometry=geoms, crs="EPSG:4326"), None
+        gdf_pg = gpd.GeoDataFrame(recs, geometry=geoms, crs="EPSG:4326")
+        cm = {c.lower(): c for c in gdf_pg.columns if c != "geometry"}
+        if "unidad_geo" in cm:
+            c_ug = cm["unidad_geo"]
+            c_sg = cm.get("sigla") or cm.get("cod")
+            c_pot = cm.get("potencial")
+            etqs = []
+            for _, rw in gdf_pg.iterrows():
+                ug = str(rw.get(c_ug) or "").strip()
+                sg = str(rw.get(c_sg) or "").strip() if c_sg else ""
+                pt = str(rw.get(c_pot) or "").strip() if c_pot else ""
+                base = f"{sg} — {ug}" if (sg and ug and sg.lower() not in ug.lower()) else (ug or sg or "Sin clasificar")
+                if pt:
+                    base = f"{base} [Pot: {pt}]"
+                etqs.append(base)
+            gdf_pg["unidad_geo_completa"] = etqs
+        return gdf_pg, None
     except Exception as exc:
         return None, str(exc)
+
+
+SGC_REST_ANTIOQUIA_UCG = (
+    "https://srvags.sgc.gov.co/arcgis/rest/services/Geologia/"
+    "Geologia_Por_Departamentos/MapServer/5/query"
+)
+SGC_REST_MGC_2023_UC = (
+    "https://srvags.sgc.gov.co/arcgis/rest/services/Mapa_Geologico_Colombia/"
+    "Mapa_Geologico_Colombia_V2023/MapServer/733/query"
+)
+SGC_REST_MGC_2020_UC = (
+    "https://srvags.sgc.gov.co/arcpro/rest/services/Geologia/"
+    "Mapa_Geologico_Colombiano_2020/MapServer/21/query"
+)
+SGC_WMS_MGC_2023 = (
+    "https://srvags.sgc.gov.co/arcgis/services/Mapa_Geologico_Colombia/"
+    "Mapa_Geologico_Colombia_V2023/MapServer/WMSServer"
+)
+SGC_WMS_MOV_MASA_100K = (
+    "https://srvags.sgc.gov.co/arcgis/services/Mapa_Nacional_Amenaza_Mov_Masa_100K/"
+    "Mapa_Nacional_Amenaza_Movimientos_Masa_100K/MapServer/WMSServer"
+)
+
+
+def _esri_rings_a_shapely(geom_esri: Dict[str, Any]) -> Optional[Any]:
+    """Convierte una geometría poligonal Esri JSON (`rings`) a Shapely Polygon/MultiPolygon."""
+    rings = geom_esri.get("rings") if isinstance(geom_esri, dict) else None
+    if not rings:
+        return None
+    polys: List[Any] = []
+    for ring in rings:
+        if len(ring) >= 4:
+            try:
+                p = Polygon([(float(pt[0]), float(pt[1])) for pt in ring]).buffer(0)
+                if not p.is_empty and p.area > 0:
+                    polys.append(p)
+            except Exception:
+                continue
+    if not polys:
+        return None
+    return unary_union(polys)
+
+
+def cargar_geologia_desde_sgc_rest(
+    bbox_wgs84: Tuple[float, float, float, float],
+    servicio: str = "sgc_antioquia_ucg",
+    timeout: int = 25,
+) -> Tuple[Optional[gpd.GeoDataFrame], Optional[str], str]:
+    """
+    Consulta en vivo las unidades geológicas oficiales del Servicio Geológico Colombiano (SGC)
+    vía ArcGIS REST API para el `bbox_wgs84` del territorio activo (sin descargar archivos pesados).
+
+    Servicios soportados (con respaldo automático en cascada):
+      - `sgc_antioquia_ucg`: Geología por Departamentos — Antioquia (`Geología_UCG`, Layer 5).
+      - `sgc_mgc_2023`: Mapa Geológico de Colombia V2023 (`Unidades Cronoestratigráficas`, Layer 733).
+    Retorna `(gdf_4326, error_msg, etiqueta_fuente_usada)`.
+    """
+    import requests
+
+    lon0, lat0, lon1, lat1 = [round(float(v), 5) for v in bbox_wgs84]
+    env_str = f"{lon0},{lat0},{lon1},{lat1}"
+
+    if servicio == "sgc_mgc_2023":
+        candidatos = [
+            ("SGC Mapa Geológico de Colombia V2023 (Layer 733)", SGC_REST_MGC_2023_UC),
+            ("SGC Geología Antioquia UCG (Layer 5)", SGC_REST_ANTIOQUIA_UCG),
+            ("SGC Mapa Geológico Colombiano 2020 (Layer 21)", SGC_REST_MGC_2020_UC),
+        ]
+    else:
+        candidatos = [
+            ("SGC Geología Antioquia UCG (Layer 5)", SGC_REST_ANTIOQUIA_UCG),
+            ("SGC Mapa Geológico de Colombia V2023 (Layer 733)", SGC_REST_MGC_2023_UC),
+            ("SGC Mapa Geológico Colombiano 2020 (Layer 21)", SGC_REST_MGC_2020_UC),
+        ]
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (SIHCLI-POTER-Fractaloteca/2.4; Geo-Fractal SGC)",
+        "Accept": "application/json, application/geo+json, */*",
+    }
+    errores_red: List[str] = []
+
+    for nombre_srv, url_q in candidatos:
+        for fmt in ("geojson", "json"):
+            params = {
+                "where": "1=1",
+                "geometry": env_str,
+                "geometryType": "esriGeometryEnvelope",
+                "inSR": "4326",
+                "spatialRel": "esriSpatialRelIntersects",
+                "outFields": "*",
+                "returnGeometry": "true",
+                "outSR": "4326",
+                "resultRecordCount": "800",
+                "f": fmt,
+            }
+            try:
+                resp = requests.get(url_q, params=params, headers=headers, timeout=timeout)
+                if resp.status_code != 200:
+                    errores_red.append(f"{nombre_srv} ({fmt}): HTTP {resp.status_code}")
+                    continue
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("error"):
+                    errores_red.append(f"{nombre_srv} ({fmt}): {payload['error'].get('message', 'Error REST')}")
+                    continue
+
+                feats = payload.get("features") or []
+                if not feats:
+                    continue
+
+                recs: List[Dict[str, Any]] = []
+                geoms: List[Any] = []
+                for ft in feats:
+                    if fmt == "geojson":
+                        gm_raw = ft.get("geometry")
+                        props = ft.get("properties") or {}
+                        if not gm_raw:
+                            continue
+                        try:
+                            gm = shape(gm_raw).buffer(0)
+                        except Exception:
+                            continue
+                    else:
+                        gm = _esri_rings_a_shapely(ft.get("geometry") or {})
+                        props = ft.get("attributes") or {}
+                    if gm is None or gm.is_empty:
+                        continue
+                    recs.append(dict(props))
+                    geoms.append(gm)
+
+                if not geoms:
+                    continue
+
+                gdf_sgc = gpd.GeoDataFrame(recs, geometry=geoms, crs="EPSG:4326")
+                # Construir columna descriptiva unificada `unidad_sgc` (ej. "K2-Pi — Batolito Antioqueño")
+                cm = {c.lower(): c for c in gdf_sgc.columns if c != "geometry"}
+                c_simb = next((cm[k] for k in ("simbolouc", "simb_uc", "simb_ugc", "cod", "simbolo", "codigo", "uc") if k in cm), None)
+                c_desc = next(
+                    (
+                        cm[k]
+                        for k in ("descripcion", "desc_lito", "litologia", "nombre", "nom_unidad", "unidad_geo", "edad", "ambiente")
+                        if k in cm
+                    ),
+                    None,
+                )
+                if c_simb or c_desc:
+                    etqs = []
+                    for _, rw in gdf_sgc.iterrows():
+                        s_v = str(rw.get(c_simb) or "").strip() if c_simb else ""
+                        d_v = str(rw.get(c_desc) or "").strip() if c_desc else ""
+                        if s_v and d_v and s_v.lower() not in d_v.lower():
+                            etqs.append(f"{s_v} — {d_v[:90]}")
+                        else:
+                            etqs.append((d_v or s_v or "Unidad SGC")[:100])
+                    gdf_sgc["unidad_sgc"] = etqs
+                return gdf_sgc, None, nombre_srv
+            except Exception as exc:
+                errores_red.append(f"{nombre_srv} ({fmt}): {exc}")
+                continue
+
+    return (
+        None,
+        "No se pudo descargar geometrías en vivo del SGC (" + " | ".join(errores_red[:2]) + "). "
+        "Puedes usar `public.zonas_hidrogeologicas` en Supabase o subir tu archivo local.",
+        "",
+    )
 
 
 def leer_geologia_desde_archivo_bytes(filename: str, file_bytes: bytes) -> Tuple[Optional[gpd.GeoDataFrame], Optional[str]]:
@@ -643,8 +827,9 @@ def detectar_columna_litologia(gdf_geo: gpd.GeoDataFrame) -> str:
     if not cols:
         return "index"
     prioridad = (
-        "litologia", "desc_lito", "descripcion", "unidad", "nom_unidad", "nombre_uni",
-        "simbolo", "simb_ugc", "uc", "ugc", "formacion", "roca", "tipo_roca", "clase", "nombre", "name",
+        "unidad_geo_completa", "unidad_sgc", "unidad_geo", "litologia", "desc_lito", "descripcion",
+        "unidad", "nom_unidad", "nombre_uni", "simbolouc", "simbolo", "simb_ugc", "sigla", "cod",
+        "uc", "ugc", "formacion", "roca", "tipo_roca", "clase", "nombre", "name",
     )
     cmap = {c.lower(): c for c in cols}
     for kw in prioridad:
@@ -670,8 +855,12 @@ def _clasificar_familia_roca(texto_lito: str) -> Tuple[str, str]:
         return "Metamórfica (Foliada)", "Sub-paralela / enrejada guiada por foliación y fracturas"
     if any(k in tl for k in ("basalt", "andesit", "volcan", "toba", "diabas", "piroclast", "porfid")):
         return "Volcánica / Subvolcánica", "Alta resistencia; knickpoints frecuentes en contactos"
-    if any(k in tl for k in ("aluv", "coluv", "depósito", "deposito", "terraza", "cuatern", "fluvio", "llanura", "abanico", "qal", "qco")):
-        return "Depósito Cuaternario (Aluvial/Coluvial)", "Alta permeabilidad, menor pendiente y baja densidad Dd"
+    if any(k in tl for k in ("lleno", "antrop", "antróp", "escombrera")):
+        return "Lleno Antrópico / Intervenido", "Material no consolidado de alta vulnerabilidad geotécnica e infiltración irregular"
+    if any(k in tl for k in ("deslizamiento", "vertiente", "escombros", "lodos", "flujo", "coluv", "qd", "q2v")):
+        return "Depósito de Vertiente / Deslizamiento (Cuaternario)", "Depósito heterogéneo de ladera; alta susceptibilidad a remoción y recarga local"
+    if any(k in tl for k in ("aluv", "depósito", "deposito", "terraza", "cuatern", "fluvio", "llanura", "abanico", "qal", "qat", "q2al")):
+        return "Depósito Cuaternario (Aluvial/Terraza)", "Alta permeabilidad, potencial acuífero elevado y menor pendiente"
     if any(k in tl for k in ("arenisc", "lutit", "lodolit", "conglomer", "caliz", "sediment", "shale", "arcillolit")):
         return "Sedimentaria", "Contraste alternante duro–blando; drenaje enrejado/subdendrítico"
     return "Unidad Geológica General", "Comportamiento estructural de referencia"
@@ -1237,6 +1426,33 @@ def construir_mapa_geofractal_folium(
             ).add_to(fg_k)
         fg_k.add_to(m)
 
+    folium.WmsTileLayer(
+        url=SGC_WMS_MGC_2023,
+        name="🪨 Mapa Geológico Oficial SGC V2023 (WMS)",
+        layers="733",
+        fmt="image/png",
+        transparent=True,
+        version="1.3.0",
+        attr="Servicio Geológico Colombiano (SGC)",
+        overlay=True,
+        control=True,
+        show=False,
+        opacity=0.65,
+    ).add_to(m)
+    folium.WmsTileLayer(
+        url=SGC_WMS_MOV_MASA_100K,
+        name="⚠️ Amenaza Mov. en Masa 100K SGC (WMS)",
+        layers="0",
+        fmt="image/png",
+        transparent=True,
+        version="1.3.0",
+        attr="Servicio Geológico Colombiano (SGC)",
+        overlay=True,
+        control=True,
+        show=False,
+        opacity=0.58,
+    ).add_to(m)
+
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="meters", secondary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
@@ -1390,9 +1606,15 @@ def render_geofractal_y_extremos_ui(
         tablas_geo_pg = autodescubrir_tablas_geologia_supabase()
         st.session_state["f7c_tablas_geo_pg"] = tablas_geo_pg
 
-    opc_geo = ["🏔️ Solo DEM (sin capa geológica — Eventos Extremos k_sn + Δα)"] + [
-        f"🗄️ PostGIS: public.{t['tabla']} ({t['geom_col']})" for t in tablas_geo_pg
-    ] + ["📂 Subir mi capa geológica local (.geojson / .gpkg / .zip Shapefile)"]
+    opc_geo = (
+        [f"🗄️ PostGIS: public.{t['tabla']} ({t['geom_col']})" for t in tablas_geo_pg]
+        + [
+            "🌐 SGC Oficial en Vivo — Geología Antioquia (Geología_UCG · REST)",
+            "🌐 SGC Oficial en Vivo — Mapa Geológico de Colombia V2023 (REST)",
+            "🏔️ Solo DEM (sin capa geológica — Eventos Extremos k_sn + Δα)",
+            "📂 Subir mi capa geológica local (.geojson / .gpkg / .zip Shapefile)",
+        ]
+    )
 
     g1, g2 = st.columns([1.45, 1.55])
     fuente_geo = g1.selectbox(
@@ -1429,7 +1651,10 @@ def render_geofractal_y_extremos_ui(
         tb_nom = fuente_geo.split("public.", 1)[1].split(" ", 1)[0]
         tb_info = next((t for t in tablas_geo_pg if t["tabla"] == tb_nom), None)
         if tb_info:
-            g2.caption(f"Se recortará `public.{tb_nom}` al polígono activo al ejecutar.")
+            extra_zh = " (`unidad_geo`, `sigla`, `potencial`)" if "zonas_hidrogeologicas" in tb_nom.lower() else ""
+            g2.caption(f"🗄️ Se recortará en vivo `public.{tb_nom}`{extra_zh} al polígono activo al ejecutar.")
+    elif fuente_geo.startswith("🌐"):
+        g2.caption("🌐 Consultará en vivo el geoservicio REST oficial del **Servicio Geológico Colombiano (SGC)** para el polígono activo (sin descargar archivos).")
     else:
         g2.caption("ℹ️ Calculará $k_{sn}$, *knickpoints*, perfil longitudinal, espectro multifractal $\\Delta\\alpha$ y exponente $\\beta$ directo del DEM.")
 
@@ -1487,6 +1712,20 @@ def render_geofractal_y_extremos_ui(
                         )
                         if err_pg:
                             st.warning(f"No se pudo recortar `public.{tb_nom}`: {err_pg}")
+                elif fuente_geo.startswith("🌐"):
+                    z_b = gdf_act.copy()
+                    if z_b.crs is None:
+                        z_b = z_b.set_crs(epsg=4326)
+                    elif z_b.crs.to_epsg() != 4326:
+                        z_b = z_b.to_crs("+proj=longlat +datum=WGS84 +no_defs")
+                    srv_k = "sgc_mgc_2023" if "V2023" in fuente_geo else "sgc_antioquia_ucg"
+                    gdf_geo_in, err_sgc, nom_srv_ok = cargar_geologia_desde_sgc_rest(
+                        tuple(float(v) for v in z_b.total_bounds), servicio=srv_k
+                    )
+                    if err_sgc:
+                        st.warning(err_sgc)
+                    elif nom_srv_ok and gdf_geo_in is not None and not gdf_geo_in.empty:
+                        st.caption(f"✅ Geología cargada en vivo desde **{nom_srv_ok}** ({len(gdf_geo_in)} polígonos).")
                 try:
                     res_7c = ejecutar_analisis_geofractal_y_extremos(
                         gdf_poligono=gdf_act,

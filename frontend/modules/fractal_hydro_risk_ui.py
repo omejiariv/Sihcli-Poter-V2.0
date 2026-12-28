@@ -704,23 +704,88 @@ def _color_valor_tematico(val: Any, cfg_tema: Dict[str, Any]) -> str:
     return colores[-1]
 
 
+_NIVEL_CORO_META: Dict[str, Tuple[int, str, bool]] = {
+    # nivel_analisis: (orden_jerarquico, etiqueta_bonita, es_macro_contorno)
+    "cuenca_nss3_unica": (1, "🌊 Cuencas NSS3 (Microcuencas)", False),
+    "cuenca_nss2_unica": (2, "🌊 Cuencas NSS2", False),
+    "cuenca_nss1_unica": (3, "🌊 Cuencas NSS1", False),
+    "nom_szh": (4, "🌊 Subzonas Hidrográficas (SZH)", True),
+    "nomzh": (5, "🌊 Zonas Hidrográficas (ZH)", True),
+    "nomah": (6, "🌊 Áreas Hidrográficas (AH)", True),
+    "barrio_med": (7, "🏙️ Barrios de Medellín", False),
+    "vereda_med": (8, "🌿 Veredas de Medellín", False),
+    "comuna_med": (9, "🏛️ Comunas de Medellín", True),
+    "correg_med": (10, "🌾 Corregimientos de Medellín", True),
+    "mpio": (11, "🏛️ Municipios de Antioquia", False),
+    "subregion": (12, "🌄 Subregiones de Antioquia", True),
+    "car": (13, "🛡️ Autoridades Ambientales (CAR)", True),
+    "depto": (14, "🗺️ Departamento (Antioquia)", True),
+}
+
+SGC_WMS_MGC_2023 = (
+    "https://srvags.sgc.gov.co/arcgis/services/Mapa_Geologico_Colombia/"
+    "Mapa_Geologico_Colombia_V2023/MapServer/WMSServer"
+)
+SGC_WMS_MOV_MASA_100K = (
+    "https://srvags.sgc.gov.co/arcgis/services/Mapa_Nacional_Amenaza_Mov_Masa_100K/"
+    "Mapa_Nacional_Amenaza_Movimientos_Masa_100K/MapServer/WMSServer"
+)
+
+
 def _construir_mapa_coropletico_vista_sql(
     geojson_dict: Dict[str, Any],
     campo_tematico: str,
     titulo_capa: str,
     fondo_inicial: str = "Mapa Claro (Esri)",
+    opacidad_relleno: float = 0.70,
+    nivel_visible_defecto: Optional[str] = None,
+    incluir_sgc_wms: bool = True,
 ) -> Any:
-    """Construye un mapa Folium coroplético interactivo (Pantalla Completa) desde la Vista SQL."""
+    """
+    Construye un mapa Folium coroplético interactivo MULTI-CAPA desde la Vista SQL:
+      - Separa automáticamente los polígonos por `nivel_analisis` en capas independientes
+        activables/desactivables desde el selector de capas (`LayerControl(collapsed=False)`).
+      - Cuando hay múltiples niveles (`(Todos los niveles)`), enciende por defecto UNA sola
+        capa principal (`cuenca_nss3_unica` o la elegida) para evitar que polígonos macro
+        (`depto`, `nomah`, `subregion`) tapen el mapa; las capas macro usan relleno translúcido
+        y borde discontinuo para permitir superposición legible.
+      - Incluye capas WMS oficiales del Servicio Geológico Colombiano (SGC) opcionales.
+    """
     import html as _html
     import folium
     from folium import plugins
 
     cfg = _TEMATICAS_VISTA_SQL.get(campo_tematico, _TEMATICAS_VISTA_SQL["indice_torrencialidad_itmf"])
+    feats = geojson_dict.get("features") or []
 
-    # Calcular bounds globales del GeoJSON para centrar con precisión
+    # Agrupar features por `nivel_analisis`
+    grupos_por_nivel: Dict[str, List[Dict[str, Any]]] = {}
+    for ft in feats:
+        nv = str((ft.get("properties") or {}).get("nivel_analisis") or titulo_capa or "Unidades").strip()
+        grupos_por_nivel.setdefault(nv, []).append(ft)
+
+    niveles_ordenados = sorted(
+        grupos_por_nivel.keys(),
+        key=lambda k: (_NIVEL_CORO_META.get(k, (50, k, False))[0], k),
+    )
+
+    # Elegir capa visible por defecto (evita superponer Antioquia entera sobre las 1,596 cuencas)
+    if len(niveles_ordenados) == 1:
+        niv_activo_def = niveles_ordenados[0]
+    elif nivel_visible_defecto and nivel_visible_defecto in grupos_por_nivel:
+        niv_activo_def = nivel_visible_defecto
+    elif "cuenca_nss3_unica" in grupos_por_nivel:
+        niv_activo_def = "cuenca_nss3_unica"
+    elif "mpio" in grupos_por_nivel:
+        niv_activo_def = "mpio"
+    else:
+        niv_activo_def = niveles_ordenados[0] if niveles_ordenados else ""
+
+    # Calcular bounds usando la capa visible por defecto (o todas si está vacía)
+    feats_fit = grupos_por_nivel.get(niv_activo_def) or feats
     lons: List[float] = []
     lats: List[float] = []
-    for feat in geojson_dict.get("features") or []:
+    for feat in feats_fit:
         geom = feat.get("geometry") or {}
         coords = geom.get("coordinates") or []
         gtype = geom.get("type", "")
@@ -769,9 +834,9 @@ def _construir_mapa_coropletico_vista_sql(
         overlay=False, control=True, show=(fondo_inicial == "Topográfico (OpenTopoMap)"), max_zoom=17,
     ).add_to(m)
 
-    feats = geojson_dict.get("features") or []
     props_ej = (feats[0].get("properties") or {}) if feats else {}
     campos_tt_cand = [
+        ("nivel_analisis", "Nivel:"),
         ("unidad_analisis", "Unidad / Cuenca:"),
         ("padre_territorio", "Subzona / Padre:"),
         ("area_km2", "Área (km²):"),
@@ -786,49 +851,97 @@ def _construir_mapa_coropletico_vista_sql(
     ]
     tt_fields = [c for c, _ in campos_tt_cand if c in props_ej]
     tt_aliases = [al for c, al in campos_tt_cand if c in props_ej]
+    op_eff = float(max(0.15, min(0.95, opacidad_relleno)))
 
-    def _style_fn(feat: Dict[str, Any]) -> Dict[str, Any]:
-        props = feat.get("properties") or {}
-        fill_c = _color_valor_tematico(props.get(campo_tematico), cfg)
-        return {
-            "fillColor": fill_c,
-            "color": "#334155",
-            "weight": 0.55,
-            "fillOpacity": 0.72,
-        }
+    # Crear un FeatureGroup independiente por cada nivel de unidad de análisis
+    for niv_k in niveles_ordenados:
+        f_list = grupos_por_nivel[niv_k]
+        _, lbl_niv, es_macro = _NIVEL_CORO_META.get(niv_k, (50, f"🗺️ {niv_k}", False))
+        mostrar_ahora = (niv_k == niv_activo_def)
+        # Si hay varios niveles, las capas macro se renderizan con contorno más claro y relleno más suave
+        es_overlay_macro = es_macro and len(niveles_ordenados) > 1
 
-    def _highlight_fn(_: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "color": "#0f172a",
-            "weight": 2.2,
-            "fillOpacity": 0.88,
-        }
+        def _make_style(is_macro_ov: bool, op_base: float):
+            def _style_fn(feat: Dict[str, Any]) -> Dict[str, Any]:
+                props = feat.get("properties") or {}
+                fill_c = _color_valor_tematico(props.get(campo_tematico), cfg)
+                if is_macro_ov:
+                    return {
+                        "fillColor": fill_c,
+                        "color": "#0f172a",
+                        "weight": 1.8,
+                        "dashArray": "5,4",
+                        "fillOpacity": round(op_base * 0.35, 2),
+                    }
+                return {
+                    "fillColor": fill_c,
+                    "color": "#334155",
+                    "weight": 0.6,
+                    "fillOpacity": op_base,
+                }
+            return _style_fn
 
-    fg_coro = folium.FeatureGroup(name=f"🗺️ {titulo_capa} ({len(feats):,} polígonos)", show=True)
-    folium.GeoJson(
-        data=geojson_dict,
-        style_function=_style_fn,
-        highlight_function=_highlight_fn,
-        tooltip=folium.GeoJsonTooltip(
-            fields=tt_fields,
-            aliases=tt_aliases,
-            sticky=True,
-            style="font-family:Segoe UI,Arial,sans-serif;font-size:11.5px;",
-        ) if tt_fields else None,
-    ).add_to(fg_coro)
-    fg_coro.add_to(m)
+        def _highlight_fn(_: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "color": "#0f172a",
+                "weight": 2.4,
+                "fillOpacity": min(0.92, op_eff + 0.16),
+            }
+
+        fg_niv = folium.FeatureGroup(name=f"{lbl_niv} ({len(f_list):,})", show=mostrar_ahora)
+        folium.GeoJson(
+            data={"type": "FeatureCollection", "features": f_list},
+            style_function=_make_style(es_overlay_macro, op_eff),
+            highlight_function=_highlight_fn,
+            tooltip=folium.GeoJsonTooltip(
+                fields=tt_fields,
+                aliases=tt_aliases,
+                sticky=True,
+                style="font-family:Segoe UI,Arial,sans-serif;font-size:11.5px;",
+            ) if tt_fields else None,
+        ).add_to(fg_niv)
+        fg_niv.add_to(m)
+
+    # Capas oficiales del Servicio Geológico Colombiano (SGC) vía WMS (desactivadas por defecto)
+    if incluir_sgc_wms:
+        folium.WmsTileLayer(
+            url=SGC_WMS_MGC_2023,
+            name="🪨 Geología Oficial SGC V2023 (WMS)",
+            layers="733",
+            fmt="image/png",
+            transparent=True,
+            version="1.3.0",
+            attr="Servicio Geológico Colombiano (SGC)",
+            overlay=True,
+            control=True,
+            show=False,
+            opacity=0.68,
+        ).add_to(m)
+        folium.WmsTileLayer(
+            url=SGC_WMS_MOV_MASA_100K,
+            name="⚠️ Amenaza Mov. Masa 100K SGC (WMS)",
+            layers="0",
+            fmt="image/png",
+            transparent=True,
+            version="1.3.0",
+            attr="Servicio Geológico Colombiano (SGC)",
+            overlay=True,
+            control=True,
+            show=False,
+            opacity=0.60,
+        ).add_to(m)
 
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
-    folium.LayerControl(collapsed=True, position="topright").add_to(m)
+    folium.LayerControl(collapsed=False, position="topright").add_to(m)
 
     if bounds_fit is not None:
         m.fit_bounds(bounds_fit, padding=(14, 14))
 
     filas_ley = [
         f"<div style='font-weight:700;margin-bottom:4px;color:#0f172a;'>{_html.escape(cfg['label'])}</div>",
-        f"<div style='font-size:10px;color:#475569;margin-bottom:5px;'>{_html.escape(titulo_capa)} · {len(feats):,} polígonos</div>",
+        f"<div style='font-size:10px;color:#475569;margin-bottom:5px;'>{_html.escape(titulo_capa)} · {len(niveles_ordenados)} capa(s) · {len(feats):,} polígonos</div>",
     ]
     for col_hex, etq in zip(cfg["colores"], cfg["etiquetas"]):
         filas_ley.append(
@@ -2416,22 +2529,29 @@ def render_hidrorriesgo_y_matriz_maestra(
 
             map_sig = (niv_q, cat_map_sel)
             if lanzar_mapa_sql:
-                with st.spinner(f"Consultando polígonos de `{niv_q}` desde `public.vw_matriz_maestra_fractal_geom` (simplificación web ~55 m)..."):
+                lim_map = 4500 if niv_q == "(Todos los niveles)" else 2500
+                with st.spinner(f"Consultando polígonos de `{niv_q}` desde `public.vw_matriz_maestra_fractal_geom` (capas separadas por unidad de análisis)..."):
                     gj_web_txt, n_poly_web, err_web = fmdb.exportar_geojson_vista_gis(
                         nivel_analisis=niv_q,
-                        limit=2500,
+                        limit=lim_map,
                         simplify_tol=0.0005,
                         categoria=cat_map_sel,
                     )
                 if err_web:
                     st.warning(err_web)
                 elif gj_web_txt and n_poly_web > 0:
+                    gj_obj = json.loads(gj_web_txt)
+                    nivs_en_gj = sorted({str((f.get("properties") or {}).get("nivel_analisis") or niv_q) for f in (gj_obj.get("features") or [])})
                     st.session_state["fhr_vista_map_cache"] = {
                         "sig": map_sig,
                         "n_poly": n_poly_web,
-                        "geojson": json.loads(gj_web_txt),
+                        "niveles": nivs_en_gj,
+                        "geojson": gj_obj,
                     }
-                    st.success(f"✅ Mapa poligonal cargado con **{n_poly_web:,} cuencas/unidades** desde `public.vw_matriz_maestra_fractal_geom`.")
+                    st.success(
+                        f"✅ Mapa poligonal cargado con **{n_poly_web:,} polígonos** organizados en **{len(nivs_en_gj)} capa(s) "
+                        "activables/desactivables** desde el panel superior derecho del mapa."
+                    )
                 else:
                     st.info("No se encontraron polígonos en la vista SQL para ese filtro. Verifica haber pulsado **🔧 Actualizar / Verificar Tabla y Vista GIS SQL (Dual)**.")
 
@@ -2439,12 +2559,40 @@ def render_hidrorriesgo_y_matriz_maestra(
             if m_cache and m_cache.get("sig") == map_sig:
                 from streamlit_folium import st_folium
 
+                nivs_en_m = m_cache.get("niveles") or []
+                op_col1, op_col2 = st.columns([1.15, 1.35], vertical_alignment="bottom")
+                op_map = op_col1.slider(
+                    "Opacidad de relleno temático:",
+                    min_value=0.25,
+                    max_value=0.90,
+                    value=0.70,
+                    step=0.05,
+                    key=f"fhr_sql_map_op_{niv_q}",
+                    help="Reduce la opacidad para ver el relieve/ciudades debajo o superponer varias unidades de análisis con nitidez.",
+                )
+                niv_def_vis = None
+                if len(nivs_en_m) > 1:
+                    idx_nv = nivs_en_m.index("cuenca_nss3_unica") if "cuenca_nss3_unica" in nivs_en_m else 0
+                    niv_def_vis = op_col2.selectbox(
+                        "Capa encendida al abrir (las demás quedan activables en el menú derecho del mapa):",
+                        options=nivs_en_m,
+                        index=idx_nv,
+                        format_func=lambda k: _NIVEL_CORO_META.get(k, (50, k, False))[1],
+                        key=f"fhr_sql_map_def_layer_{niv_q}",
+                        help="Evita que polígonos macro (`depto`, `nomah`, `subregion`) tapen el resto; puedes activar/desactivar cualquiera desde el control de capas del mapa.",
+                    )
+                else:
+                    op_col2.caption("🎛️ En la esquina superior derecha del mapa también puedes encender **`🪨 Geología Oficial SGC V2023 (WMS)`** y **`⚠️ Amenaza Mov. Masa 100K SGC`**.")
+
                 titulo_m = f"{niv_q}" + (f" · {cat_map_sel}" if cat_map_sel != "(Todas)" else "")
                 m_coro = _construir_mapa_coropletico_vista_sql(
                     geojson_dict=m_cache["geojson"],
                     campo_tematico=tema_sel,
                     titulo_capa=titulo_m,
                     fondo_inicial=fondo_map_sel,
+                    opacidad_relleno=float(op_map),
+                    nivel_visible_defecto=niv_def_vis,
+                    incluir_sgc_wms=True,
                 )
                 html_coro = m_coro.get_root().render()
                 slug_m = f"{niv_q}_{tema_sel}".replace(" ", "_").replace("(", "").replace(")", "")
@@ -2458,13 +2606,19 @@ def render_hidrorriesgo_y_matriz_maestra(
                     type="primary",
                     key=f"fhr_dl_coro_html_{slug_m}",
                     width="stretch",
-                    help="Descarga el mapa temático interactivo en HTML independiente para presentarlo o explorarlo sin conexión a Streamlit.",
+                    help="Descarga el mapa temático interactivo multi-capa en HTML independiente para explorarlo a pantalla completa.",
                 )
                 dm2.caption(
-                    "Usa **`[ ⛶ ]`** (arriba a la izquierda del mapa) para Pantalla Completa o pasa el cursor sobre "
-                    "cualquier cuenca para inspeccionar $I_{TMF}$, Melton, $D_{2D}$, TWI, SPI y % Bosque."
+                    "🎛️ Activa/desactiva cada unidad de análisis (`Cuencas NSS3`, `Municipios`, `Barrios`, `Subregiones`, `CAR`, `SGC Geología WMS`) "
+                    "en el panel derecho del mapa, y usa **`[ ⛶ ]`** (arriba izquierda) para Pantalla Completa."
                 )
-                st_folium(m_coro, width=None, height=640, returned_objects=[], key=f"fhr_folium_coro_{slug_m}_{fondo_map_sel}")
+                st_folium(
+                    m_coro,
+                    width=None,
+                    height=650,
+                    returned_objects=[],
+                    key=f"fhr_folium_coro_{slug_m}_{fondo_map_sel}_{niv_def_vis}_{int(op_map*100)}",
+                )
 
             # Descarga de GeoJSON Full-Resolution para QGIS
             vq1, vq2 = st.columns([1.3, 2.0], vertical_alignment="center")
@@ -2478,7 +2632,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                     with st.spinner("Exportando geometrías completas (sin simplificar) desde `public.vw_matriz_maestra_fractal_geom`..."):
                         gj_txt, n_poly, err_v = fmdb.exportar_geojson_vista_gis(
                             nivel_analisis=niv_q,
-                            limit=2500,
+                            limit=4500 if niv_q == "(Todos los niveles)" else 2500,
                             simplify_tol=0.0,
                             categoria=cat_map_sel,
                         )
