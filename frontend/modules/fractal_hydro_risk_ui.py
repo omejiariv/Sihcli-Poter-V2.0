@@ -62,7 +62,7 @@ URL_ANTIOQUIA_GEOJSON = (
 OPCION_POSTGIS_CUENCAS = "🌊 Cuencas Hidrográficas — Supabase PostGIS (public.cuencas · 1 Clic)"
 OPCION_POSTGIS_UNIDADES = "🏛️ Unidades Pre-Disueltas — Supabase PostGIS (public.territorio_unidades)"
 OPCION_TERRITORIO_MAESTRO = "🗺️ Territorio Maestro — Storage (AH, ZH, SZH, NSS1-3, CARs, Subregiones)"
-OPCION_BARRIOS_MEDELLIN = "🏙️ Barrios y Veredas de Medellín — Storage (1 Clic)"
+OPCION_BARRIOS_MEDELLIN = "🏙️ Barrios y Veredas de Medellín (Nombres Oficiales · 1 Clic)"
 OPCION_ANTIOQUIA = "🌄 Antioquia — Storage (Antioquia.geojson)"
 
 
@@ -357,6 +357,70 @@ def _enriquecer_claves_unicas_cuencas(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame
                 for n, k in zip(s_nom.tolist(), s_cod.tolist())
             ]
     return g_out if g_out is not None else gdf
+
+
+def _enriquecer_nombres_si_solo_id(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """
+    Si un GeoJSON cargado (p. ej. Storage o archivo externo) solo posee columnas técnicas
+    como `id`/`fid` sin nombres legibles, cruza sus centroides contra `public.territorio_unidades`
+    en Supabase PostGIS para asignar el nombre real (`Barrio / Vereda (Código)` y `padre`).
+    """
+    if gdf is None or gdf.empty:
+        return gdf
+    non_geom = [c for c in gdf.columns if c != "geometry"]
+    if any(c.lower() not in _TOKENS_TECNICOS for c in non_geom):
+        return gdf
+
+    try:
+        from sqlalchemy import text
+        from modules.db_manager import get_engine
+
+        z = gdf.copy()
+        if z.crs is None:
+            z = z.set_crs(epsg=4326)
+        elif z.crs.to_epsg() != 4326:
+            z = z.to_crs("+proj=longlat +datum=WGS84 +no_defs")
+
+        engine = get_engine()
+        etiquetas: List[str] = []
+        padres: List[str] = []
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '15s'"))
+            if not bool(conn.execute(text("SELECT to_regclass('public.territorio_unidades') IS NOT NULL")).scalar()):
+                return gdf
+            p = _detectar_prefijo_postgis_en_conn(conn)
+            g_tu = (
+                f"CASE WHEN {p}ST_SRID(geom_web) IN (0, 4326) "
+                f"THEN {p}ST_SetSRID(geom_web, 4326) "
+                f"ELSE {p}ST_Transform(geom_web, 4326) END"
+            )
+            q_hit = text(
+                f"SELECT nombre, codigo, padre FROM public.territorio_unidades "
+                f"WHERE nivel IN ('barrio_med', 'vereda_med', 'comuna_med', 'mpio') "
+                f"AND geom_web IS NOT NULL "
+                f"AND {p}ST_Intersects({g_tu}, {p}ST_SetSRID({p}ST_MakePoint(:lo, :la), 4326)) "
+                f"ORDER BY area_km2 ASC LIMIT 1"
+            )
+            for idx_i, (_, row) in enumerate(z.iterrows()):
+                pt = row.geometry.representative_point()
+                hit = conn.execute(q_hit, {"lo": float(pt.x), "la": float(pt.y)}).fetchone()
+                id_raw = str(row.get("id", idx_i))
+                if hit and hit[0]:
+                    nm = str(hit[0]).strip()
+                    cd = str(hit[1] or "").strip()
+                    etq = f"{nm} ({cd})" if (cd and cd not in nm) else nm
+                    etiquetas.append(etq)
+                    padres.append(str(hit[2] or "").strip())
+                else:
+                    etiquetas.append(f"Unidad #{id_raw}")
+                    padres.append("")
+
+        out = gdf.copy()
+        out["etiqueta_unidad"] = etiquetas
+        out["padre"] = padres
+        return out
+    except Exception:
+        return gdf
 
 
 def _ordenar_columnas_semanticas(cols: List[str]) -> Tuple[List[str], List[str]]:
@@ -1625,12 +1689,54 @@ def render_hidrorriesgo_y_matriz_maestra(
                     st.error(f"No se pudo descargar `TerritorioMaestro.geojson`: {exc}")
 
         elif f_sel == OPCION_BARRIOS_MEDELLIN:
-            catalogo_etiqueta_sql = "PoblacionBarriosVeredasMedellin.geojson"
-            with st.spinner("☁️ Cargando `PoblacionBarriosVeredasMedellin.geojson` desde Supabase Storage..."):
-                try:
-                    gdf_lote = _cargar_gdf_desde_fuente(URL_BARRIOS_VEREDAS_MEDELLIN)
-                except Exception as exc:
-                    st.error(f"No se pudo descargar `PoblacionBarriosVeredasMedellin.geojson`: {exc}")
+            catalogo_etiqueta_sql = "public.territorio_unidades (Medellín)"
+            bm1, bm2 = st.columns([1.2, 1.4])
+            sub_med = bm1.selectbox(
+                "Escala urbana / rural de Medellín:",
+                options=["barrio_med", "vereda_med", "comuna_med", "barrio_y_vereda_med"],
+                format_func=lambda k: {
+                    "barrio_med": "🏙️ Barrios Urbanos de Medellín (barrio_med · con nombre)",
+                    "vereda_med": "🌿 Veredas de Medellín (vereda_med · con nombre)",
+                    "comuna_med": "🏛️ Comunas y Corregimientos (comuna_med · con nombre)",
+                    "barrio_y_vereda_med": "🗺️ Todos: Barrios + Veredas de Medellín (con nombre)",
+                }.get(k, k),
+                key="fhr_bmed_subnivel",
+                help="Usa los nombres oficiales de `public.territorio_unidades` (`Nombre (Código)`) en lugar de `id` numéricos.",
+            )
+            padres_bm = _listar_padres_por_nivel_postgis("barrio_med" if sub_med == "barrio_y_vereda_med" else sub_med)
+            pad_bm = bm2.selectbox(
+                "Filtrar por Comuna / Corregimiento (opcional):",
+                options=["(Todos)"] + padres_bm,
+                key=f"fhr_bmed_pad_{sub_med}",
+                help="Acota el lote a una comuna o corregimiento específico de Medellín.",
+            )
+            with st.spinner("Cargando Barrios / Veredas de Medellín con nombres oficiales desde PostGIS..."):
+                if sub_med == "barrio_y_vereda_med":
+                    g_b, e_b = _cargar_territorio_unidades_postgis("barrio_med", pad_bm)
+                    g_v, e_v = _cargar_territorio_unidades_postgis("vereda_med", pad_bm)
+                    partes_mv = [g for g in (g_b, g_v) if g is not None and not g.empty]
+                    if partes_mv:
+                        gdf_lote = gpd.GeoDataFrame(pd.concat(partes_mv, ignore_index=True), crs="EPSG:4326")
+                        es_pre_disuelto = True
+                        nivel_etiqueta_sql = "barrio_med"
+                    else:
+                        gdf_lote = None
+                else:
+                    gdf_lote, err_bm = _cargar_territorio_unidades_postgis(sub_med, pad_bm)
+                    if not err_bm and gdf_lote is not None and not gdf_lote.empty:
+                        es_pre_disuelto = True
+                        nivel_etiqueta_sql = sub_med
+
+            # Respaldo automático a Storage + enriquecimiento espacial de nombres si PostGIS no devolvió filas
+            if gdf_lote is None or gdf_lote.empty:
+                catalogo_etiqueta_sql = "PoblacionBarriosVeredasMedellin.geojson"
+                with st.spinner("☁️ Respaldo: cargando `PoblacionBarriosVeredasMedellin.geojson` y resolviendo nombres..."):
+                    try:
+                        gdf_tmp = _cargar_gdf_desde_fuente(URL_BARRIOS_VEREDAS_MEDELLIN)
+                        gdf_lote = _enriquecer_nombres_si_solo_id(gdf_tmp)
+                        nivel_etiqueta_sql = "barrio_med"
+                    except Exception as exc:
+                        st.error(f"No se pudo cargar Barrios y Veredas de Medellín: {exc}")
 
         elif f_sel == OPCION_ANTIOQUIA:
             catalogo_etiqueta_sql = "Antioquia.geojson"
@@ -1683,6 +1789,7 @@ def render_hidrorriesgo_y_matriz_maestra(
         # --- CONFIGURACIÓN Y EJECUCIÓN INCREMENTAL HACIA SUPABASE ---
         if gdf_lote is not None and not gdf_lote.empty:
             if not es_pre_disuelto:
+                gdf_lote = _enriquecer_nombres_si_solo_id(gdf_lote)
                 gdf_lote = _enriquecer_claves_unicas_cuencas(gdf_lote)
             cols_raw = [c for c in gdf_lote.columns if c != "geometry"]
             cols_ordenadas, cols_hidro_det = _ordenar_columnas_semanticas(cols_raw)
@@ -2096,7 +2203,7 @@ def render_hidrorriesgo_y_matriz_maestra(
             )
 
             # --- DEPURACIÓN OPCIONAL DE NIVELES REDUNDANTES (SIN CÓDIGO IDEAM) ---
-            redundantes_sug = [n for n in ("nom_nss3", "nom_nss2", "nom_nss1") if n in nivs_list_sql]
+            redundantes_sug = [n for n in ("id", "nom_nss3", "nom_nss2", "nom_nss1") if n in nivs_list_sql]
             with st.expander("🧹 Gestionar / Depurar niveles redundantes en `public.matriz_maestra_fractal` (opcional)"):
                 st.caption(
                     "Los niveles `nom_nss3`, `nom_nss2` y `nom_nss1` corresponden a corridas previas sin código IDEAM "

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import html
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -170,6 +171,99 @@ def _centroide_poligono_seguro(gdf_aleph: Any) -> Tuple[float, float]:
 
 def _b64_png(png_bytes: bytes) -> str:
     return base64.b64encode(png_bytes).decode("ascii")
+
+
+def _calcular_zoom_mercator_fit(
+    lats: pd.Series,
+    lons: pd.Series,
+    width_px: int = 560,
+    height_px: int = 440,
+    padding: float = 1.32,
+) -> Tuple[float, float, float]:
+    """Calcula `(center_lat, center_lon, zoom)` exactos en Web Mercator para encuadrar 100% de puntos sin recortes."""
+    lat_min, lat_max = float(lats.min()), float(lats.max())
+    lon_min, lon_max = float(lons.min()), float(lons.max())
+    c_lat = 0.5 * (lat_min + lat_max)
+    c_lon = 0.5 * (lon_min + lon_max)
+
+    lat_span = max(0.004, (lat_max - lat_min) * padding)
+    lon_span = max(0.004, (lon_max - lon_min) * padding)
+    cos_lat = max(0.2, math.cos(math.radians(c_lat)))
+
+    # Fórmula estándar MapLibre/Mapbox (tile 512 px en Scattermap / 256 px efectivo en Plotly)
+    z_lon = math.log2(max(1.0, (360.0 * float(width_px)) / (256.0 * lon_span)))
+    z_lat = math.log2(max(1.0, (360.0 * cos_lat * float(height_px)) / (256.0 * lat_span)))
+    z = min(z_lon, z_lat) - 0.35
+    return c_lat, c_lon, round(float(max(4.5, min(14.0, z))), 2)
+
+
+def _extraer_titulos_seleccion_plotly(
+    ev_obj: Any,
+    trace_titulos: List[List[str]],
+    df_sc: pd.DataFrame,
+) -> List[str]:
+    """
+    Extrae de forma 100% robusta los títulos seleccionados en `st.plotly_chart(..., on_select='rerun')`
+    combinando `customdata`, `(curve_number, point_index/point_number)` y emparejamiento `(x, y)`.
+    """
+    if ev_obj is None:
+        return []
+    try:
+        sel = ev_obj.get("selection") if isinstance(ev_obj, dict) else getattr(ev_obj, "selection", None)
+        if not sel:
+            return []
+        pts = sel.get("points", []) if isinstance(sel, dict) else getattr(sel, "points", [])
+    except Exception:
+        return []
+
+    out: List[str] = []
+    seen = set()
+    for pt in pts or []:
+        if not isinstance(pt, dict):
+            try:
+                pt = dict(pt)
+            except Exception:
+                continue
+        hit: Optional[str] = None
+        cd = pt.get("customdata")
+        if isinstance(cd, (list, tuple)) and cd:
+            hit = str(cd[0])
+        elif isinstance(cd, str) and cd.strip():
+            hit = cd.strip()
+
+        if not hit:
+            cnum = pt.get("curve_number")
+            if cnum is None:
+                cnum = pt.get("curveNumber")
+            pidx = pt.get("point_index")
+            if pidx is None:
+                pidx = pt.get("point_number")
+            if pidx is None:
+                pidx = pt.get("pointIndex")
+            if pidx is None:
+                pidx = pt.get("pointNumber")
+            if cnum is not None and pidx is not None:
+                try:
+                    ci, pi = int(cnum), int(pidx)
+                    if 0 <= ci < len(trace_titulos) and 0 <= pi < len(trace_titulos[ci]):
+                        hit = trace_titulos[ci][pi]
+                except Exception:
+                    pass
+
+        if not hit and ("x" in pt and "y" in pt) and not df_sc.empty:
+            try:
+                px_v, py_v = float(pt["x"]), float(pt["y"])
+                dist = (df_sc["Melton"].astype(float) - px_v).abs() * 100.0 + (df_sc["I_TMF"].astype(float) - py_v).abs()
+                idx_min = dist.idxmin()
+                if float(dist.loc[idx_min]) < 0.8:
+                    hit = str(df_sc.loc[idx_min, "Titulo"])
+            except Exception:
+                pass
+
+        if hit and hit not in seen:
+            seen.add(hit)
+            out.append(hit)
+    return out
 
 
 def _render_galeria_tarjetas(
@@ -726,11 +820,11 @@ def render_biblioteca_alejandria(
         if df_rie_all.empty:
             st.info("Aún no hay registros en la Sala `900 · RIE`. Archiva el Mapa 4 desde el Panel 2×2 o carga cuencas en la Matriz Maestra.")
         else:
-            fr1, fr2, fr3, fr4 = st.columns([1.15, 1.35, 0.90, 0.90], vertical_alignment="bottom")
+            fr1, fr2, fr3, fr4, fr5 = st.columns([1.1, 1.3, 0.85, 0.90, 0.85], vertical_alignment="bottom")
             nivs_r = ["(Todas las escalas)"] + sorted(df_rie_all["Nivel_Unidad"].dropna().astype(str).replace("", pd.NA).dropna().unique().tolist())
             idx_def_nr = nivs_r.index("cuenca_nss3_unica") if "cuenca_nss3_unica" in nivs_r else 0
             niv_r_sel = fr1.selectbox(
-                "Filtrar por escala / nivel de unidad:",
+                "Escala / nivel de unidad:",
                 options=nivs_r,
                 index=idx_def_nr,
                 key="flib_rie_niv_sel",
@@ -752,7 +846,7 @@ def render_biblioteca_alejandria(
                 help="Selecciona el tipo de amenaza natural a inspeccionar dentro de la Sala 900.",
             )
             acotar_mel = fr3.checkbox(
-                "Enfocar Melton ≤ 0.65",
+                "Melton ≤ 0.65",
                 value=True,
                 key="flib_rie_cap_mel",
                 help="Evita que polígonos diminutos de ladera (Melton > 0.7) compriman la dispersión de las cuencas hidrográficas.",
@@ -763,6 +857,12 @@ def render_biblioteca_alejandria(
                 index=0,
                 key="flib_rie_map_base",
                 help="Cambia el mapa base del visor sincronizado de la Sala 900.",
+            )
+            mapa_ancho_full = fr5.checkbox(
+                "🗺️ Mapa ancho",
+                value=False,
+                key="flib_rie_map_wide",
+                help="Coloca el mapa a ancho completo debajo del diagrama para máxima comodidad de desplazamiento y zoom.",
             )
 
             if niv_r_sel in ("barrio_med", "comuna_med"):
@@ -780,16 +880,16 @@ def render_biblioteca_alejandria(
             r4.metric("⚡ Redes Integradas", f"{int((df_rie['Subtipo'] == 'red_integrada_riesgo').sum()):,}", "900.INT", help="Mapas integrados de escorrentía real archivados desde el Panel 2×2.")
 
             df_rv = df_rie if sub_r_sel == "(Todas)" else df_rie[df_rie["Subtipo"] == sub_r_sel]
-            df_sc = df_rv.dropna(subset=["Melton", "I_TMF"]).copy()
+            df_rv_ord = df_rv.sort_values("I_TMF", ascending=False, na_position="last").reset_index(drop=True)
+            df_sc = df_rv_ord.dropna(subset=["Melton", "I_TMF"]).copy()
 
-            # Selector manual rápido (funciona en conjunto con la selección interactiva por clic/lazo en el diagrama)
-            titulos_disp_r = sorted(df_rv["Titulo"].dropna().astype(str).unique().tolist())
+            titulos_disp_r = sorted(df_rv_ord["Titulo"].dropna().astype(str).unique().tolist())
             sel_manual_r = st.multiselect(
-                "🎯 Resaltar unidad(es) en el diagrama y el mapa (también puedes hacer clic, recuadro o lazo directo sobre el diagrama):",
+                "🎯 Resaltar unidad(es) en amarillo en el diagrama y el mapa (también puedes hacer clic / lazo en el diagrama o clic en filas de la tabla):",
                 options=titulos_disp_r,
                 default=[],
                 key=f"flib_rie_sel_man_{niv_r_sel}_{sub_r_sel}",
-                help="Selecciona barrios o cuencas por nombre o haz clic/lazo sobre los puntos del diagrama para iluminarlos al instante en el mapa.",
+                help="Combina libremente selección por nombre, clic/lazo sobre el diagrama Melton vs. I_TMF o selección de filas en la tabla inferior.",
             )
 
             col_map_r = {
@@ -805,34 +905,62 @@ def render_biblioteca_alejandria(
                 "red_integrada_riesgo": "⚡ Red Integrada (900.INT)",
             }
 
+            ev_key_diag = f"flib_rie_scatter_v7_{niv_r_sel}_{sub_r_sel}"
+            ev_key_tbl = f"flib_rie_tbl_v7_{niv_r_sel}_{sub_r_sel}"
+
+            # Leer selección previa de la tabla (filas marcadas por el usuario)
+            sel_desde_tabla: List[str] = []
+            try:
+                st_tbl = st.session_state.get(ev_key_tbl)
+                rows_idx = (st_tbl.get("selection") or {}).get("rows", []) if isinstance(st_tbl, dict) else getattr(getattr(st_tbl, "selection", None), "rows", [])
+                for ri in rows_idx or []:
+                    if 0 <= int(ri) < len(df_rv_ord):
+                        sel_desde_tabla.append(str(df_rv_ord.iloc[int(ri)]["Titulo"]))
+            except Exception:
+                pass
+
+            sel_externa = set(sel_manual_r) | set(sel_desde_tabla)
+
             if not df_sc.empty:
-                col_diag, col_mapa = st.columns([1.08, 1.02])
+                # Construir listas deterministas por traza (NUNCA alterar el número de trazas del scatter
+                # para que Streamlit conserve intacta la selección interactiva al hacer clic/lazo)
+                grupos_sc = [(str(st_k), grp.reset_index(drop=True)) for st_k, grp in df_sc.groupby("Subtipo", sort=True)]
+                trace_titulos: List[List[str]] = [grp["Titulo"].astype(str).tolist() for _, grp in grupos_sc]
 
-                # Leer selección previa del diagrama desde session_state para iluminar en ambos lados
-                sel_titulos: set = set(sel_manual_r)
-                ev_key_diag = f"flib_rie_scatter_{niv_r_sel}_{sub_r_sel}"
-                ev_prev = st.session_state.get(ev_key_diag)
-                try:
-                    pts_ev = (ev_prev.get("selection") or {}).get("points", []) if isinstance(ev_prev, dict) else getattr(getattr(ev_prev, "selection", None), "points", [])
-                    for pt in pts_ev or []:
-                        cd = pt.get("customdata") if isinstance(pt, dict) else None
-                        if isinstance(cd, (list, tuple)) and cd:
-                            sel_titulos.add(str(cd[0]))
-                        elif isinstance(cd, str) and cd:
-                            sel_titulos.add(cd)
-                except Exception:
-                    pass
+                # Recuperar selección activa previa del diagrama para mantener sincronía
+                sel_desde_diag = _extraer_titulos_seleccion_plotly(st.session_state.get(ev_key_diag), trace_titulos, df_sc)
+                sel_titulos: set = sel_externa | set(sel_desde_diag)
 
-                # --- PANEL IZQUIERDO: DIAGRAMA INTERACTIVO MELTON vs. I_TMF ---
-                with col_diag:
+                if mapa_ancho_full:
+                    cont_diag = st.container()
+                    cont_mapa = st.container()
+                else:
+                    cont_diag, cont_mapa = st.columns([1.05, 1.05])
+
+                # --- PANEL 1: DIAGRAMA INTERACTIVO MELTON vs. I_TMF ---
+                with cont_diag:
                     fig_r = go.Figure()
-                    for st_k, grp in df_sc.groupby("Subtipo"):
+                    for st_k, grp in grupos_sc:
+                        tits_g = grp["Titulo"].astype(str).tolist()
+                        base_c = col_map_r.get(st_k, "#dc2626")
+                        # Si hay selección manual/tabla, destacar visualmente sin cambiar número de trazas
+                        if sel_externa:
+                            sizes_g = [15 if t in sel_titulos else 8 for t in tits_g]
+                            cols_g = ["#facc15" if t in sel_titulos else base_c for t in tits_g]
+                            lw_g = [2.2 if t in sel_titulos else 0.6 for t in tits_g]
+                            lc_g = ["#0f172a" if t in sel_titulos else "#0f172a" for t in tits_g]
+                        else:
+                            sizes_g = 9
+                            cols_g = base_c
+                            lw_g = 0.7
+                            lc_g = "#0f172a"
+
                         fig_r.add_trace(go.Scatter(
                             x=grp["Melton"],
                             y=grp["I_TMF"],
                             mode="markers",
-                            name=lbl_map_r.get(str(st_k), str(st_k)),
-                            customdata=grp["Titulo"].astype(str).tolist(),
+                            name=lbl_map_r.get(st_k, st_k),
+                            customdata=[[t] for t in tits_g],
                             text=[
                                 f"<b>{t}</b><br>{s}<br>Amenaza: {ma or st_k}<br>Área={a} km² · Melton={m:.3f} · I_TMF={i:.1f} · TWI={tw}%"
                                 for t, s, ma, a, m, i, tw in zip(
@@ -841,32 +969,21 @@ def render_biblioteca_alejandria(
                                 )
                             ],
                             hoverinfo="text",
-                            marker=dict(size=9, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.82, line=dict(width=0.7, color="#0f172a")),
-                            selected=dict(marker=dict(size=14, opacity=1.0, color="#facc15")),
-                            unselected=dict(marker=dict(opacity=0.35)),
+                            marker=dict(size=sizes_g, color=cols_g, opacity=0.84, line=dict(width=lw_g, color=lc_g)),
+                            selected=dict(marker=dict(size=15, opacity=1.0, color="#facc15")),
+                            unselected=dict(marker=dict(opacity=0.28)),
                         ))
-                    if sel_titulos:
-                        df_hi_d = df_sc[df_sc["Titulo"].astype(str).isin(sel_titulos)]
-                        if not df_hi_d.empty:
-                            fig_r.add_trace(go.Scatter(
-                                x=df_hi_d["Melton"],
-                                y=df_hi_d["I_TMF"],
-                                mode="markers",
-                                name="⭐ Seleccionados",
-                                showlegend=True,
-                                hoverinfo="skip",
-                                marker=dict(size=16, color="rgba(250,204,21,0.35)", line=dict(width=2.8, color="#facc15")),
-                            ))
 
                     fig_r.add_vline(x=0.30, line_dash="dash", line_color="#dc2626", annotation_text="Melton = 0.30")
                     fig_r.add_hline(y=55.0, line_dash="dot", line_color="#ea580c", annotation_text="I_TMF = 55")
                     xaxis_cfg = dict(title="Número de Melton (M)", range=[0.0, 0.65]) if acotar_mel else dict(title="Número de Melton (M)")
                     fig_r.update_layout(
-                        title=f"Diagrama de Riesgos ({niv_r_sel}): clic o lazo para iluminar en el mapa",
+                        title=f"Diagrama de Riesgos ({niv_r_sel}): haz clic o arrastra recuadro/lazo",
                         xaxis=xaxis_cfg,
                         yaxis_title="Índice de Torrencialidad I_TMF (0–100)",
+                        clickmode="event+select",
                         dragmode="select",
-                        height=430,
+                        height=450,
                         legend=dict(orientation="h", yanchor="bottom", y=-0.26, xanchor="center", x=0.5),
                         margin=dict(l=14, r=14, t=42, b=52),
                     )
@@ -877,27 +994,20 @@ def render_biblioteca_alejandria(
                             on_select="rerun",
                             selection_mode=("points", "box", "lasso"),
                             key=ev_key_diag,
+                            config={"displayModeBar": True, "displaylogo": False},
                         )
                     except TypeError:
                         ev_diag = None
                         st.plotly_chart(fig_r, width="stretch", key=ev_key_diag)
 
-                    # Re-capturar selección inmediata devuelta por este render
-                    try:
-                        pts_now = (ev_diag.get("selection") or {}).get("points", []) if isinstance(ev_diag, dict) else getattr(getattr(ev_diag, "selection", None), "points", [])
-                        if pts_now:
-                            for pt in pts_now:
-                                cd = pt.get("customdata") if isinstance(pt, dict) else None
-                                if isinstance(cd, (list, tuple)) and cd:
-                                    sel_titulos.add(str(cd[0]))
-                                elif isinstance(cd, str) and cd:
-                                    sel_titulos.add(cd)
-                    except Exception:
-                        pass
+                    # Capturar de inmediato los puntos recién clicados en este mismo ciclo
+                    sel_now = _extraer_titulos_seleccion_plotly(ev_diag, trace_titulos, df_sc)
+                    if sel_now:
+                        sel_titulos = sel_externa | set(sel_now)
 
-                # --- PANEL DERECHO: MAPA GEOGRÁFICO SINCRONIZADO ---
-                with col_mapa:
-                    df_geo_r = df_rv.dropna(subset=["Lat", "Lon"]).copy()
+                # --- PANEL 2: MAPA GEOGRÁFICO SINCRONIZADO (PAN + SCROLL ZOOM + ZERO CROPPING) ---
+                with cont_mapa:
+                    df_geo_r = df_rv_ord.dropna(subset=["Lat", "Lon"]).copy()
                     df_geo_r = df_geo_r[(df_geo_r["Lat"].abs() > 0.01) & (df_geo_r["Lon"].abs() > 0.01)]
                     if df_geo_r.empty:
                         st.info("Los registros filtrados aún no tienen coordenadas `(Lat, Lon)` para mapear.")
@@ -907,43 +1017,46 @@ def render_biblioteca_alejandria(
                         layout_key = "map" if use_smap else "mapbox"
 
                         fig_m = go.Figure()
-                        for st_k, grp in df_geo_r.groupby("Subtipo"):
+                        for st_k, grp in df_geo_r.groupby("Subtipo", sort=True):
                             fig_m.add_trace(TraceCls(
                                 lat=grp["Lat"],
                                 lon=grp["Lon"],
                                 mode="markers",
                                 name=lbl_map_r.get(str(st_k), str(st_k)),
-                                customdata=grp["Titulo"].astype(str).tolist(),
                                 text=[
                                     f"<b>{t}</b><br>{lbl_map_r.get(str(st_k), str(st_k))}<br>I_TMF={i} · Melton={m} · TWI={tw}% · SPI={sp}%"
                                     for t, i, m, tw, sp in zip(grp["Titulo"], grp["I_TMF"], grp["Melton"], grp["TWI_pct"], grp["SPI_pct"])
                                 ],
                                 hoverinfo="text",
-                                marker=dict(size=9, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.80 if not sel_titulos else 0.42),
+                                marker=dict(size=8, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.82 if not sel_titulos else 0.34),
                             ))
 
-                        # Capa iluminada para los puntos seleccionados en el diagrama o selector
+                        # Capa iluminada de altísimo contraste (borde oscuro + relleno amarillo luminoso + centro claro)
                         df_hi_m = df_geo_r[df_geo_r["Titulo"].astype(str).isin(sel_titulos)].drop_duplicates(subset=["Titulo"]) if sel_titulos else pd.DataFrame()
+                        map_w_est = 1050 if mapa_ancho_full else 520
+                        map_h_px = 520 if mapa_ancho_full else 450
+
                         if not df_hi_m.empty:
-                            # Halo luminoso exterior
+                            # Aro exterior oscuro de contraste (para que el amarillo destaque sobre OSM claro y Satelital)
                             fig_m.add_trace(TraceCls(
                                 lat=df_hi_m["Lat"],
                                 lon=df_hi_m["Lon"],
                                 mode="markers",
-                                name="✨ Iluminados (Selección)",
+                                name="⭐ Iluminados (Selección)",
                                 hoverinfo="skip",
-                                marker=dict(size=24, color="#facc15", opacity=0.45),
+                                marker=dict(size=24, color="#0f172a", opacity=0.90),
                             ))
-                            # Punto iluminado central + etiqueta
+                            # Disco amarillo luminoso + etiqueta legible
+                            txt_col = "#ffffff" if mapa_base_r.startswith("🛰️") else "#0f172a"
                             fig_m.add_trace(TraceCls(
                                 lat=df_hi_m["Lat"],
                                 lon=df_hi_m["Lon"],
-                                mode="markers+text",
+                                mode="markers+text" if len(df_hi_m) <= 25 else "markers",
                                 name="📍 Foco Activo",
                                 showlegend=False,
-                                text=df_hi_m["Titulo"].astype(str).str.slice(0, 28).tolist(),
+                                text=df_hi_m["Titulo"].astype(str).str.slice(0, 30).tolist(),
                                 textposition="top center",
-                                customdata=df_hi_m["Titulo"].astype(str).tolist(),
+                                textfont=dict(size=12, color=txt_col),
                                 hovertext=[
                                     f"⭐ <b>{t}</b><br>Amenazas: {ma or st}<br>I_TMF={i} · Melton={m} · TWI={tw}% · Área={a} km²"
                                     for t, ma, st, i, m, tw, a in zip(
@@ -953,17 +1066,17 @@ def render_biblioteca_alejandria(
                                     )
                                 ],
                                 hoverinfo="text",
-                                marker=dict(size=13, color="#facc15", opacity=1.0),
+                                marker=dict(size=17, color="#facc15", opacity=1.0),
                             ))
-                            c_lat = float(df_hi_m["Lat"].mean())
-                            c_lon = float(df_hi_m["Lon"].mean())
-                            span = max(float(df_hi_m["Lat"].max() - df_hi_m["Lat"].min()), float(df_hi_m["Lon"].max() - df_hi_m["Lon"].min()))
-                            z_lvl = 12.6 if span < 0.02 else (11.2 if span < 0.08 else (9.6 if span < 0.35 else 7.8))
+                            c_lat, c_lon, z_lvl = _calcular_zoom_mercator_fit(
+                                df_hi_m["Lat"], df_hi_m["Lon"], width_px=map_w_est, height_px=map_h_px, padding=1.8
+                            )
+                            if len(df_hi_m) == 1:
+                                z_lvl = 13.0 if niv_r_sel in ("barrio_med", "comuna_med") else 11.2
                         else:
-                            c_lat = float(df_geo_r["Lat"].mean())
-                            c_lon = float(df_geo_r["Lon"].mean())
-                            span = max(float(df_geo_r["Lat"].max() - df_geo_r["Lat"].min()), float(df_geo_r["Lon"].max() - df_geo_r["Lon"].min()))
-                            z_lvl = 11.2 if span < 0.12 else (9.4 if span < 0.45 else 7.3)
+                            c_lat, c_lon, z_lvl = _calcular_zoom_mercator_fit(
+                                df_geo_r["Lat"], df_geo_r["Lon"], width_px=map_w_est, height_px=map_h_px, padding=1.35
+                            )
 
                         if mapa_base_r.startswith("🛰️"):
                             map_cfg = dict(
@@ -985,32 +1098,50 @@ def render_biblioteca_alejandria(
                             )
 
                         tit_m = (
-                            f"Mapa Sincronizado — ⭐ {len(df_hi_m)} unidad(es) iluminada(s)"
+                            f"Mapa Sincronizado — ⭐ {len(df_hi_m)} unidad(es) iluminada(s) en amarillo"
                             if not df_hi_m.empty
-                            else f"Mapa Sincronizado — {len(df_geo_r):,} registros georreferenciados"
+                            else f"Mapa Sincronizado ({len(df_geo_r):,} pts · arrastra para mover · rueda para zoom)"
                         )
                         fig_m.update_layout(
                             title=tit_m,
-                            height=430,
-                            legend=dict(orientation="h", yanchor="bottom", y=-0.12, xanchor="center", x=0.5),
+                            dragmode="pan",
+                            height=map_h_px,
+                            legend=dict(orientation="h", yanchor="bottom", y=-0.13, xanchor="center", x=0.5),
                             margin=dict(l=6, r=6, t=42, b=10),
                             **{layout_key: map_cfg},
                         )
-                        st.plotly_chart(fig_m, width="stretch", key=f"flib_rie_map_{niv_r_sel}_{sub_r_sel}_{len(sel_titulos)}")
+                        st.plotly_chart(
+                            fig_m,
+                            width="stretch",
+                            key=f"flib_rie_map_v7_{niv_r_sel}_{sub_r_sel}_{len(sel_titulos)}_{hash(tuple(sorted(sel_titulos))) & 0xFFFF}",
+                            config={"scrollZoom": True, "displayModeBar": True, "displaylogo": False},
+                        )
 
                 if sel_titulos:
-                    df_sel_show = df_rv[df_rv["Titulo"].astype(str).isin(sel_titulos)]
+                    df_sel_show = df_rv_ord[df_rv_ord["Titulo"].astype(str).isin(sel_titulos)]
                     cols_s9 = [c for c in ("Titulo", "Subtipo", "Multi_Amenaza", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "Lat", "Lon", "Notas") if c in df_sel_show.columns]
-                    st.success(f"⭐ **{len(df_sel_show)} registro(s) iluminados** en el mapa y el diagrama:")
+                    st.success(f"⭐ **{len(df_sel_show)} registro(s) iluminados** en amarillo en el mapa y el diagrama:")
                     st.dataframe(df_sel_show[cols_s9], width="stretch", hide_index=True, height=min(240, 48 + 35 * len(df_sel_show)))
 
-            cols_r = [c for c in ("Signatura", "Subtipo", "Multi_Amenaza", "Titulo", "Nivel_Unidad", "SZH", "Cod_NSS3", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "D2D", "Notas") if c in df_rv.columns]
-            st.dataframe(df_rv.sort_values("I_TMF", ascending=False, na_position="last")[cols_r], width="stretch", hide_index=True, height=360)
+            st.caption("💡 También puedes marcar una o varias filas en la tabla de abajo para iluminarlas al instante en amarillo sobre el mapa.")
+            cols_r = [c for c in ("Signatura", "Subtipo", "Multi_Amenaza", "Titulo", "Nivel_Unidad", "SZH", "Cod_NSS3", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "D2D", "Notas") if c in df_rv_ord.columns]
+            try:
+                st.dataframe(
+                    df_rv_ord[cols_r],
+                    width="stretch",
+                    hide_index=True,
+                    height=360,
+                    on_select="rerun",
+                    selection_mode="multi-row",
+                    key=ev_key_tbl,
+                )
+            except TypeError:
+                st.dataframe(df_rv_ord[cols_r], width="stretch", hide_index=True, height=360)
 
             dr1, dr2 = st.columns(2)
             dr1.download_button(
                 "🖨️ Dossier de Riesgos Naturales — Sala 900 (HTML → PDF)",
-                data=flib.construir_cuaderno_expediente_html(df_rv.sort_values("I_TMF", ascending=False, na_position="last"), f"Sala 900 · RIE ({niv_r_sel})").encode("utf-8"),
+                data=flib.construir_cuaderno_expediente_html(df_rv_ord, f"Sala 900 · RIE ({niv_r_sel})").encode("utf-8"),
                 file_name="Biblioteca_Sala900_Riesgos.html",
                 mime="text/html",
                 type="primary",
@@ -1020,7 +1151,7 @@ def render_biblioteca_alejandria(
             )
             dr2.download_button(
                 "📊 Exportar Sala 900 a Excel (.xlsx)",
-                data=flib.exportar_catalogo_biblioteca_excel_bytes(df_rv, "Sala900_Riesgos"),
+                data=flib.exportar_catalogo_biblioteca_excel_bytes(df_rv_ord, "Sala900_Riesgos"),
                 file_name="Biblioteca_Sala900_Riesgos.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="flib_rie_dl_xl",
