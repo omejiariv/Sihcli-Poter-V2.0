@@ -485,11 +485,18 @@ def analizar_humedales_y_acuiferos(
     u_hand = max(0.5, float(umbral_hand_humedal_m))
     u_pend = max(1.5, float(umbral_pend_humedal_pct))
 
+    # Control topográfico sobre cuerpos de agua/humedales de Cob2026: impide que ruido
+    # de clasificación o bordes de mosaico pinten laderas empinadas de montaña como humedal.
+    mask_agua_cob_valida = (
+        mask_agua_cob
+        & (hand_m <= max(12.0, u_hand * 4.0))
+        & (slope_pct <= max(18.0, u_pend * 2.5))
+    )
     mask_hum_alta = (
         vm
         & (
             ((hand_m <= u_hand) & (twi >= thr_twi_alta) & (slope_pct <= u_pend))
-            | mask_agua_cob
+            | mask_agua_cob_valida
         )
     )
     mask_hum_alta = morphology.remove_small_objects(mask_hum_alta, min_size=4, connectivity=2)
@@ -540,36 +547,57 @@ def analizar_humedales_y_acuiferos(
     # Humedad topográfica TWI
     s_twi = _normalizar_percentil_0_100(twi, vm, p_lo=5.0, p_hi=95.0)
 
-    # Ensamble ponderado AHP (con o sin Cob2026)
+    # Modelo Hidrogeológico Dual:
+    #   A) Recarga en Acuíferos de Roca Fracturada de Montaña (lineamientos + 1/Dd + pendiente + TWI + Cob2026)
+    #   B) Acuíferos Porosos Aluviales y Terrazas (`Qal` / `Qt` en fondos de valle: HAND bajo + pendiente suave + TWI)
+    s_hand_aluv = np.where(vm, np.clip(100.0 * np.exp(-np.nan_to_num(hand_m, nan=60.0) / 18.0), 0.0, 100.0), np.nan)
+    s_pend_aluv = np.where(vm, np.clip(100.0 * np.exp(-np.nan_to_num(slope_pct, nan=25.0) / 12.0), 0.0, 100.0), np.nan)
+
     if tiene_cov:
-        gwp = (
+        gwp_fract = (
             0.30 * s_lineamientos_comp
             + 0.25 * s_dd_inv
             + 0.20 * s_pend_inv
             + 0.10 * s_twi
             + 0.15 * s_cov_0_100
         )
+        gwp_aluvial = (
+            0.45 * s_hand_aluv
+            + 0.30 * s_pend_aluv
+            + 0.15 * s_twi
+            + 0.10 * s_cov_0_100
+        )
         pesos_ahp = {
-            "Lineamientos e Intersecciones": 30,
+            "Lineamientos e Intersecciones (Fract.)": 30,
             "Inverso Densidad Drenaje (1/Dd)": 25,
             "Pendiente Inversa (Infiltración)": 20,
             "Suelo Esponja / Cobertura Cob2026": 15,
             "Convergencia de Humedad (TWI)": 10,
+            "Acuífero Poroso Aluvial (HAND+Pend)": 100,
         }
     else:
-        gwp = (
+        gwp_fract = (
             0.35 * s_lineamientos_comp
             + 0.30 * s_dd_inv
             + 0.23 * s_pend_inv
             + 0.12 * s_twi
         )
+        gwp_aluvial = (
+            0.50 * s_hand_aluv
+            + 0.35 * s_pend_aluv
+            + 0.15 * s_twi
+        )
         pesos_ahp = {
-            "Lineamientos e Intersecciones": 35,
+            "Lineamientos e Intersecciones (Fract.)": 35,
             "Inverso Densidad Drenaje (1/Dd)": 30,
             "Pendiente Inversa (Infiltración)": 23,
             "Convergencia de Humedad (TWI)": 12,
+            "Acuífero Poroso Aluvial (HAND+Pend)": 100,
         }
 
+    # Integración Dual: en terrazas/aluviones planos (HAND bajo) domina el potencial poroso aluvial;
+    # en laderas/divisorias fracturadas domina el potencial estructural de recarga profunda.
+    gwp = np.maximum(gwp_fract, 0.95 * gwp_aluvial)
     gwp = np.where(vm, np.clip(gwp, 0.0, 100.0), np.nan)
     gwp_vals = gwp[vm & np.isfinite(gwp)]
     gwp_medio = round(float(np.nanmean(gwp_vals)), 1) if gwp_vals.size else 0.0
@@ -637,8 +665,9 @@ def analizar_humedales_y_acuiferos(
         target_max_dim=max(560, min(920, int(max_dim) + 140)),
     )
 
-    # Desglose de medias de los factores GWP para gráfico de barras
+    # Desglose de medias de los factores GWP Dual (Fracturado + Poroso Aluvial)
     factores_medios = {
+        "Potencial Poroso Aluvial (HAND+Pend)": round(float(np.nanmean(gwp_aluvial[vm])), 1),
         "Lineamientos e Intersecciones": round(float(np.nanmean(s_lineamientos_comp[vm])), 1),
         "Inverso Drenaje (1/Dd)": round(float(np.nanmean(s_dd_inv[vm])), 1),
         "Pendiente Inversa (Infiltración)": round(float(np.nanmean(s_pend_inv[vm])), 1),
@@ -954,25 +983,77 @@ def construir_mapa_subterraneo_folium(
         ).add_to(fg_zh)
         fg_zh.add_to(m)
 
-    folium.WmsTileLayer(
-        url=SGC_WMS_MGC_2023,
-        name="🗺️ Mapa Geológico Oficial SGC V2023 (WMS)",
-        layers="733",
-        fmt="image/png",
-        transparent=True,
-        version="1.3.0",
-        attr="Servicio Geológico Colombiano (SGC)",
-        overlay=True,
-        control=True,
-        show=False,
-        opacity=0.62,
-    ).add_to(m)
+    try:
+        from modules import fractal_wms_legend as fwl
+    except ImportError:
+        import fractal_wms_legend as fwl
+
+    fwl.agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=False, opacidad_geo=0.62)
 
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="meters", secondary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
     folium.LayerControl(collapsed=False, position="topright").add_to(m)
     m.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]], padding=(14, 14))
+
+    # Leyenda Cartográfica Dinámica y Plegable (Convenciones por Capa)
+    secciones_leg = [
+        {
+            "titulo": "💧 Humedales y Criptohumedales (HAND+TWI)",
+            "match": "Humedales",
+            "visible_inicial": True,
+            "items": [
+                {"color": "#0284c7", "borde": "#0369a1", "forma": "box", "label": "Humedal Alta Probabilidad (HAND bajo + TWI)"},
+                {"color": "#10b981", "borde": "#047857", "forma": "box", "label": "Criptohumedal / Zona Riparia Saturada"},
+                {"color": "#0c4a6e", "forma": "line", "label": "Red de Drenaje Natural D8"},
+            ],
+        },
+        {
+            "titulo": "🪨 Acuíferos GWP Dual (Poroso Aluvial + Fracturado)",
+            "match": "Acuíferos",
+            "visible_inicial": True,
+            "items": [
+                {"color": "#1d4ed8", "borde": "#1e3a8a", "forma": "box", "label": "Recarga Muy Alta (GWP ≥ 72)"},
+                {"color": "#0ea5e9", "borde": "#0369a1", "forma": "box", "label": "Recarga Alta (GWP 55 – 72)"},
+                {"color": "#86efac", "borde": "#15803d", "forma": "box", "label": "Recarga Moderada (GWP 38 – 55)"},
+                {"color": "#78350f", "forma": "line", "label": "Lineamientos / Fracturas DEM"},
+            ],
+        },
+        {
+            "titulo": "✨ Descargas Subterráneas",
+            "match": "Manantiales",
+            "visible_inicial": bool(mans),
+            "items": [
+                {"color": "#facc15", "borde": "#0f172a", "forma": "circle", "label": "Manantial / Descarga Candidata (pie de ladera)"},
+            ],
+        },
+        {
+            "titulo": "🪨 Zonas Hidrogeológicas (Supabase)",
+            "match": "Zonas Hidrogeológicas",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#1d4ed8", "borde": "#0f172a", "forma": "box", "label": "Potencial Muy Alto (Aluviones / Terrazas)"},
+                {"color": "#0284c7", "borde": "#0f172a", "forma": "box", "label": "Potencial Alto"},
+                {"color": "#10b981", "borde": "#0f172a", "forma": "box", "label": "Potencial Medio / Moderado"},
+                {"color": "#d97706", "borde": "#0f172a", "forma": "box", "label": "Potencial Bajo (Roca consolidada)"},
+            ],
+        },
+        {
+            "titulo": "🗺️ Geología Oficial SGC (WMS)",
+            "match": "SGC",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#f59e0b", "borde": "#78350f", "forma": "box", "label": "Tramas SGC: (+) Plutónica · (v) Volcánica · (x) Metamórfica"},
+                {"color": "#dc2626", "forma": "line", "label": "Fallas y Contactos Geológicos SGC"},
+            ],
+        },
+    ]
+    fwl.agregar_leyenda_dinamica_folium(
+        m,
+        titulo="Convenciones — Hidro-Subterráneo",
+        subtitulo=f"{res_gw.get('nombre_territorio', '')} · Se actualiza al activar/desactivar capas",
+        secciones=secciones_leg,
+    )
     return m
 
 
@@ -1370,7 +1451,7 @@ def render_humedales_y_acuiferos_ui(
                 x=list(facs.values()),
                 y=list(facs.keys()),
                 orientation="h",
-                marker_color=["#b45309", "#0284c7", "#0f766e", "#0ea5e9", "#15803d"][: len(facs)],
+                marker_color=["#1d4ed8", "#b45309", "#0284c7", "#0f766e", "#0ea5e9", "#15803d"][: len(facs)],
                 text=[f"{v:.1f}" for v in facs.values()],
                 textposition="auto",
             )])
