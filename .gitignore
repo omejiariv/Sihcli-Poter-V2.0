@@ -17,3 +17,5 @@ data/cloud_cache/
 # Secretos locales de Streamlit
 .streamlit/secrets.toml
 frontend/.streamlit/secrets.toml
+# Caché local de polígonos rápidos de El Aleph
+.cache_aleph_poligonos/

@@ -103,6 +103,33 @@ def get_territorio_maestro():
     return gpd.GeoDataFrame()
 
 
+# ⚡ RESCATE ULTRARRAPIDO POSTGIS + CACHE DISCO (ALEPH FAST LOADER)
+# Evita descargar TerritorioMaestro.geojson (138 MB) o load_and_process_all_data() completo
+# cuando la señal de internet es lenta: trae solo 1 polígono desde PostGIS (~15 KB, <0.5 s).
+_aleph_sig_actual = (str(nivel_jerarquico).strip(), str(nombre_seleccion).strip())
+if (
+    gdf_zona is not None
+    and st.session_state.get("_aleph_fast_sig") is not None
+    and st.session_state.get("_aleph_fast_sig") != _aleph_sig_actual
+):
+    gdf_zona = None
+
+if gdf_zona is None or gdf_zona.empty:
+    try:
+        from modules.aleph_fast_loader import resolver_poligono_rapido_aleph as _resolver_fast
+        _gdf_fast = _resolver_fast(
+            nombre_seleccion=str(nombre_seleccion),
+            nivel_jerarquico=str(nivel_jerarquico),
+            codigo_cuenca=str(st.session_state.get("aleph_codigo_cuenca", "") or ""),
+        )
+        if _gdf_fast is not None and not _gdf_fast.empty:
+            gdf_zona = _gdf_fast
+            st.session_state["aleph_poligono"] = gdf_zona
+            st.session_state["_aleph_fast_sig"] = _aleph_sig_actual
+    except Exception:
+        pass
+
+
 # 🪂 PARACAÍDAS CARTOGRÁFICO ESTRUCTURAL (Con Diccionario de Normalización de Nombres)
 if gdf_zona is None or gdf_zona.empty:
     with st.spinner("🪂 Sincronizando topología estricta desde la matriz maestra..."):
