@@ -712,19 +712,21 @@ def render_biblioteca_alejandria(
 
     # ==========================================================================
     # TAB 3: SALA ESPECIALIZADA EN RIESGOS NATURALES (`900 · RIE`)
+    #        Clasificación Multi-Amenaza + Mapa Interactivo Sincronizado
     # ==========================================================================
     with tab_riesgos:
-        st.markdown("#### ⚠️ Sala 900 · RIE — Catálogo de Amenazas Naturales (Inundación · Torrencialidad · Movimientos en Masa)")
+        st.markdown("#### ⚠️ Sala 900 · RIE — Catálogo Multi-Amenaza (Inundación · Torrencialidad · Movimientos en Masa)")
         st.caption(
-            "Reúne las láminas archivadas de riesgo y las unidades de la Matriz Maestra que superan umbrales críticos: "
-            "**🪨 Avenidas Torrenciales** (`Melton ≥ 0.30` o `I_TMF ≥ 55`), **💧 Inundación TWI** (`TWI ≥ 10%`) "
-            "y **⛰️ Movimientos en Masa** (`Pendiente ≥ 38%` y `SPI ≥ 2.5%`)."
+            "Clasificación **multi-amenaza independiente** (una misma cuenca o barrio puede figurar simultáneamente en varias sub-estanterías): "
+            "**🪨 Avenidas Torrenciales** (`Melton ≥ 0.30` o `I_TMF ≥ 55`), "
+            "**💧 Inundación TWI** (`TWI ≥ 10%` en cuencas/municipios, `≥ 5%` en escala urbana `barrio_med`/`comuna_med` o `≥ 6.5%` en planicies `Pend ≤ 15%`) "
+            "y **⛰️ Movimientos en Masa** (`Pendiente ≥ 38%` y `SPI ≥ 2.5%`, o `Pendiente ≥ 42%`)."
         )
         df_rie_all = df_cat[df_cat["Sala"] == "900 · RIE"].copy() if not df_cat.empty else pd.DataFrame()
         if df_rie_all.empty:
             st.info("Aún no hay registros en la Sala `900 · RIE`. Archiva el Mapa 4 desde el Panel 2×2 o carga cuencas en la Matriz Maestra.")
         else:
-            fr1, fr2, fr3 = st.columns([1.2, 1.5, 1.0], vertical_alignment="bottom")
+            fr1, fr2, fr3, fr4 = st.columns([1.15, 1.35, 0.90, 0.90], vertical_alignment="bottom")
             nivs_r = ["(Todas las escalas)"] + sorted(df_rie_all["Nivel_Unidad"].dropna().astype(str).replace("", pd.NA).dropna().unique().tolist())
             idx_def_nr = nivs_r.index("cuenca_nss3_unica") if "cuenca_nss3_unica" in nivs_r else 0
             niv_r_sel = fr1.selectbox(
@@ -732,7 +734,7 @@ def render_biblioteca_alejandria(
                 options=nivs_r,
                 index=idx_def_nr,
                 key="flib_rie_niv_sel",
-                help="Filtra por cuencas NSS3, municipios o barrios urbanos para evitar mezclar barrios de 0.1 km² con cuencas hidrográficas.",
+                help="Filtra por cuencas NSS3, municipios o barrios urbanos para comparar unidades de escala equivalente.",
             )
             df_rie = df_rie_all if niv_r_sel == "(Todas las escalas)" else df_rie_all[df_rie_all["Nivel_Unidad"] == niv_r_sel]
 
@@ -750,50 +752,259 @@ def render_biblioteca_alejandria(
                 help="Selecciona el tipo de amenaza natural a inspeccionar dentro de la Sala 900.",
             )
             acotar_mel = fr3.checkbox(
-                "Enfocar eje Melton ≤ 0.65",
+                "Enfocar Melton ≤ 0.65",
                 value=True,
                 key="flib_rie_cap_mel",
                 help="Evita que polígonos diminutos de ladera (Melton > 0.7) compriman la dispersión de las cuencas hidrográficas.",
             )
+            mapa_base_r = fr4.selectbox(
+                "Fondo del mapa:",
+                options=["🗺️ OpenStreetMap", "🛰️ Satelital (Esri)"],
+                index=0,
+                key="flib_rie_map_base",
+                help="Cambia el mapa base del visor sincronizado de la Sala 900.",
+            )
+
+            if niv_r_sel in ("barrio_med", "comuna_med"):
+                st.info(
+                    "ℹ️ **Lectura física a escala `barrio_med` / `comuna_med`:** el índice `TWI` en la Matriz Maestra "
+                    "mide encharcamiento/acumulación topográfica interna del barrio (umbral urbano `TWI ≥ 5%`). Para evaluar "
+                    "desbordamientos de quebradas que bajan desde la ladera hacia el Río Medellín, complementa siempre "
+                    "con la escala **`cuenca_nss3_unica`** y con **`💧 Humedales y Acuíferos (7D)` (`HAND + TWI`)**."
+                )
 
             r1, r2, r3, r4 = st.columns(4)
             r1.metric("🪨 Avenidas Torrenciales", f"{int((df_rie['Subtipo'] == 'avenida_torrencial').sum()):,}", "900.TOR", help="Unidades con Melton ≥ 0.30 o I_TMF ≥ 55/100.")
-            r2.metric("💧 Inundación TWI", f"{int((df_rie['Subtipo'] == 'inundacion_twi').sum()):,}", "900.INU", help="Unidades con huella crítica de acumulación/inundación TWI ≥ 10%.")
-            r3.metric("⛰️ Movimientos en Masa", f"{int((df_rie['Subtipo'] == 'movimiento_masa').sum()):,}", "900.MVM", help="Unidades de alta pendiente (≥38%) y alta potencia erosiva SPI (≥2.5%).")
+            r2.metric("💧 Inundación TWI", f"{int((df_rie['Subtipo'] == 'inundacion_twi').sum()):,}", "900.INU", help="Unidades con TWI ≥ 10% (cuencas), ≥ 5% (barrios/comunas) o ≥ 6.5% en planicies.")
+            r3.metric("⛰️ Movimientos en Masa", f"{int((df_rie['Subtipo'] == 'movimiento_masa').sum()):,}", "900.MVM", help="Unidades con pendiente ≥ 38% + SPI ≥ 2.5% o pendiente ≥ 42%.")
             r4.metric("⚡ Redes Integradas", f"{int((df_rie['Subtipo'] == 'red_integrada_riesgo').sum()):,}", "900.INT", help="Mapas integrados de escorrentía real archivados desde el Panel 2×2.")
 
             df_rv = df_rie if sub_r_sel == "(Todas)" else df_rie[df_rie["Subtipo"] == sub_r_sel]
-            df_sc = df_rv.dropna(subset=["Melton", "I_TMF"])
-            if not df_sc.empty:
-                col_map_r = {
-                    "avenida_torrencial": "#dc2626",
-                    "inundacion_twi": "#0284c7",
-                    "movimiento_masa": "#b45309",
-                    "red_integrada_riesgo": "#7c3aed",
-                }
-                fig_r = go.Figure()
-                for st_k, grp in df_sc.groupby("Subtipo"):
-                    fig_r.add_trace(go.Scatter(
-                        x=grp["Melton"],
-                        y=grp["I_TMF"],
-                        mode="markers",
-                        name=str(st_k),
-                        text=[f"{t}<br>{s}<br>Área={a} km² · Melton={m:.3f} · I_TMF={i:.1f} · TWI={tw}%" for t, s, a, m, i, tw in zip(grp["Titulo"], grp["Signatura"], grp["Area_km2"], grp["Melton"], grp["I_TMF"], grp["TWI_pct"])],
-                        marker=dict(size=9, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.82, line=dict(width=0.7, color="#0f172a")),
-                    ))
-                fig_r.add_vline(x=0.30, line_dash="dash", line_color="#dc2626", annotation_text="Melton = 0.30 (Detritos)")
-                fig_r.add_hline(y=55.0, line_dash="dot", line_color="#ea580c", annotation_text="I_TMF = 55 (Alta)")
-                xaxis_cfg = dict(title="Número de Melton (M)", range=[0.0, 0.65]) if acotar_mel else dict(title="Número de Melton (M)")
-                fig_r.update_layout(
-                    title=f"Mapa de Riesgos (Sala 900 · RIE · {niv_r_sel}): Melton (M) vs. I_TMF",
-                    xaxis=xaxis_cfg,
-                    yaxis_title="Índice de Torrencialidad I_TMF (0–100)",
-                    height=380,
-                    margin=dict(l=15, r=15, t=42, b=20),
-                )
-                st.plotly_chart(fig_r, width="stretch")
+            df_sc = df_rv.dropna(subset=["Melton", "I_TMF"]).copy()
 
-            cols_r = [c for c in ("Signatura", "Subtipo", "Titulo", "Nivel_Unidad", "SZH", "Cod_NSS3", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "D2D", "Notas") if c in df_rv.columns]
+            # Selector manual rápido (funciona en conjunto con la selección interactiva por clic/lazo en el diagrama)
+            titulos_disp_r = sorted(df_rv["Titulo"].dropna().astype(str).unique().tolist())
+            sel_manual_r = st.multiselect(
+                "🎯 Resaltar unidad(es) en el diagrama y el mapa (también puedes hacer clic, recuadro o lazo directo sobre el diagrama):",
+                options=titulos_disp_r,
+                default=[],
+                key=f"flib_rie_sel_man_{niv_r_sel}_{sub_r_sel}",
+                help="Selecciona barrios o cuencas por nombre o haz clic/lazo sobre los puntos del diagrama para iluminarlos al instante en el mapa.",
+            )
+
+            col_map_r = {
+                "avenida_torrencial": "#dc2626",
+                "inundacion_twi": "#0284c7",
+                "movimiento_masa": "#b45309",
+                "red_integrada_riesgo": "#7c3aed",
+            }
+            lbl_map_r = {
+                "avenida_torrencial": "🪨 Torrencial (900.TOR)",
+                "inundacion_twi": "💧 Inundación TWI (900.INU)",
+                "movimiento_masa": "⛰️ Mov. en Masa (900.MVM)",
+                "red_integrada_riesgo": "⚡ Red Integrada (900.INT)",
+            }
+
+            if not df_sc.empty:
+                col_diag, col_mapa = st.columns([1.08, 1.02])
+
+                # Leer selección previa del diagrama desde session_state para iluminar en ambos lados
+                sel_titulos: set = set(sel_manual_r)
+                ev_key_diag = f"flib_rie_scatter_{niv_r_sel}_{sub_r_sel}"
+                ev_prev = st.session_state.get(ev_key_diag)
+                try:
+                    pts_ev = (ev_prev.get("selection") or {}).get("points", []) if isinstance(ev_prev, dict) else getattr(getattr(ev_prev, "selection", None), "points", [])
+                    for pt in pts_ev or []:
+                        cd = pt.get("customdata") if isinstance(pt, dict) else None
+                        if isinstance(cd, (list, tuple)) and cd:
+                            sel_titulos.add(str(cd[0]))
+                        elif isinstance(cd, str) and cd:
+                            sel_titulos.add(cd)
+                except Exception:
+                    pass
+
+                # --- PANEL IZQUIERDO: DIAGRAMA INTERACTIVO MELTON vs. I_TMF ---
+                with col_diag:
+                    fig_r = go.Figure()
+                    for st_k, grp in df_sc.groupby("Subtipo"):
+                        fig_r.add_trace(go.Scatter(
+                            x=grp["Melton"],
+                            y=grp["I_TMF"],
+                            mode="markers",
+                            name=lbl_map_r.get(str(st_k), str(st_k)),
+                            customdata=grp["Titulo"].astype(str).tolist(),
+                            text=[
+                                f"<b>{t}</b><br>{s}<br>Amenaza: {ma or st_k}<br>Área={a} km² · Melton={m:.3f} · I_TMF={i:.1f} · TWI={tw}%"
+                                for t, s, ma, a, m, i, tw in zip(
+                                    grp["Titulo"], grp["Signatura"], grp.get("Multi_Amenaza", pd.Series([""] * len(grp))),
+                                    grp["Area_km2"], grp["Melton"], grp["I_TMF"], grp["TWI_pct"],
+                                )
+                            ],
+                            hoverinfo="text",
+                            marker=dict(size=9, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.82, line=dict(width=0.7, color="#0f172a")),
+                            selected=dict(marker=dict(size=14, opacity=1.0, color="#facc15")),
+                            unselected=dict(marker=dict(opacity=0.35)),
+                        ))
+                    if sel_titulos:
+                        df_hi_d = df_sc[df_sc["Titulo"].astype(str).isin(sel_titulos)]
+                        if not df_hi_d.empty:
+                            fig_r.add_trace(go.Scatter(
+                                x=df_hi_d["Melton"],
+                                y=df_hi_d["I_TMF"],
+                                mode="markers",
+                                name="⭐ Seleccionados",
+                                showlegend=True,
+                                hoverinfo="skip",
+                                marker=dict(size=16, color="rgba(250,204,21,0.35)", line=dict(width=2.8, color="#facc15")),
+                            ))
+
+                    fig_r.add_vline(x=0.30, line_dash="dash", line_color="#dc2626", annotation_text="Melton = 0.30")
+                    fig_r.add_hline(y=55.0, line_dash="dot", line_color="#ea580c", annotation_text="I_TMF = 55")
+                    xaxis_cfg = dict(title="Número de Melton (M)", range=[0.0, 0.65]) if acotar_mel else dict(title="Número de Melton (M)")
+                    fig_r.update_layout(
+                        title=f"Diagrama de Riesgos ({niv_r_sel}): clic o lazo para iluminar en el mapa",
+                        xaxis=xaxis_cfg,
+                        yaxis_title="Índice de Torrencialidad I_TMF (0–100)",
+                        dragmode="select",
+                        height=430,
+                        legend=dict(orientation="h", yanchor="bottom", y=-0.26, xanchor="center", x=0.5),
+                        margin=dict(l=14, r=14, t=42, b=52),
+                    )
+                    try:
+                        ev_diag = st.plotly_chart(
+                            fig_r,
+                            width="stretch",
+                            on_select="rerun",
+                            selection_mode=("points", "box", "lasso"),
+                            key=ev_key_diag,
+                        )
+                    except TypeError:
+                        ev_diag = None
+                        st.plotly_chart(fig_r, width="stretch", key=ev_key_diag)
+
+                    # Re-capturar selección inmediata devuelta por este render
+                    try:
+                        pts_now = (ev_diag.get("selection") or {}).get("points", []) if isinstance(ev_diag, dict) else getattr(getattr(ev_diag, "selection", None), "points", [])
+                        if pts_now:
+                            for pt in pts_now:
+                                cd = pt.get("customdata") if isinstance(pt, dict) else None
+                                if isinstance(cd, (list, tuple)) and cd:
+                                    sel_titulos.add(str(cd[0]))
+                                elif isinstance(cd, str) and cd:
+                                    sel_titulos.add(cd)
+                    except Exception:
+                        pass
+
+                # --- PANEL DERECHO: MAPA GEOGRÁFICO SINCRONIZADO ---
+                with col_mapa:
+                    df_geo_r = df_rv.dropna(subset=["Lat", "Lon"]).copy()
+                    df_geo_r = df_geo_r[(df_geo_r["Lat"].abs() > 0.01) & (df_geo_r["Lon"].abs() > 0.01)]
+                    if df_geo_r.empty:
+                        st.info("Los registros filtrados aún no tienen coordenadas `(Lat, Lon)` para mapear.")
+                    else:
+                        use_smap = hasattr(go, "Scattermap")
+                        TraceCls = go.Scattermap if use_smap else go.Scattermapbox
+                        layout_key = "map" if use_smap else "mapbox"
+
+                        fig_m = go.Figure()
+                        for st_k, grp in df_geo_r.groupby("Subtipo"):
+                            fig_m.add_trace(TraceCls(
+                                lat=grp["Lat"],
+                                lon=grp["Lon"],
+                                mode="markers",
+                                name=lbl_map_r.get(str(st_k), str(st_k)),
+                                customdata=grp["Titulo"].astype(str).tolist(),
+                                text=[
+                                    f"<b>{t}</b><br>{lbl_map_r.get(str(st_k), str(st_k))}<br>I_TMF={i} · Melton={m} · TWI={tw}% · SPI={sp}%"
+                                    for t, i, m, tw, sp in zip(grp["Titulo"], grp["I_TMF"], grp["Melton"], grp["TWI_pct"], grp["SPI_pct"])
+                                ],
+                                hoverinfo="text",
+                                marker=dict(size=9, color=col_map_r.get(str(st_k), "#dc2626"), opacity=0.80 if not sel_titulos else 0.42),
+                            ))
+
+                        # Capa iluminada para los puntos seleccionados en el diagrama o selector
+                        df_hi_m = df_geo_r[df_geo_r["Titulo"].astype(str).isin(sel_titulos)].drop_duplicates(subset=["Titulo"]) if sel_titulos else pd.DataFrame()
+                        if not df_hi_m.empty:
+                            # Halo luminoso exterior
+                            fig_m.add_trace(TraceCls(
+                                lat=df_hi_m["Lat"],
+                                lon=df_hi_m["Lon"],
+                                mode="markers",
+                                name="✨ Iluminados (Selección)",
+                                hoverinfo="skip",
+                                marker=dict(size=24, color="#facc15", opacity=0.45),
+                            ))
+                            # Punto iluminado central + etiqueta
+                            fig_m.add_trace(TraceCls(
+                                lat=df_hi_m["Lat"],
+                                lon=df_hi_m["Lon"],
+                                mode="markers+text",
+                                name="📍 Foco Activo",
+                                showlegend=False,
+                                text=df_hi_m["Titulo"].astype(str).str.slice(0, 28).tolist(),
+                                textposition="top center",
+                                customdata=df_hi_m["Titulo"].astype(str).tolist(),
+                                hovertext=[
+                                    f"⭐ <b>{t}</b><br>Amenazas: {ma or st}<br>I_TMF={i} · Melton={m} · TWI={tw}% · Área={a} km²"
+                                    for t, ma, st, i, m, tw, a in zip(
+                                        df_hi_m["Titulo"],
+                                        df_hi_m.get("Multi_Amenaza", pd.Series([""] * len(df_hi_m))),
+                                        df_hi_m["Subtipo"], df_hi_m["I_TMF"], df_hi_m["Melton"], df_hi_m["TWI_pct"], df_hi_m["Area_km2"],
+                                    )
+                                ],
+                                hoverinfo="text",
+                                marker=dict(size=13, color="#facc15", opacity=1.0),
+                            ))
+                            c_lat = float(df_hi_m["Lat"].mean())
+                            c_lon = float(df_hi_m["Lon"].mean())
+                            span = max(float(df_hi_m["Lat"].max() - df_hi_m["Lat"].min()), float(df_hi_m["Lon"].max() - df_hi_m["Lon"].min()))
+                            z_lvl = 12.6 if span < 0.02 else (11.2 if span < 0.08 else (9.6 if span < 0.35 else 7.8))
+                        else:
+                            c_lat = float(df_geo_r["Lat"].mean())
+                            c_lon = float(df_geo_r["Lon"].mean())
+                            span = max(float(df_geo_r["Lat"].max() - df_geo_r["Lat"].min()), float(df_geo_r["Lon"].max() - df_geo_r["Lon"].min()))
+                            z_lvl = 11.2 if span < 0.12 else (9.4 if span < 0.45 else 7.3)
+
+                        if mapa_base_r.startswith("🛰️"):
+                            map_cfg = dict(
+                                style="white-bg",
+                                center=dict(lat=c_lat, lon=c_lon),
+                                zoom=z_lvl,
+                                layers=[{
+                                    "below": "traces",
+                                    "sourcetype": "raster",
+                                    "sourceattribution": "Esri World Imagery",
+                                    "source": ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+                                }],
+                            )
+                        else:
+                            map_cfg = dict(
+                                style="open-street-map",
+                                center=dict(lat=c_lat, lon=c_lon),
+                                zoom=z_lvl,
+                            )
+
+                        tit_m = (
+                            f"Mapa Sincronizado — ⭐ {len(df_hi_m)} unidad(es) iluminada(s)"
+                            if not df_hi_m.empty
+                            else f"Mapa Sincronizado — {len(df_geo_r):,} registros georreferenciados"
+                        )
+                        fig_m.update_layout(
+                            title=tit_m,
+                            height=430,
+                            legend=dict(orientation="h", yanchor="bottom", y=-0.12, xanchor="center", x=0.5),
+                            margin=dict(l=6, r=6, t=42, b=10),
+                            **{layout_key: map_cfg},
+                        )
+                        st.plotly_chart(fig_m, width="stretch", key=f"flib_rie_map_{niv_r_sel}_{sub_r_sel}_{len(sel_titulos)}")
+
+                if sel_titulos:
+                    df_sel_show = df_rv[df_rv["Titulo"].astype(str).isin(sel_titulos)]
+                    cols_s9 = [c for c in ("Titulo", "Subtipo", "Multi_Amenaza", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "Lat", "Lon", "Notas") if c in df_sel_show.columns]
+                    st.success(f"⭐ **{len(df_sel_show)} registro(s) iluminados** en el mapa y el diagrama:")
+                    st.dataframe(df_sel_show[cols_s9], width="stretch", hide_index=True, height=min(240, 48 + 35 * len(df_sel_show)))
+
+            cols_r = [c for c in ("Signatura", "Subtipo", "Multi_Amenaza", "Titulo", "Nivel_Unidad", "SZH", "Cod_NSS3", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "D2D", "Notas") if c in df_rv.columns]
             st.dataframe(df_rv.sort_values("I_TMF", ascending=False, na_position="last")[cols_r], width="stretch", hide_index=True, height=360)
 
             dr1, dr2 = st.columns(2)
@@ -1389,3 +1600,4 @@ def render_biblioteca_alejandria(
             path_dem=path_dem,
             path_cov=path_cov,
         )
+

@@ -877,7 +877,7 @@ def archivar_panel_2x2_en_biblioteca(
     melton = float(torr.get("numero_melton") or 0.0)
     itmf = float(torr.get("indice_torrencialidad_tmf") or 0.0)
     twi_p = float(sd.get("pct_area_inundacion_twi") or 0.0)
-    sub_rie = "avenida_torrencial" if (melton >= 0.30 or itmf >= 55.0) else ("inundacion_twi" if twi_p >= 8.0 else "red_integrada_riesgo")
+    sub_rie = "avenida_torrencial" if (melton >= 0.30 or itmf >= 55.0) else ("inundacion_twi" if twi_p >= 5.0 else "red_integrada_riesgo")
 
     defs_capas = [
         ("mapa_drenaje", "100 · HID", "red_d8", f"Red de Drenaje D8 — {nom}", "DEM SIHCLI + Priority-Flood D8", f"Orden {metricas_base['orden_strahler']} · L={sd.get('longitud_red_d8_km', 0):,.1f} km · D₂D={metricas_base['d2d_fractal']}"),
@@ -1084,6 +1084,7 @@ def cargar_catalogo_unificado_biblioteca(
                         "Notas": r[41] or "",
                         "Fecha": str(r[42])[:19] if r[42] else "",
                         "Tiene_Alerta_Riesgo": (r[1] == "900 · RIE"),
+                        "Multi_Amenaza": str(r[3] or "") if r[1] == "900 · RIE" else "",
                     })
 
             # --- FUENTE 2: `public.matriz_maestra_fractal` (2,664+ unidades) ---
@@ -1169,13 +1170,32 @@ def cargar_catalogo_unificado_biblioteca(
                     spi_v = _clean_f(r[21])
                     pend_v = _clean_f(r[4])
 
-                    sub_rie_auto = None
+                    # Evaluación MULTI-AMENAZA independiente (una misma cuenca o barrio puede
+                    # presentar a la vez riesgo torrencial, anegamiento/inundación TWI y mov. en masa).
+                    # En escala micro-urbana (`barrio_med`/`comuna_med`) el recorte del DEM sin cuenca aferente
+                    # subestima el TWI externo, por lo que `TWI >= 5.0%` (o `>= 6.5%` en planicies pend <= 15%)
+                    # ya constituye alerta real de encharcamiento / inundación urbana.
+                    subtipos_rie_auto: List[str] = []
                     if (mel_v is not None and mel_v >= 0.30) or (itmf_v is not None and itmf_v >= 55.0):
-                        sub_rie_auto = "avenida_torrencial"
-                    elif twi_v is not None and twi_v >= 10.0:
-                        sub_rie_auto = "inundacion_twi"
-                    elif (pend_v is not None and pend_v >= 38.0) and (spi_v is not None and spi_v >= 2.5):
-                        sub_rie_auto = "movimiento_masa"
+                        subtipos_rie_auto.append("avenida_torrencial")
+                    if twi_v is not None and (
+                        twi_v >= 10.0
+                        or (es_urb_cat and twi_v >= 5.0)
+                        or (twi_v >= 6.5 and pend_v is not None and pend_v <= 15.0)
+                    ):
+                        subtipos_rie_auto.append("inundacion_twi")
+                    if pend_v is not None and (
+                        (pend_v >= 38.0 and spi_v is not None and spi_v >= 2.5)
+                        or (pend_v >= 42.0)
+                    ):
+                        subtipos_rie_auto.append("movimiento_masa")
+
+                    _etiq_am = {
+                        "avenida_torrencial": "Torrencial",
+                        "inundacion_twi": "Inundación TWI",
+                        "movimiento_masa": "Mov. en Masa",
+                    }
+                    multi_am_txt = " + ".join(_etiq_am[s] for s in subtipos_rie_auto) if subtipos_rie_auto else ""
 
                     sig_p = generar_signatura_bibliotecologica(
                         sala_codigo=sala_p,
@@ -1232,25 +1252,30 @@ def cargar_catalogo_unificado_biblioteca(
                         "Observador": "Motor Batch SIHCLI",
                         "Notas": f"{r[18] or ''} · {r[19] or ''}".strip(" ·"),
                         "Fecha": str(r[24])[:19] if r[24] else "",
-                        "Tiene_Alerta_Riesgo": bool(sub_rie_auto),
+                        "Tiene_Alerta_Riesgo": bool(subtipos_rie_auto),
+                        "Multi_Amenaza": multi_am_txt,
                     }
                     registros.append(base_rec)
                     conteo_fuentes["matriz_maestra"] += 1
 
-                    if sub_rie_auto:
+                    for sub_rie_i in subtipos_rie_auto:
                         rec_r = dict(base_rec)
                         rec_r["Origen_Catalogo"] = "Alerta Riesgos (Matriz SQL)"
                         rec_r["Sala"] = "900 · RIE"
                         rec_r["Tipologia"] = "riesgos"
-                        rec_r["Subtipo"] = sub_rie_auto
+                        rec_r["Subtipo"] = sub_rie_i
                         rec_r["Signatura"] = generar_signatura_bibliotecologica(
                             sala_codigo="900 · RIE",
-                            subtipo=sub_rie_auto,
+                            subtipo=sub_rie_i,
                             subregion=subreg or niv,
                             municipio=mpio_v or nom_sin_par,
                             cod_nss3=cod_n3 or cod_par or niv.upper(),
                             d2d=d2d_v,
                         )
+                        if sub_rie_i == "inundacion_twi":
+                            rec_r["Notas"] = f"Inundación / Anegamiento TWI={twi_v:.1f}% · {multi_am_txt}"
+                        elif sub_rie_i == "movimiento_masa":
+                            rec_r["Notas"] = f"Mov. en Masa (Pend={pend_v:.1f}%, SPI={spi_v or 0:.1f}%) · {multi_am_txt}"
                         registros.append(rec_r)
                         conteo_fuentes["riesgos_derivados"] += 1
 
@@ -1357,6 +1382,7 @@ def cargar_catalogo_unificado_biblioteca(
                         "Notas": str(r[16] or "").strip(),
                         "Fecha": str(r[17] or "")[:19],
                         "Tiene_Alerta_Riesgo": False,
+                        "Multi_Amenaza": "",
                     })
 
         conteo_fuentes["ejemplares_unicos"] = (

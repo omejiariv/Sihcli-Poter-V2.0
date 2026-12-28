@@ -249,23 +249,31 @@ def analizar_hidromorfologia_dem(
     px_m = max(0.5, float(pixel_size_m))
     area_km2 = (n_valid_nat * (px_m ** 2)) / 1e6
 
+    px_m_nativo = px_m
     remuestreado_bilineal = False
     factor_remuestreo = 1
-    if n_valid_nat < 64:
-        if n_valid_nat >= 12:
-            rm = fai.remuestrear_dem_microcuenca(dem_arr, mask, pixel_size_m=px_m)
-            dem_arr = rm["dem_arr"]
-            mask = rm["valid_mask"]
-            px_m = rm["pixel_size_m"]
-            remuestreado_bilineal = bool(rm["remuestreado"])
-            factor_remuestreo = int(rm["factor_remuestreo"])
-            h, w = dem_arr.shape
-            n_valid = int(np.count_nonzero(mask))
-        else:
-            n_valid = n_valid_nat
+    # DFI Micro-escala: si el polígono recortado es pequeño (ej. barrio urbano de 0.04–0.35 km²
+    # sobre DEM nativo de 25–30 m, con <450 px válidos o <64 px por lado), remuestrear suavemente
+    # por interpolación bilineal para eliminar el efecto de bloques pixelados y estabilizar D8/TWI.
+    if n_valid_nat < 12:
+        raise ValueError(
+            f"El recorte DEM tiene muy pocos píxeles válidos ({n_valid_nat} nativos < 12; fuera del DEM o polígono mínimo)."
+        )
+    if (n_valid_nat < 450) or (max(h, w) < 64):
+        rm = fai.remuestrear_dem_microcuenca(
+            dem_arr, mask, pixel_size_m=px_m,
+            umbral_activacion_px=500, objetivo_valid_px=1600, min_lado_objetivo=64, max_factor=6,
+        )
+        dem_arr = rm["dem_arr"]
+        mask = rm["valid_mask"]
+        px_m = rm["pixel_size_m"]
+        remuestreado_bilineal = bool(rm["remuestreado"])
+        factor_remuestreo = int(rm["factor_remuestreo"])
+        h, w = dem_arr.shape
+        n_valid = int(np.count_nonzero(mask))
         if n_valid < 64:
             raise ValueError(
-                f"El recorte DEM tiene muy pocos píxeles válidos ({n_valid_nat} nativos < 12; fuera del DEM o polígono mínimo)."
+                f"El recorte DEM tiene muy pocos píxeles válidos ({n_valid_nat} nativos; fuera del DEM o polígono mínimo)."
             )
     else:
         n_valid = n_valid_nat
@@ -454,6 +462,8 @@ def analizar_hidromorfologia_dem(
             "remuestreado_bilineal": remuestreado_bilineal,
             "factor_remuestreo": factor_remuestreo,
             "n_valid_nativos": n_valid_nat,
+            "pixel_size_nativo_m": round(px_m_nativo, 1),
+            "es_micro_poligono": bool(area_km2 < 0.25),
             "orden_strahler_d8": int(horton_d8.get("orden_strahler_max") or 0),
             "conteo_ordenes_d8": horton_d8.get("conteo_ordenes_strahler") or {},
             "rb_horton_d8": horton_d8.get("relacion_bifurcacion_rb"),
@@ -797,12 +807,279 @@ def descargar_calles_osm_y_pendiente(
 # ==============================================================================
 # 4. RENDERIZADOR DE LOS 4 MAPAS SINCRONIZADOS (PANEL 2×2 CON FLECHAS DE FLUJO)
 # ==============================================================================
+def descargar_manzanas_y_edificaciones_osm(
+    gdf_poligono: Any,
+    bbox_wgs84: Tuple[float, float, float, float],
+    calles_geojson: Optional[Dict[str, Any]] = None,
+    timeout: int = 20,
+    max_edificios: int = 2200,
+) -> Dict[str, Any]:
+    """
+    Descarga las huellas de **Edificaciones (`way["building"]`)** y **Manzanas Urbanas**
+    desde OpenStreetMap (Overpass API) dentro del polígono activo (para unidades urbanas
+    <= 25 km², como Barrios de Medellín, Comunas o microcuencas urbanas).
+
+    - Si OSM no trae polígonos explícitos de manzanas, sintetiza **manzanas morfológicas**
+      agrupando las edificaciones contiguas (buffer 11 m + erosión) y separándolas con
+      los ejes viales OSM, devolviendo ambos GeoJSON listos para Folium y QGIS.
+    - Calcula `n_edificaciones`, `n_manzanas`, `area_construida_ha`, `pct_huella_construida`,
+      `d2d_edificaciones` y `lacunaridad_edificaciones`.
+    """
+    import requests
+    from shapely.geometry import LineString, Polygon, mapping
+    from shapely.ops import unary_union
+
+    vacio = {
+        "disponible": False,
+        "origen": "Omitido o fuera de rango urbano",
+        "edificaciones_polys": [],
+        "manzanas_polys": [],
+        "geojson_edificaciones": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []},
+        "geojson_manzanas": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []},
+        "stats_urbano": {
+            "n_edificaciones": 0,
+            "n_manzanas": 0,
+            "area_construida_ha": 0.0,
+            "pct_huella_construida": 0.0,
+            "d2d_edificaciones": None,
+            "lacunaridad_edificaciones": None,
+        },
+    }
+
+    lon_min, lat_min, lon_max, lat_max = [float(v) for v in bbox_wgs84]
+    lat_mid = 0.5 * (lat_min + lat_max)
+    cos_lat = max(0.2, math.cos(math.radians(lat_mid)))
+    ancho_km = abs(lon_max - lon_min) * 111.32 * cos_lat
+    alto_km = abs(lat_max - lat_min) * 110.574
+    area_bbox_km2 = ancho_km * alto_km
+
+    if area_bbox_km2 > 28.0:
+        vacio["origen"] = f"Polígono extenso ({area_bbox_km2:.1f} km² > 28 km²): consulta de edificaciones limitada a escala barrio/comuna/microcuenca."
+        return vacio
+
+    q_ov = (
+        f"[out:json][timeout:{max(10, timeout - 3)}];"
+        f"("
+        f'way["building"]({lat_min:.5f},{lon_min:.5f},{lat_max:.5f},{lon_max:.5f});'
+        f'way["landuse"~"^(residential|commercial|industrial|retail|institutional)$"]({lat_min:.5f},{lon_min:.5f},{lat_max:.5f},{lon_max:.5f});'
+        f");"
+        f"out body geom;"
+    )
+
+    data_osm = None
+    for url_ov in _OVERPASS_URLS:
+        try:
+            r = requests.post(
+                url_ov,
+                data={"data": q_ov},
+                headers={"User-Agent": "SIHCLI-POTER-Fractaloteca/2.3 (urban-blocks)"},
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                data_osm = r.json()
+                break
+        except Exception:
+            continue
+
+    if not data_osm or not data_osm.get("elements"):
+        vacio["origen"] = "Sin edificaciones/manzanas OSM detectadas o Overpass ocupado"
+        return vacio
+
+    poly_union = None
+    area_poly_m2 = max(100.0, area_bbox_km2 * 1e6)
+    m_per_deg_lat = 110574.0
+    m_per_deg_lon = 111320.0 * cos_lat
+    deg2_to_m2 = m_per_deg_lat * m_per_deg_lon
+
+    if gdf_poligono is not None and not getattr(gdf_poligono, "empty", True):
+        try:
+            z = gdf_poligono.copy()
+            if z.crs is None:
+                z = z.set_crs(epsg=4326)
+            elif z.crs.to_epsg() != 4326:
+                z = z.to_crs("+proj=longlat +datum=WGS84 +no_defs")
+            poly_union = unary_union(z.geometry.buffer(0))
+            if poly_union and not poly_union.is_empty:
+                area_poly_m2 = max(100.0, float(poly_union.area) * deg2_to_m2)
+        except Exception:
+            poly_union = None
+
+    feats_edif: List[Dict[str, Any]] = []
+    edif_geoms: List[Any] = []
+    edif_coords_list: List[List[Tuple[float, float]]] = []
+    landuse_geoms: List[Tuple[Any, str]] = []
+    area_const_m2 = 0.0
+
+    for el in data_osm.get("elements") or []:
+        if el.get("type") != "way":
+            continue
+        geom_pts = el.get("geometry") or []
+        if len(geom_pts) < 4:
+            continue
+        coords = [(float(p["lon"]), float(p["lat"])) for p in geom_pts if "lon" in p and "lat" in p]
+        if len(coords) < 4:
+            continue
+        if coords[0] != coords[-1]:
+            coords.append(coords[0])
+        try:
+            pg = Polygon(coords).buffer(0)
+            if pg.is_empty or pg.area <= 0:
+                continue
+            if poly_union is not None:
+                if not pg.intersects(poly_union):
+                    continue
+                pg = pg.intersection(poly_union)
+                if pg.is_empty or pg.area <= 0:
+                    continue
+        except Exception:
+            continue
+
+        tags = el.get("tags") or {}
+        if "building" in tags:
+            if len(feats_edif) >= max_edificios:
+                continue
+            a_m2 = float(pg.area) * deg2_to_m2
+            if a_m2 < 8.0:
+                continue
+            area_const_m2 += a_m2
+            edif_geoms.append(pg)
+            tipo_b = str(tags.get("building") or "yes")
+            nom_b = str(tags.get("name") or "")
+            feats_edif.append({
+                "type": "Feature",
+                "geometry": mapping(pg),
+                "properties": {
+                    "edif_id": len(feats_edif) + 1,
+                    "tipo": tipo_b,
+                    "nombre": nom_b or f"Edificación #{len(feats_edif) + 1}",
+                    "area_m2": round(a_m2, 1),
+                },
+            })
+            if pg.geom_type == "Polygon":
+                edif_coords_list.append(list(pg.exterior.coords))
+            elif pg.geom_type == "MultiPolygon":
+                for sp in pg.geoms:
+                    edif_coords_list.append(list(sp.exterior.coords))
+        elif "landuse" in tags:
+            a_m2 = float(pg.area) * deg2_to_m2
+            if 250.0 <= a_m2 <= 450000.0:
+                landuse_geoms.append((pg, str(tags.get("landuse") or "urbano")))
+
+    # Sintetizar manzanas urbanas a partir de las edificaciones separadas por los ejes viales OSM
+    manz_geoms: List[Tuple[Any, str, int]] = []
+    if edif_geoms:
+        try:
+            buf_deg = 11.0 / m_per_deg_lat  # ~11 m agrupa casas contiguas de una misma manzana
+            bloques = unary_union([g.buffer(buf_deg) for g in edif_geoms])
+            # Cortar bloques con los ejes de calles OSM para separar claramente cada manzana
+            if calles_geojson and calles_geojson.get("features"):
+                lineas_c = []
+                for ft in calles_geojson["features"]:
+                    gm_c = ft.get("geometry") or {}
+                    if gm_c.get("type") == "LineString" and len(gm_c.get("coordinates") or []) >= 2:
+                        lineas_c.append(LineString(gm_c["coordinates"]))
+                if lineas_c:
+                    corredor_vial = unary_union(lineas_c).buffer(5.5 / m_per_deg_lat)
+                    bloques = bloques.difference(corredor_vial)
+
+            bloques = bloques.buffer(-4.5 / m_per_deg_lat).buffer(0)
+            if poly_union is not None:
+                bloques = bloques.intersection(poly_union)
+
+            cand_polys = []
+            if bloques.geom_type == "Polygon":
+                cand_polys = [bloques]
+            elif bloques.geom_type in ("MultiPolygon", "GeometryCollection"):
+                cand_polys = [g for g in bloques.geoms if g.geom_type == "Polygon"]
+
+            for bp in cand_polys:
+                a_m2 = float(bp.area) * deg2_to_m2
+                if a_m2 < 120.0:
+                    continue
+                n_ed_in = sum(1 for eg in edif_geoms if bp.intersects(eg))
+                manz_geoms.append((bp, "Manzana morfológica (OSM Edif.+Vías)", max(1, n_ed_in)))
+        except Exception:
+            manz_geoms = []
+
+    if not manz_geoms and landuse_geoms:
+        for lg, uso_l in landuse_geoms:
+            manz_geoms.append((lg, f"Bloque {uso_l} (OSM)", 0))
+
+    feats_manz: List[Dict[str, Any]] = []
+    manz_coords_list: List[List[Tuple[float, float]]] = []
+    for idx_m, (mp_g, orig_m, n_ed_m) in enumerate(manz_geoms, 1):
+        a_ha = round(float(mp_g.area) * deg2_to_m2 / 10000.0, 3)
+        feats_manz.append({
+            "type": "Feature",
+            "geometry": mapping(mp_g),
+            "properties": {
+                "manzana_id": idx_m,
+                "origen": orig_m,
+                "n_edificaciones": int(n_ed_m),
+                "area_ha": a_ha,
+            },
+        })
+        if mp_g.geom_type == "Polygon":
+            manz_coords_list.append(list(mp_g.exterior.coords))
+
+    # Calcular firma fractal real (D2D y Lacunaridad) de la huella construida (edificaciones)
+    d2d_ed, lac_ed = None, None
+    if edif_coords_list:
+        try:
+            g_dim = 256
+            im_ed = Image.new("L", (g_dim, g_dim), 0)
+            dr_ed = ImageDraw.Draw(im_ed)
+            for crds in edif_coords_list:
+                pts = [_lonlat_a_px(x, y, bbox_wgs84, g_dim, g_dim) for x, y in crds]
+                if len(pts) >= 3:
+                    dr_ed.polygon(pts, fill=255)
+            mask_ed = np.asarray(im_ed) > 127
+            if int(np.count_nonzero(mask_ed)) >= 25:
+                try:
+                    from modules import fractal_batch_publisher as fbp
+                except ImportError:
+                    import fractal_batch_publisher as fbp
+                d2d_ed, _, lac_ed = fbp.calcular_boxcounting_y_lacunaridad_rapido(mask_ed)
+        except Exception:
+            d2d_ed, lac_ed = None, None
+
+    area_const_ha = round(area_const_m2 / 10000.0, 2)
+    pct_huella = round(min(100.0, (area_const_m2 / area_poly_m2) * 100.0), 1)
+    disp = bool(feats_edif or feats_manz)
+
+    return {
+        "disponible": disp,
+        "origen": f"OpenStreetMap Overpass ({len(feats_edif)} edificaciones · {len(feats_manz)} manzanas)" if disp else "Sin edificaciones OSM en el polígono",
+        "edificaciones_polys": edif_coords_list,
+        "manzanas_polys": manz_coords_list,
+        "geojson_edificaciones": {
+            "type": "FeatureCollection",
+            "metadata": {"crs": "EPSG:4326", "source": "OpenStreetMap Overpass"},
+            "features": feats_edif,
+        },
+        "geojson_manzanas": {
+            "type": "FeatureCollection",
+            "metadata": {"crs": "EPSG:4326", "source": "OpenStreetMap Overpass (Manzanas Morfológicas)"},
+            "features": feats_manz,
+        },
+        "stats_urbano": {
+            "n_edificaciones": len(feats_edif),
+            "n_manzanas": len(feats_manz),
+            "area_construida_ha": area_const_ha,
+            "pct_huella_construida": pct_huella,
+            "d2d_edificaciones": d2d_ed,
+            "lacunaridad_edificaciones": lac_ed,
+        },
+    }
+
+
 def renderizar_cuatro_mapas_hidromorfologia(
     hidro: Dict[str, Any],
     calles: Dict[str, Any],
     bbox_wgs84: Tuple[float, float, float, float],
     mask_urbano: Optional[np.ndarray] = None,
     target_max_dim: int = 560,
+    urbano_osm: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, bytes]:
     """
     Genera 4 mapas PNG sincronizados (misma extensión y máscara del polígono):
@@ -937,8 +1214,23 @@ def renderizar_cuatro_mapas_hidromorfologia(
                     _dibujar_flecha_pil(draw, mx - ux * 5.0, my - uy * 5.0, mx + ux * 6.0, my + uy * 6.0, col, head_len=8.5, head_ang_deg=28.0)
         return img_in
 
-    # --- MAPA 1: CALLES CON SENTIDO DEL AGUA ---
-    img_calles = _dibujar_calles_con_flechas(_base_hillshade_pil(alpha_hs=0.22), tenue=False)
+    def _dibujar_manzanas_y_edificios(img_in: Image.Image) -> Image.Image:
+        if not urbano_osm or not urbano_osm.get("disponible"):
+            return img_in
+        dr_u = ImageDraw.Draw(img_in)
+        for crds_m in (urbano_osm.get("manzanas_polys") or [])[:500]:
+            pts = [_lonlat_a_px(x, y, bbox_wgs84, out_w, out_h) for x, y in crds_m]
+            if len(pts) >= 3:
+                dr_u.polygon(pts, fill=(254, 243, 199), outline=(217, 119, 6))
+        for crds_e in (urbano_osm.get("edificaciones_polys") or [])[:1800]:
+            pts = [_lonlat_a_px(x, y, bbox_wgs84, out_w, out_h) for x, y in crds_e]
+            if len(pts) >= 3:
+                dr_u.polygon(pts, fill=(148, 163, 184), outline=(71, 85, 105))
+        return img_in
+
+    # --- MAPA 1: CALLES CON SENTIDO DEL AGUA + MANZANAS Y EDIFICACIONES OSM ---
+    img_base_p1 = _dibujar_manzanas_y_edificios(_base_hillshade_pil(alpha_hs=0.22))
+    img_calles = _dibujar_calles_con_flechas(img_base_p1, tenue=False)
 
     # --- MAPA 2: ESTRUCTURAS GEOLÓGICAS Y LINEAMIENTOS ---
     img_geo = _base_hillshade_pil(tint_bg=(248, 246, 242), alpha_hs=0.58)
@@ -1241,6 +1533,7 @@ def ejecutar_analisis_hidrorriesgo_poligono(
     incluir_calles_osm: bool = True,
     max_dim: int = 384,
     umbral_area_km2: Optional[float] = None,
+    incluir_manzanas_osm: bool = True,
 ) -> Dict[str, Any]:
     """
     Ejecuta en un solo llamado el paquete hidromorfológico completo sobre el polígono activo:
@@ -1349,6 +1642,24 @@ def ejecutar_analisis_hidrorriesgo_poligono(
         horton_d8=horton_d8,
     )
 
+    # Manzanas y Edificaciones OSM (para escala barrio / comuna / microcuenca urbana <= 28 km²)
+    if incluir_manzanas_osm:
+        urbano_osm = descargar_manzanas_y_edificaciones_osm(
+            gdf_poligono=gdf_poligono,
+            bbox_wgs84=bbox,
+            calles_geojson=calles.get("geojson_calles"),
+        )
+    else:
+        urbano_osm = {
+            "disponible": False,
+            "origen": "Omitido por el usuario",
+            "edificaciones_polys": [],
+            "manzanas_polys": [],
+            "geojson_edificaciones": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []},
+            "geojson_manzanas": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": []},
+            "stats_urbano": {"n_edificaciones": 0, "n_manzanas": 0, "area_construida_ha": 0.0, "pct_huella_construida": 0.0, "d2d_edificaciones": None, "lacunaridad_edificaciones": None},
+        }
+
     # Panel de 4 mapas sincronizados (2x2) a resolución acorde a `max_dim`
     mapas_png = renderizar_cuatro_mapas_hidromorfologia(
         hidro=hidro,
@@ -1356,6 +1667,7 @@ def ejecutar_analisis_hidrorriesgo_poligono(
         bbox_wgs84=bbox,
         mask_urbano=mask_urb_aligned,
         target_max_dim=max(560, min(1150, int(max_dim))),
+        urbano_osm=urbano_osm,
     )
 
     return {
@@ -1366,6 +1678,7 @@ def ejecutar_analisis_hidrorriesgo_poligono(
         "pixel_size_m": rec_dem["pixel_size_m"],
         "hidro": hidro,
         "calles": calles,
+        "urbano_osm": urbano_osm,
         "fractal": res_frac["metricas_compactas"],
         "fractal_escalado": res_frac["metricas_escaladas"],
         "torrencialidad": torr,
@@ -1428,6 +1741,14 @@ def construir_mapa_hidrorriesgo_folium(
                 url=fmv.WMS_MEDELLIN_ORTOFOTO_2024, name="📸 Ortofoto Medellín 2024 (10 cm)",
                 layers=l_o, fmt="image/png", transparent=False, version="1.3.0",
                 attr="Alcaldía de Medellín", overlay=False, control=True, show=False,
+            ).add_to(m)
+            # Capa oficial Catastro / Manzanas GeoMedellín (WMS opcional activable en LayerControl)
+            wms_cat_url = "https://www.medellin.gov.co/mapas/services/ServiciosCatastro/OPENDATA_Catastro/MapServer/WMSServer"
+            l_cat = fmv._resolver_nombre_capa_wms(wms_cat_url, "0")
+            folium.WmsTileLayer(
+                url=wms_cat_url, name="🏛️ Catastro / Manzanas GeoMedellín (WMS)",
+                layers=l_cat, fmt="image/png", transparent=True, version="1.3.0",
+                attr="GeoMedellín — Alcaldía de Medellín", overlay=True, control=True, show=False, opacity=0.72,
             ).add_to(m)
         except Exception:
             pass
@@ -1501,6 +1822,28 @@ def construir_mapa_hidrorriesgo_folium(
                 tooltip=f"🌊 Flujo D8 · Pend {fl['slope_pct']}% · {fl['z_ini_m']} m → {fl['z_fin_m']} m",
             ).add_to(fg_d8)
         fg_d8.add_to(m)
+
+    # Manzanas y Edificaciones Urbanas (OpenStreetMap)
+    urb_d = res_hr.get("urbano_osm") or {}
+    gj_mz = urb_d.get("geojson_manzanas") or {}
+    if gj_mz.get("features"):
+        fg_mz = folium.FeatureGroup(name=f"🏘️ Manzanas Urbanas OSM ({len(gj_mz['features'])})", show=True)
+        folium.GeoJson(
+            data=gj_mz,
+            style_function=lambda _: {"color": "#d97706", "weight": 1.8, "fillColor": "#fde68a", "fillOpacity": 0.22},
+            tooltip=folium.GeoJsonTooltip(fields=["manzana_id", "n_edificaciones", "area_ha"], aliases=["Manzana #", "Edificaciones:", "Área (ha):"]),
+        ).add_to(fg_mz)
+        fg_mz.add_to(m)
+
+    gj_ed = urb_d.get("geojson_edificaciones") or {}
+    if gj_ed.get("features"):
+        fg_ed = folium.FeatureGroup(name=f"🏢 Edificaciones / Huellas OSM ({len(gj_ed['features'])})", show=True)
+        folium.GeoJson(
+            data=gj_ed,
+            style_function=lambda _: {"color": "#334155", "weight": 0.9, "fillColor": "#64748b", "fillOpacity": 0.45},
+            tooltip=folium.GeoJsonTooltip(fields=["nombre", "tipo", "area_m2"], aliases=["Edificación:", "Uso/Tipo:", "Área (m²):"]),
+        ).add_to(fg_ed)
+        fg_ed.add_to(m)
 
     # Red Vial / Calles + Flechas SVG de sentido de pendiente
     gj_c = res_hr["calles"]["geojson_calles"]

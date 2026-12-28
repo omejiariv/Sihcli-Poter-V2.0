@@ -35,14 +35,12 @@ try:
     from modules import fractal_hydro_runoff as fhr_runoff
     from modules import fractal_matriz_db as fmdb
     from modules import fractal_rainbow_portfolio as fhr_rainbow
-    from modules import fractal_library_ui as flib_ui
 except ImportError:
     import fractal_aleph_ingest as fai
     import fractal_hydro_risk as fhr
     import fractal_hydro_runoff as fhr_runoff
     import fractal_matriz_db as fmdb
     import fractal_rainbow_portfolio as fhr_rainbow
-    import fractal_library_ui as flib_ui
 
 
 # ==============================================================================
@@ -1090,6 +1088,12 @@ def render_hidrorriesgo_y_matriz_maestra(
                 key="fhr_inc_osm",
                 help="Para departamentos grandes (>350 km²) descarga solo vías primarias/secundarias o desactívalo para acelerar.",
             )
+            inc_manz = c4.checkbox(
+                "🏘️ Manzanas y Edif. OSM",
+                value=True,
+                key="fhr_inc_manz",
+                help="Descarga huellas de edificaciones y delimita manzanas urbanas desde OpenStreetMap (activo en barrios, comunas y microcuencas <= 28 km²).",
+            )
             lanzar = c5.button(
                 "🚀 Generar 4 Mapas y Riesgo",
                 type="primary",
@@ -1115,6 +1119,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                                 incluir_calles_osm=bool(inc_osm),
                                 max_dim=int(res_px),
                                 umbral_area_km2=umb_km2_val,
+                                incluir_manzanas_osm=bool(inc_manz),
                             )
                             st.session_state[cache_key] = res_hr
                             st.success(
@@ -1156,6 +1161,24 @@ def render_hidrorriesgo_y_matriz_maestra(
                     f'</div></div>',
                     unsafe_allow_html=True,
                 )
+
+                # Alerta DFI de micro-escala (polígonos < 0.25 km² sobre DEM ~30 m)
+                if sd.get("es_micro_poligono") or float(sd.get("area_km2") or 1.0) < 0.25:
+                    st.warning(
+                        f"🔬 **Nota DFI de Micro-Escala (`{sd['area_km2']:.2f} km²` sobre DEM nativo ~{sd.get('pixel_size_nativo_m', 25.0):.0f} m):** "
+                        f"Un barrio de menos de 25 ha amplifica aritméticamente $C_t$ y Melton ($\\div A$) y no captura caudales aferentes de quebradas externas. "
+                        f"Usa las capas vectoriales de **Calles, Manzanas y Edificaciones OSM** + **Ortofoto Medellín 2024 (10 cm)** en el visor inferior para detalle micro-urbano, "
+                        f"y evalúa la **cuenca `NSS3` o corregimiento completo** para inundación de quebradas."
+                    )
+
+                su = (res_hr.get("urbano_osm") or {}).get("stats_urbano") or {}
+                if (res_hr.get("urbano_osm") or {}).get("disponible"):
+                    u1, u2, u3, u4 = st.columns(4)
+                    u1.metric("🏢 Edificaciones OSM", f"{int(su.get('n_edificaciones', 0)):,}", f"{su.get('area_construida_ha', 0.0):.2f} ha construidas", help="Huellas de edificaciones vectoriales recortadas al polígono desde OpenStreetMap.")
+                    u2.metric("🏘️ Manzanas Delimitadas", f"{int(su.get('n_manzanas', 0)):,}", "OSM Edif. + Vías", help="Manzanas urbanas delimitadas agrupando edificaciones separadas por los ejes viales OSM.")
+                    u3.metric("📐 Huella Construida", f"{su.get('pct_huella_construida', 0.0):.1f}%", "Cobertura edificada real", help="Porcentaje real del polígono ocupado por huellas de techo/edificación OSM.")
+                    u4.metric("🧬 D₂D Trama Edificada", f"{su['d2d_edificaciones']:.3f}" if su.get("d2d_edificaciones") else "N/D", f"Λ={su['lacunaridad_edificaciones']:.2f}" if su.get("lacunaridad_edificaciones") else "Fractal urbano", help="Dimensión fractal y lacunaridad de las edificaciones dentro del barrio/polígono.")
+
 
                 k1, k2, k3, k4, k5, k6 = st.columns(6)
                 k1.metric(
@@ -1292,7 +1315,7 @@ def render_hidrorriesgo_y_matriz_maestra(
                 col_l1, col_r1 = st.columns(2)
                 with col_l1:
                     _render_tarjeta_mapa_2x2(
-                        "🛣️ 1. Red Vial / Calles con Sentido del Agua",
+                        "🛣️ 1. Red Vial, Manzanas y Edificaciones (Sentido del Agua)",
                         "mapa_calles",
                         ley_1,
                         "Panel1_Calles",
@@ -1330,8 +1353,6 @@ def render_hidrorriesgo_y_matriz_maestra(
                     with st.expander(f"🔍 Vista ampliada: {zoom_fb[0]}", expanded=True):
                         st.image(zoom_fb[1], width="stretch")
                         st.markdown(zoom_fb[2], unsafe_allow_html=True)
-
-                flib_ui.render_barra_archivar_panel_2x2(res_hr)
 
                 st.divider()
                 st.markdown("#### 📈 Desglose del Índice de Torrencialidad Morfométrica–Fractal ($I_{TMF}$)")
@@ -1413,6 +1434,27 @@ def render_hidrorriesgo_y_matriz_maestra(
                     width="stretch",
                     help="Exporta los polígonos de corredores de alta potencia erosiva y crecientes súbitas (SPI ≥ P93 en laderas empinadas) para QGIS.",
                 )
+                urb_dl = res_hr.get("urbano_osm") or {}
+                if urb_dl.get("disponible"):
+                    du1, du2 = st.columns(2)
+                    du1.download_button(
+                        f"🏘️ Manzanas Urbanas ({len((urb_dl.get('geojson_manzanas') or {}).get('features', []))} · GeoJSON QGIS)",
+                        data=json.dumps(urb_dl["geojson_manzanas"], ensure_ascii=False).encode("utf-8"),
+                        file_name=f"Manzanas_OSM_{slug_t}.geojson",
+                        mime="application/geo+json",
+                        key="fhr_dl_manz_gj",
+                        width="stretch",
+                        help="Exporta los polígonos de manzanas urbanas delimitadas desde OpenStreetMap para QGIS.",
+                    )
+                    du2.download_button(
+                        f"🏢 Edificaciones / Huellas ({len((urb_dl.get('geojson_edificaciones') or {}).get('features', []))} · GeoJSON QGIS)",
+                        data=json.dumps(urb_dl["geojson_edificaciones"], ensure_ascii=False).encode("utf-8"),
+                        file_name=f"Edificaciones_OSM_{slug_t}.geojson",
+                        mime="application/geo+json",
+                        key="fhr_dl_edif_gj",
+                        width="stretch",
+                        help="Exporta las huellas vectoriales de edificaciones OSM (con área en m² y tipo) para QGIS.",
+                    )
 
                 st_folium(m_hr, width=None, height=620, returned_objects=[], key=f"fhr_folium_{slug_t}")
 
