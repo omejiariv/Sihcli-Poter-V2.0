@@ -266,6 +266,208 @@ def _extraer_titulos_seleccion_plotly(
     return out
 
 
+def _clasificar_cuadrante_sala900(melton: float, itmf: float) -> Tuple[str, str, str, str]:
+    """
+    Clasifica un punto `(Melton, I_TMF)` en uno de los 4 cuadrantes físicos del
+    Diagrama de Riesgos de la Sala 900 · RIE.
+    Retorna `(nombre_cuadrante, color_hex, bg_hex, resumen_corto)`.
+    """
+    if melton >= 0.30 and itmf >= 55.0:
+        return (
+            "Cuadrante Superior Derecho · Zona Crítica Torrencial y Flujos de Detritos",
+            "#dc2626",
+            "#fef2f2",
+            "Relieve muy empinado (M ≥ 0.30) + alta torrencialidad (I_TMF ≥ 55): alta energía gravitacional y rápida concentración de crecientes con arrastre de sedimentos.",
+        )
+    if melton < 0.30 and itmf >= 55.0:
+        return (
+            "Cuadrante Superior Izquierdo · Crecientes Súbitas por Red Densa / Impermeabilización",
+            "#ea580c",
+            "#fff7ed",
+            "Relieve moderado (M < 0.30), pero I_TMF ≥ 55 impulsado por alta densidad de drenaje, encajonamiento estructural o urbanización/impermeabilización.",
+        )
+    if melton >= 0.30 and itmf < 55.0:
+        return (
+            "Cuadrante Inferior Derecho · Ladera Empinada Amortiguada",
+            "#b45309",
+            "#fffbeb",
+            "Alta energía potencial de relieve (M ≥ 0.30), pero torrencialidad contenida (I_TMF < 55) por cobertura natural o menor densidad de red; sensible a deforestación.",
+        )
+    return (
+        "Cuadrante Inferior Izquierdo · Planicie Fluvial / Zona de Inundación Lenta",
+        "#0284c7",
+        "#f0f9ff",
+        "Baja energía de relieve (M < 0.30) y baja torrencialidad súbita (I_TMF < 55): el peligro dominante aquí no es flujo de detritos sino anegamiento o inundación lenta (TWI).",
+    )
+
+
+def _construir_guia_diagrama_sala900_html() -> str:
+    """Genera una guía compacta visual para leer los ejes y los 4 cuadrantes del diagrama Melton vs. I_TMF."""
+    return (
+        '<div style="border:1px solid #cbd5e1;border-left:5px solid #0f766e;border-radius:10px;'
+        'padding:11px 14px;background:#f8fafc;margin:6px 0 12px 0;font-size:0.80rem;color:#1e293b;">'
+        '<div style="font-weight:700;font-size:0.88rem;color:#0f172a;margin-bottom:6px;">'
+        '🧭 ¿Cómo leer el Diagrama de Riesgos (Melton vs. I<sub>TMF</sub>)?</div>'
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;line-height:1.45;">'
+        '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:7px;padding:7px 10px;">'
+        '<b>↔️ Eje Horizontal — Número de Melton (M = ΔZ<sub>km</sub> / √A<sub>km²</sub>):</b><br>'
+        'Mide la <b>energía gravitacional / empinamiento relativo</b> de la cuenca.<br>'
+        '• <b>M &lt; 0.15:</b> planicie o valle fluvial lento (propenso a encharcamiento/inundación).<br>'
+        '• <b>0.15 – 0.30:</b> régimen transicional de crecientes rápidas.<br>'
+        '• <b>M ≥ 0.30 (línea roja):</b> umbral clásico de <b>avenidas torrenciales y flujos de detritos</b>.'
+        '</div>'
+        '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:7px;padding:7px 10px;">'
+        '<b>↕️ Eje Vertical — Índice de Torrencialidad I<sub>TMF</sub> (0–100):</b><br>'
+        'Integra <b>C<sub>t</sub></b>, relieve/Melton, fractalidad <b>D<sub>2D</sub></b>, encajonamiento e impermeabilización.<br>'
+        '• <b>&lt; 30:</b> Baja (flujo amortiguado) · <b>30 – 55:</b> Moderada (vigilancia).<br>'
+        '• <b>55 – 75 (línea naranja):</b> Alta (respuesta súbita).<br>'
+        '• <b>≥ 75:</b> Muy Alta / Crítica (prioridad máxima de gestión).'
+        '</div></div>'
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:0.76rem;line-height:1.40;">'
+        '<div style="background:#fff7ed;border-left:4px solid #ea580c;border-radius:6px;padding:6px 9px;">'
+        '<b style="color:#c2410c;">↖️ Superior Izquierdo (M &lt; 0.30 · I<sub>TMF</sub> ≥ 55):</b> '
+        'Crecientes súbitas impulsadas por red densa, encajonamiento o impermeabilización urbana.</div>'
+        '<div style="background:#fef2f2;border-left:4px solid #dc2626;border-radius:6px;padding:6px 9px;">'
+        '<b style="color:#b91c1c;">↗️ Superior Derecho (M ≥ 0.30 · I<sub>TMF</sub> ≥ 55):</b> '
+        'Zona crítica de <b>avenidas torrenciales y flujos de detritos</b> (alta pendiente + respuesta rápida).</div>'
+        '<div style="background:#f0f9ff;border-left:4px solid #0284c7;border-radius:6px;padding:6px 9px;">'
+        '<b style="color:#0369a1;">↙️ Inferior Izquierdo (M &lt; 0.30 · I<sub>TMF</sub> &lt; 55):</b> '
+        'Planicies fluviales y humedales; los puntos azules indican <b>inundación lenta / anegamiento (TWI alto)</b>.</div>'
+        '<div style="background:#fffbeb;border-left:4px solid #b45309;border-radius:6px;padding:6px 9px;">'
+        '<b style="color:#92400e;">↘️ Inferior Derecho (M ≥ 0.30 · I<sub>TMF</sub> &lt; 55):</b> '
+        'Laderas empinadas hoy amortiguadas por vegetación o menor densidad de red (sensibles a pérdida de bosque).</div>'
+        '</div></div>'
+    )
+
+
+def _construir_interpretacion_seleccion_sala900_html(
+    df_sel: pd.DataFrame,
+    niv_r_sel: str = "",
+) -> str:
+    """
+    Genera una interpretación física personalizada para los puntos seleccionados en el
+    diagrama/selector/tabla de la Sala 900 · RIE, desglosando el eje horizontal (Melton),
+    el eje vertical (I_TMF), el cuadrante, la huella TWI/SPI y la acción recomendada.
+    """
+    if df_sel is None or df_sel.empty:
+        return ""
+
+    # Consolidar 1 ficha por unidad única (sumando sus subtipos multi-amenaza si figura en varias filas)
+    df_u = df_sel.drop_duplicates(subset=["Titulo"]).copy()
+    n_u = len(df_u)
+    bloques: List[str] = []
+
+    if n_u > 5:
+        # Resumen agregado por cuadrante si seleccionaron un grupo grande con lazo/recuadro
+        cont_q: Dict[str, int] = {}
+        for _, r in df_u.iterrows():
+            m_v = float(r["Melton"]) if pd.notna(r.get("Melton")) else 0.0
+            i_v = float(r["I_TMF"]) if pd.notna(r.get("I_TMF")) else 0.0
+            q_nom, _, _, _ = _clasificar_cuadrante_sala900(m_v, i_v)
+            cont_q[q_nom] = cont_q.get(q_nom, 0) + 1
+        res_q = " · ".join(f"<b>{html.escape(k.split('·')[1].strip())}</b>: {v}" for k, v in sorted(cont_q.items(), key=lambda kv: -kv[1]))
+        bloques.append(
+            f'<div style="border:1px solid #cbd5e1;border-left:5px solid #ca8a04;border-radius:9px;'
+            f'padding:9px 13px;background:#fefce8;margin-bottom:8px;font-size:0.81rem;color:#1e293b;">'
+            f'<b>🔎 Resumen del grupo seleccionado ({n_u} unidades):</b> {res_q}. '
+            f'A continuación se detalla la lectura individual de las <b>4 unidades principales</b>:</div>'
+        )
+        df_iter = df_u.sort_values("I_TMF", ascending=False, na_position="last").head(4)
+    else:
+        df_iter = df_u
+
+    es_micro_urb = niv_r_sel in ("barrio_med", "comuna_med")
+
+    for _, r in df_iter.iterrows():
+        tit = html.escape(str(r.get("Titulo") or "Unidad"))
+        m_v = float(r["Melton"]) if pd.notna(r.get("Melton")) else 0.0
+        i_v = float(r["I_TMF"]) if pd.notna(r.get("I_TMF")) else 0.0
+        twi_v = float(r["TWI_pct"]) if pd.notna(r.get("TWI_pct")) else None
+        spi_v = float(r["SPI_pct"]) if pd.notna(r.get("SPI_pct")) else None
+        area_v = float(r["Area_km2"]) if pd.notna(r.get("Area_km2")) else None
+        d2_v = float(r["D2D"]) if pd.notna(r.get("D2D")) else None
+        multi_am = html.escape(str(r.get("Multi_Amenaza") or r.get("Subtipo") or "Riesgo"))
+
+        q_nom, q_col, q_bg, _ = _clasificar_cuadrante_sala900(m_v, i_v)
+
+        # Lectura del eje horizontal (Melton)
+        if m_v < 0.05:
+            lec_m = f"<b>M = {m_v:.3f}</b> (relieve prácticamente plano / llanura aluvial o cenagosa; sin potencial de flujos de detritos, domina retención y flujo lento)."
+        elif m_v < 0.15:
+            lec_m = f"<b>M = {m_v:.3f}</b> (valle suave de baja energía gravitacional; predominan procesos fluviales graduales o acumulación en zonas bajas)."
+        elif m_v < 0.30:
+            lec_m = f"<b>M = {m_v:.3f}</b> (régimen transicional por debajo de 0.30; puede generar crecientes rápidas en aguaceros intensos, con arrastre moderado)."
+        else:
+            lec_m = f"<b>M = {m_v:.3f} ≥ 0.30</b> (supera el umbral clásico de Melton: alta energía gravitacional con susceptibilidad a <b>avenidas torrenciales y flujos de detritos</b>)."
+
+        # Lectura del eje vertical (I_TMF)
+        if i_v >= 75.0:
+            lec_i = f"<b>I<sub>TMF</sub> = {i_v:.1f}/100 (Muy Alta / Crítica)</b>: respuesta hidrológica súbita y tiempo de concentración muy corto; máxima prioridad de intervención."
+        elif i_v >= 55.0:
+            lec_i = f"<b>I<sub>TMF</sub> = {i_v:.1f}/100 (Alta)</b>: alta eficiencia de concentración de escorrentía con picos de caudal pronunciados."
+        elif i_v >= 30.0:
+            lec_i = f"<b>I<sub>TMF</sub> = {i_v:.1f}/100 (Moderada)</b>: respuesta intermedia; vigilar eventos extremos o cambios de uso del suelo."
+        else:
+            lec_i = f"<b>I<sub>TMF</sub> = {i_v:.1f}/100 (Baja)</b>: baja propensión a torrencialidad súbita; el riesgo aquí está gobernado por acumulación/inundación lenta y no por pendiente."
+
+        # Lectura combinada TWI / SPI / contexto
+        det_extra = []
+        if area_v is not None:
+            det_extra.append(f"Área = <b>{area_v:,.2f} km²</b>")
+        if twi_v is not None:
+            det_extra.append(f"Inundación TWI = <b>{twi_v:.2f}%</b>")
+        if spi_v is not None:
+            det_extra.append(f"Potencia erosiva SPI = <b>{spi_v:.2f}%</b>")
+        if d2_v is not None:
+            det_extra.append(f"D<sub>2D</sub> = <b>{d2_v:.3f}</b>")
+        txt_extra = " · ".join(det_extra)
+
+        # Recomendación operativa según cuadrante y TWI
+        if m_v < 0.30 and i_v < 55.0 and (twi_v is not None and twi_v >= 5.0):
+            rec_op = (
+                "Aunque M e I<sub>TMF</sub> son bajos, su <b>TWI elevado</b> revela alta propensión a <b>inundación lenta / anegamiento</b>: "
+                "priorizar conservación de llanuras de inundación, humedales y drenajes naturales (evitar rellenos y ocupación de rondas)."
+            )
+        elif m_v >= 0.30 and i_v >= 55.0:
+            rec_op = (
+                "Priorizar <b>SATC (alertas tempranas en cabeceras)</b>, restauración boscosa en partes altas (SbN), "
+                "bioingeniería en corredores SPI y control de ocupación sobre abanicos torrenciales."
+            )
+        elif m_v < 0.30 and i_v >= 55.0:
+            rec_op = (
+                "Priorizar <b>SUDS (drenaje urbano sostenible)</b>, desacople de superficies impermeables, "
+                "ampliación de secciones hidráulicas y recuperación de retiros de quebrada."
+            )
+        else:
+            rec_op = (
+                "Proteger la cobertura vegetal existente en laderas empinadas (PSA / acuerdos de conservación) para evitar "
+                "que la deforestación eleve el I<sub>TMF</sub> hacia la zona crítica."
+            )
+
+        nota_micro = (
+            " <i>(Nota micro-urbana: en polígonos pequeños de barrio, contrastar siempre con la cuenca NSS3 completa para evaluar crecientes externas.)</i>"
+            if (es_micro_urb and area_v is not None and area_v < 0.25)
+            else ""
+        )
+
+        bloques.append(
+            f'<div style="border:1px solid #cbd5e1;border-left:5px solid {q_col};border-radius:10px;'
+            f'padding:10px 14px;background:{q_bg};margin-bottom:8px;">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:5px;">'
+            f'<span style="font-weight:700;font-size:0.88rem;color:#0f172a;">⭐ Lectura del Punto: {tit}</span>'
+            f'<span style="font-size:0.72rem;font-weight:700;color:{q_col};background:#ffffff;padding:2px 9px;border-radius:999px;border:1px solid {q_col}55;">'
+            f'{html.escape(q_nom)} · {multi_am}</span></div>'
+            f'<ul style="margin:0;padding-left:18px;font-size:0.80rem;color:#1e293b;line-height:1.50;">'
+            f'<li><b>↔️ Eje Horizontal (Melton):</b> {lec_m}</li>'
+            f'<li><b>↕️ Eje Vertical (I<sub>TMF</sub>):</b> {lec_i}</li>'
+            + (f'<li><b>📊 Perfil complementario:</b> {txt_extra}.</li>' if txt_extra else '')
+            + f'<li><b>🌈 Orientación de gestión:</b> {rec_op}{nota_micro}</li>'
+            f'</ul></div>'
+        )
+
+    return "".join(bloques)
+
+
 def _render_galeria_tarjetas(
     df_sub: pd.DataFrame,
     max_cards: int = 9,
@@ -945,9 +1147,9 @@ def render_biblioteca_alejandria(
                         base_c = col_map_r.get(st_k, "#dc2626")
                         # Si hay selección manual/tabla, destacar visualmente sin cambiar número de trazas
                         if sel_externa:
-                            sizes_g = [15 if t in sel_titulos else 8 for t in tits_g]
+                            sizes_g = [18 if t in sel_titulos else 8 for t in tits_g]
                             cols_g = ["#facc15" if t in sel_titulos else base_c for t in tits_g]
-                            lw_g = [2.2 if t in sel_titulos else 0.6 for t in tits_g]
+                            lw_g = [2.8 if t in sel_titulos else 0.6 for t in tits_g]
                             lc_g = ["#0f172a" if t in sel_titulos else "#0f172a" for t in tits_g]
                         else:
                             sizes_g = 9
@@ -978,14 +1180,14 @@ def render_biblioteca_alejandria(
                     fig_r.add_hline(y=55.0, line_dash="dot", line_color="#ea580c", annotation_text="I_TMF = 55")
                     xaxis_cfg = dict(title="Número de Melton (M)", range=[0.0, 0.65]) if acotar_mel else dict(title="Número de Melton (M)")
                     fig_r.update_layout(
-                        title=f"Diagrama de Riesgos ({niv_r_sel}): haz clic o arrastra recuadro/lazo",
+                        title=f"Diagrama Melton vs. I_TMF ({niv_r_sel})",
                         xaxis=xaxis_cfg,
                         yaxis_title="Índice de Torrencialidad I_TMF (0–100)",
                         clickmode="event+select",
                         dragmode="select",
                         height=450,
                         legend=dict(orientation="h", yanchor="bottom", y=-0.26, xanchor="center", x=0.5),
-                        margin=dict(l=14, r=14, t=42, b=52),
+                        margin=dict(l=14, r=14, t=48, b=52),
                     )
                     try:
                         ev_diag = st.plotly_chart(
@@ -1120,8 +1322,17 @@ def render_biblioteca_alejandria(
                 if sel_titulos:
                     df_sel_show = df_rv_ord[df_rv_ord["Titulo"].astype(str).isin(sel_titulos)]
                     cols_s9 = [c for c in ("Titulo", "Subtipo", "Multi_Amenaza", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "Lat", "Lon", "Notas") if c in df_sel_show.columns]
+                    st.markdown(
+                        _construir_interpretacion_seleccion_sala900_html(df_sel_show, niv_r_sel=niv_r_sel),
+                        unsafe_allow_html=True,
+                    )
                     st.success(f"⭐ **{len(df_sel_show)} registro(s) iluminados** en amarillo en el mapa y el diagrama:")
                     st.dataframe(df_sel_show[cols_s9], width="stretch", hide_index=True, height=min(240, 48 + 35 * len(df_sel_show)))
+                else:
+                    st.info("💡 **Selecciona un punto** en el diagrama, en el selector superior o en la tabla inferior para obtener su **interpretación física automática** del Número de Melton (eje horizontal) y del Índice $I_{TMF}$ (eje vertical).")
+
+                with st.expander("🧭 Guía de interpretación del diagrama: ¿Qué significa cada eje y cada cuadrante?", expanded=(not bool(sel_titulos))):
+                    st.markdown(_construir_guia_diagrama_sala900_html(), unsafe_allow_html=True)
 
             st.caption("💡 También puedes marcar una o varias filas en la tabla de abajo para iluminarlas al instante en amarillo sobre el mapa.")
             cols_r = [c for c in ("Signatura", "Subtipo", "Multi_Amenaza", "Titulo", "Nivel_Unidad", "SZH", "Cod_NSS3", "Area_km2", "I_TMF", "Melton", "TWI_pct", "SPI_pct", "D2D", "Notas") if c in df_rv_ord.columns]
