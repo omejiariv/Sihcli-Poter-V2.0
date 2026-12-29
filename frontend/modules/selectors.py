@@ -646,11 +646,15 @@ def renderizar_menu_navegacion(pagina_actual):
     renderizar_telemetria_aleph()
     
     st.sidebar.markdown("<br>", unsafe_allow_html=True)
-    if st.sidebar.button("🧹 Purgar Memoria y Caché", width="stretch", key="btn_purga_global_aleph"):
-        st.session_state.clear()
-        st.cache_data.clear()
-        st.rerun()
-
+    # 🟢 INDICADOR DISCRETO MODO OFFLINE-FIRST (EL ALEPH)
+    try:
+        from modules.aleph_fast_loader import renderizar_indicador_offline_sidebar as _render_off_sb
+        _render_off_sb()
+    except Exception:
+        if st.sidebar.button("🧹 Purgar Sesión RAM", width="stretch", key="btn_purga_global_aleph"):
+            st.session_state.clear()
+            st.cache_data.clear()
+            st.rerun()
 # ====================================================================
 # ☁️ CONEXIÓN A SUPABASE Y DEMÁS FUNCIONES
 # ====================================================================

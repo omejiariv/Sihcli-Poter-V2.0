@@ -513,20 +513,29 @@ def sincronizar_poligono_rapido_en_sesion(
 def listar_catalogo_medellin_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 8,
+    forzar_refresco: bool = False,
 ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, List[Dict[str, str]]]]:
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, "_catalogo_medellin.json")
 
-    try:
-        if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 40:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-            b_c = cached.get("barrios") or {}
-            c_c = cached.get("comunas") or {}
-            if b_c and c_c:
-                return b_c, c_c
-    except Exception:
-        pass
+    def _leer_med_disco() -> Tuple[Dict[str, Dict[str, str]], Dict[str, List[Dict[str, str]]]]:
+        try:
+            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 40:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    cached = json.load(f)
+                b_c = cached.get("barrios") or {}
+                c_c = cached.get("comunas") or {}
+                if b_c and c_c:
+                    return b_c, c_c
+        except Exception:
+            pass
+        return {}, {}
+
+    if not forzar_refresco:
+        b_d, c_d = _leer_med_disco()
+        if b_d and c_d:
+            return b_d, c_d
+
 
     try:
         from sqlalchemy import text
@@ -565,41 +574,53 @@ def listar_catalogo_medellin_rapido(
         comunas = dict(sorted(comunas.items()))
         if barrios or comunas:
             try:
-                with open(cache_path, "w", encoding="utf-8") as f:
+                tmp_p = cache_path + ".tmp"
+                with open(tmp_p, "w", encoding="utf-8") as f:
                     json.dump({"barrios": barrios, "comunas": comunas}, f, ensure_ascii=False)
+                os.replace(tmp_p, cache_path)
             except Exception:
                 pass
             return barrios, comunas
     except Exception:
         pass
 
-    return {}, {}
+    # Si forzar_refresco falló por señal débil, conserva y sirve el archivo intacto del disco
+    return _leer_med_disco() if forzar_refresco else ({}, {})
 
 
 def listar_indice_veredas_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 12,
+    forzar_refresco: bool = False,
 ) -> Any:
     import pandas as pd
 
-    mem_hit = _MEM_CACHE_CATALOGOS.get("veredas")
-    if isinstance(mem_hit, pd.DataFrame) and not mem_hit.empty:
-        return mem_hit
+    if not forzar_refresco:
+        mem_hit = _MEM_CACHE_CATALOGOS.get("veredas")
+        if isinstance(mem_hit, pd.DataFrame) and not mem_hit.empty:
+            return mem_hit
 
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, "_indice_veredas.json")
 
-    try:
-        if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 20:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data_d = json.load(f)
-            if isinstance(data_d, list) and data_d:
-                df_d = pd.DataFrame(data_d)
-                if {"nomb_mpio", "nombre_ver"}.issubset(df_d.columns) and not df_d.empty:
-                    _MEM_CACHE_CATALOGOS["veredas"] = df_d
-                    return df_d
-    except Exception:
-        pass
+    def _leer_ver_disco() -> Any:
+        try:
+            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 20:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data_d = json.load(f)
+                if isinstance(data_d, list) and data_d:
+                    df_d = pd.DataFrame(data_d)
+                    if {"nomb_mpio", "nombre_ver"}.issubset(df_d.columns) and not df_d.empty:
+                        _MEM_CACHE_CATALOGOS["veredas"] = df_d
+                        return df_d
+        except Exception:
+            pass
+        return pd.DataFrame()
+
+    if not forzar_refresco:
+        df_d = _leer_ver_disco()
+        if not df_d.empty:
+            return df_d
 
     filas_ok: List[Dict[str, str]] = []
     try:
@@ -643,39 +664,50 @@ def listar_indice_veredas_rapido(
         df_out = pd.DataFrame(filas_ok)
         _MEM_CACHE_CATALOGOS["veredas"] = df_out
         try:
-            with open(cache_path, "w", encoding="utf-8") as f:
+            tmp_p = cache_path + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as f:
                 json.dump(filas_ok, f, ensure_ascii=False)
+            os.replace(tmp_p, cache_path)
         except Exception:
             pass
         return df_out
 
-    return pd.DataFrame()
+    return _leer_ver_disco() if forzar_refresco else pd.DataFrame()
 
 
 def listar_catalogo_cuencas_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 12,
+    forzar_refresco: bool = False,
 ) -> Any:
     import pandas as pd
 
-    mem_hit = _MEM_CACHE_CATALOGOS.get("cuencas")
-    if isinstance(mem_hit, pd.DataFrame) and not mem_hit.empty:
-        return mem_hit
+    if not forzar_refresco:
+        mem_hit = _MEM_CACHE_CATALOGOS.get("cuencas")
+        if isinstance(mem_hit, pd.DataFrame) and not mem_hit.empty:
+            return mem_hit
 
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, "_catalogo_cuencas.json")
 
-    try:
-        if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 20:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data_c = json.load(f)
-            if isinstance(data_c, list) and data_c:
-                df_c = pd.DataFrame(data_c)
-                if not df_c.empty:
-                    _MEM_CACHE_CATALOGOS["cuencas"] = df_c
-                    return df_c
-    except Exception:
-        pass
+    def _leer_cue_disco() -> Any:
+        try:
+            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 20:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data_c = json.load(f)
+                if isinstance(data_c, list) and data_c:
+                    df_c = pd.DataFrame(data_c)
+                    if not df_c.empty:
+                        _MEM_CACHE_CATALOGOS["cuencas"] = df_c
+                        return df_c
+        except Exception:
+            pass
+        return pd.DataFrame()
+
+    if not forzar_refresco:
+        df_c = _leer_cue_disco()
+        if not df_c.empty:
+            return df_c
 
     try:
         from sqlalchemy import text
@@ -704,15 +736,17 @@ def listar_catalogo_cuencas_rapido(
                 df_out = pd.DataFrame(recs)
                 _MEM_CACHE_CATALOGOS["cuencas"] = df_out
                 try:
-                    with open(cache_path, "w", encoding="utf-8") as f:
+                    tmp_p = cache_path + ".tmp"
+                    with open(tmp_p, "w", encoding="utf-8") as f:
                         json.dump(recs, f, ensure_ascii=False)
+                    os.replace(tmp_p, cache_path)
                 except Exception:
                     pass
                 return df_out
     except Exception:
         pass
 
-    return pd.DataFrame()
+    return _leer_cue_disco() if forzar_refresco else pd.DataFrame()
 
 
 # ==============================================================================
@@ -904,6 +938,7 @@ def cargar_sql_postgis_con_cache_disco(
     cache_dir: str = CACHE_DIR_DEFAULT,
     ttl_dias: float = 7.0,
     timeout_s: int = 55,
+    forzar_refresco: bool = False,
 ) -> Optional[gpd.GeoDataFrame]:
     """
     Ejecuta una consulta espacial `SELECT ...` en PostGIS con caché persistente en disco:
@@ -913,9 +948,10 @@ def cargar_sql_postgis_con_cache_disco(
          `gpd.read_postgis` con `statement_timeout` y persiste en `.cache_aleph_poligonos/`.
       3. Si la red falla, sirve automáticamente el caché expirado local (modo offline).
     """
-    gdf_hit = leer_cache_sql_disco(query_sql, geom_col=geom_col, cache_dir=cache_dir, ttl_dias=ttl_dias, permitir_expirado=False)
-    if gdf_hit is not None and not gdf_hit.empty:
-        return gdf_hit
+    if not forzar_refresco:
+        gdf_hit = leer_cache_sql_disco(query_sql, geom_col=geom_col, cache_dir=cache_dir, ttl_dias=ttl_dias, permitir_expirado=False)
+        if gdf_hit is not None and not gdf_hit.empty:
+            return gdf_hit
 
     try:
         from sqlalchemy import text
@@ -936,3 +972,280 @@ def cargar_sql_postgis_con_cache_disco(
         print(f"[aleph_fast_loader] Aviso cargando SQL ({str(query_sql)[:60]}): {exc}")
 
     return leer_cache_sql_disco(query_sql, geom_col=geom_col, cache_dir=cache_dir, ttl_dias=ttl_dias, permitir_expirado=True)
+
+
+# ==============================================================================
+# INDICADOR DISCRETO MODO OFFLINE-FIRST Y REFRESCO CONTROLADO (SIDEBAR EL ALEPH)
+# ==============================================================================
+CAPAS_BASE_SQL_OFICIALES: List[Tuple[str, str, str]] = [
+    (
+        "Estaciones",
+        "SELECT id_estacion, nombre AS nom_est, altitud AS alt_est, municipio, departamento AS depto_region, geom as geometry FROM estaciones",
+        "geometry",
+    ),
+    ("Municipios", "SELECT * FROM municipios", "geometry"),
+    ("Cuencas", "SELECT * FROM cuencas", "geometry"),
+    ("Predios", "SELECT * FROM predios", "geometry"),
+]
+
+
+def obtener_resumen_cache_disco(cache_dir: str = CACHE_DIR_DEFAULT) -> Dict[str, Any]:
+    """
+    Inspecciona `.cache_aleph_poligonos/` en <0.002 s (0 red) y devuelve el estado
+    del Modo Offline-First: capas base SQL, catálogos, demografía DANE y polígonos.
+    """
+    res: Dict[str, Any] = {
+        "activo": False,
+        "cache_dir": cache_dir,
+        "n_capas_base": 0,
+        "n_catalogos": 0,
+        "tiene_dane": False,
+        "tiene_proporciones": False,
+        "n_poligonos": 0,
+        "total_archivos": 0,
+        "tamano_mb": 0.0,
+        "ultimo_refresco_str": "Sin datos locales",
+    }
+    if not os.path.isdir(cache_dir):
+        return res
+
+    total_bytes = 0
+    max_mtime = 0.0
+    catalogos_set = {"_catalogo_medellin.json", "_indice_veredas.json", "_catalogo_cuencas.json"}
+    sql_stems = set()
+
+    try:
+        for fn in os.listdir(cache_dir):
+            if fn.endswith(".tmp"):
+                continue
+            fp = os.path.join(cache_dir, fn)
+            if not os.path.isfile(fp):
+                continue
+            sz = os.path.getsize(fp)
+            if sz <= 20:
+                continue
+            total_bytes += sz
+            res["total_archivos"] += 1
+            mt = os.path.getmtime(fp)
+            if mt > max_mtime:
+                max_mtime = mt
+
+            low = fn.lower()
+            if low in catalogos_set:
+                res["n_catalogos"] += 1
+            elif low.startswith("sql_") and (low.endswith(".parquet") or low.endswith(".geojson.gz")):
+                stem = low.replace(".geojson.gz", "").replace(".parquet", "")
+                sql_stems.add(stem)
+            elif low == "dane_poblacion_1985_2042_norm.parquet":
+                res["tiene_dane"] = True
+            elif low == "cuencas_mpios_proporcion.csv":
+                res["tiene_proporciones"] = True
+            elif low.endswith(".geojson"):
+                res["n_poligonos"] += 1
+
+        res["n_capas_base"] = len(sql_stems)
+        res["tamano_mb"] = round(total_bytes / (1024.0 * 1024.0), 2)
+        res["activo"] = (res["n_capas_base"] > 0 or res["n_catalogos"] > 0 or res["tiene_dane"] or res["n_poligonos"] > 0)
+        if max_mtime > 0:
+            from datetime import datetime
+            res["ultimo_refresco_str"] = datetime.fromtimestamp(max_mtime).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+
+    return res
+
+
+def refrescar_caches_locales_controlado(
+    cache_dir: str = CACHE_DIR_DEFAULT,
+    incluir_capas_base: bool = False,
+    incluir_demografia: bool = False,
+    timeout_s: int = 45,
+) -> Dict[str, Any]:
+    """
+    Actualiza de forma segura los cachés locales en disco SIN borrar archivos previos:
+    cada recurso se escribe en `.tmp` y solo reemplaza al archivo existente si la
+    descarga desde Supabase/PostGIS tiene éxito y retorna datos no vacíos.
+    """
+    ok_items: List[str] = []
+    fail_items: List[str] = []
+    t0 = time.time()
+
+    def _mt(path_f: str) -> float:
+        return os.path.getmtime(path_f) if os.path.isfile(path_f) else 0.0
+
+    # 1) Catálogos ligeros (~150 KB en total) — verifica mtime real para distinguir descarga nueva vs. respaldo intacto
+    p_med = os.path.join(cache_dir, "_catalogo_medellin.json")
+    mt_med0 = _mt(p_med)
+    try:
+        b, c = listar_catalogo_medellin_rapido(cache_dir=cache_dir, timeout_s=10, forzar_refresco=True)
+        if (b or c) and (_mt(p_med) > mt_med0):
+            ok_items.append(f"Medellín ({len(b)}b/{len(c)}c)")
+        else:
+            fail_items.append("Medellín")
+    except Exception:
+        fail_items.append("Medellín")
+
+    p_ver = os.path.join(cache_dir, "_indice_veredas.json")
+    mt_ver0 = _mt(p_ver)
+    try:
+        dv = listar_indice_veredas_rapido(cache_dir=cache_dir, timeout_s=15, forzar_refresco=True)
+        if dv is not None and not dv.empty and (_mt(p_ver) > mt_ver0):
+            ok_items.append(f"Veredas ({len(dv):,})")
+        else:
+            fail_items.append("Veredas")
+    except Exception:
+        fail_items.append("Veredas")
+
+    p_cue = os.path.join(cache_dir, "_catalogo_cuencas.json")
+    mt_cue0 = _mt(p_cue)
+    try:
+        dc = listar_catalogo_cuencas_rapido(cache_dir=cache_dir, timeout_s=15, forzar_refresco=True)
+        if dc is not None and not dc.empty and (_mt(p_cue) > mt_cue0):
+            ok_items.append(f"Cuencas cat. ({len(dc):,})")
+        else:
+            fail_items.append("Cuencas cat.")
+    except Exception:
+        fail_items.append("Cuencas cat.")
+
+    # 2) Capas Base PostGIS (opcional)
+    if incluir_capas_base:
+        for nom, q, gc in CAPAS_BASE_SQL_OFICIALES:
+            p_pq, p_gz = _ruta_cache_sql_base(q, geom_col=gc, cache_dir=cache_dir)
+            mt_s0 = max(_mt(p_pq), _mt(p_gz))
+            try:
+                g = cargar_sql_postgis_con_cache_disco(
+                    q, geom_col=gc, cache_dir=cache_dir, timeout_s=timeout_s, forzar_refresco=True
+                )
+                if g is not None and not g.empty and (max(_mt(p_pq), _mt(p_gz)) > mt_s0):
+                    ok_items.append(f"{nom} ({len(g):,})")
+                else:
+                    fail_items.append(nom)
+            except Exception:
+                fail_items.append(nom)
+
+    # 3) Demografía DANE + Proporciones (opcional — se fuerza moviendo mtime solo si descarga OK)
+    if incluir_demografia:
+        try:
+            import requests
+            from io import BytesIO
+            import pandas as pd
+
+            url_pq = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/sihcli_maestros/Poblacion_Colombia_1985_2042_Optimizado.parquet"
+            r_pq = requests.get(url_pq, timeout=30)
+            if r_pq.status_code == 200 and len(r_pq.content) > 1024:
+                p_norm = os.path.join(cache_dir, "dane_poblacion_1985_2042_norm.parquet")
+                # Re-usar normalización de demografia_tools si está disponible
+                try:
+                    from modules.utils import normalizar_texto as _nt
+                except Exception:
+                    _nt = lambda x: str(x).lower().strip()
+                df = pd.read_parquet(BytesIO(r_pq.content))
+                cols_b = {"DPNOM": "depto_nom", "DPMP": "municipio", "AÑO": "año", "AREA_GEOGRAFICA": "area_geografica"}
+                for co in list(df.columns):
+                    cu = str(co).strip().upper()
+                    if cu in cols_b:
+                        df = df.rename(columns={co: cols_b[cu]})
+                df.columns = df.columns.str.lower()
+                if "depto_nom" in df.columns:
+                    df["dpto_norm"] = df["depto_nom"].map({v: _nt(v) for v in df["depto_nom"].dropna().unique()}).fillna("")
+                if "municipio" in df.columns:
+                    df["mun_norm"] = df["municipio"].map({v: _nt(v) for v in df["municipio"].dropna().unique()}).fillna("")
+                if "area_geografica" in df.columns:
+                    def _cl(x: Any) -> str:
+                        s = str(x).lower()
+                        if "cabecera" in s or "urban" in s: return "urbana"
+                        if "rural" in s or "centros" in s or "resto" in s: return "rural"
+                        return "total"
+                    df["area_geografica"] = df["area_geografica"].map({v: _cl(v) for v in df["area_geografica"].dropna().unique()}).fillna("total")
+                tmp_p = p_norm + ".tmp"
+                df.to_parquet(tmp_p, compression="snappy", index=False)
+                os.replace(tmp_p, p_norm)
+                ok_items.append(f"DANE ({len(df):,})")
+            else:
+                fail_items.append("DANE")
+        except Exception:
+            fail_items.append("DANE")
+
+    return {
+        "ok": ok_items,
+        "fail": fail_items,
+        "duracion_s": round(time.time() - t0, 1),
+    }
+
+
+def renderizar_indicador_offline_sidebar() -> None:
+    """
+    Renderiza en `st.sidebar` un indicador discreto del Modo Offline-First y controles
+    separados para:
+      1) Refrescar cachés locales de forma controlada (sin borrar el disco).
+      2) Limpiar solo la sesión RAM de Streamlit (conservando `.cache_aleph_poligonos/`).
+    """
+    import streamlit as st
+
+    info = obtener_resumen_cache_disco()
+    if info["activo"]:
+        partes_lbl = []
+        if info["n_capas_base"]:
+            partes_lbl.append(f"{info['n_capas_base']} base")
+        if info["n_catalogos"]:
+            partes_lbl.append(f"{info['n_catalogos']} cat.")
+        if info["tiene_dane"]:
+            partes_lbl.append("DANE")
+        resumen_corto = " + ".join(partes_lbl) if partes_lbl else f"{info['n_poligonos']} polígonos"
+        titulo_exp = f"🟢 Offline-First · {resumen_corto} ({info['tamano_mb']:.1f} MB)"
+    else:
+        titulo_exp = "🟡 Modo En Línea · Sin caché local"
+
+    with st.sidebar.expander(titulo_exp, expanded=False):
+        st.caption(
+            f"Caché SSD persistente (`.cache_aleph_poligonos/`) · Última act.: **{info['ultimo_refresco_str']}**"
+        )
+        c_m1, c_m2 = st.columns(2)
+        c_m1.markdown(
+            f"<div style='font-size:0.76rem;line-height:1.45;'>"
+            f"• Capas base SQL: <b>{info['n_capas_base']}/4</b><br>"
+            f"• Catálogos Aleph: <b>{info['n_catalogos']}/3</b></div>",
+            unsafe_allow_html=True,
+        )
+        c_m2.markdown(
+            f"<div style='font-size:0.76rem;line-height:1.45;'>"
+            f"• Demografía DANE: <b>{'✅' if info['tiene_dane'] else '⏳'}</b><br>"
+            f"• Polígonos SSD: <b>{info['n_poligonos']}</b></div>",
+            unsafe_allow_html=True,
+        )
+
+        inc_base = st.checkbox(
+            "Incluir capas base SQL (estaciones, mpios, cuencas, predios) y DANE",
+            value=False,
+            key="aleph_chk_refresh_base",
+            help="Solo márcalo si tienes buena señal: vuelve a sincronizar desde PostGIS/Storage y reemplaza cada archivo únicamente si la descarga termina bien.",
+        )
+
+        if st.button(
+            "🔄 Refrescar Cachés Locales",
+            width="stretch",
+            key="btn_refresh_caches_locales_aleph",
+            help="Sincroniza catálogos (y opcionalmente capas base) desde Supabase sin borrar tus archivos del disco si falla la conexión.",
+        ):
+            with st.spinner("Sincronizando cachés locales (sin borrar respaldo en disco)..."):
+                rep = refrescar_caches_locales_controlado(
+                    incluir_capas_base=bool(inc_base),
+                    incluir_demografia=bool(inc_base),
+                )
+            if rep["ok"]:
+                st.cache_data.clear()
+                st.success(f"✅ Actualizado ({rep['duracion_s']}s): {', '.join(rep['ok'])}")
+            if rep["fail"]:
+                st.warning(f"⚠️ Conservados desde disco (sin red): {', '.join(rep['fail'])}")
+            if rep["ok"]:
+                st.rerun()
+
+        if st.button(
+            "🧹 Purgar Sesión RAM (conserva disco)",
+            width="stretch",
+            key="btn_purga_global_aleph",
+            help="Reinicia las variables en RAM y caché volátil de Streamlit manteniendo intactos los archivos .parquet/.json del disco.",
+        ):
+            st.session_state.clear()
+            st.cache_data.clear()
+            st.rerun()
