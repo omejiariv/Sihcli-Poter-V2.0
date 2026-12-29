@@ -1276,6 +1276,12 @@ def render_humedales_y_acuiferos_ui(
                         umbral_gwp_alto=float(u_gwp),
                     )
                     st.session_state[ck] = res_gw
+                    # 🔗 PUENTE SBN/PSA: PUBLICAR FASE 7D
+                    try:
+                        from modules.fractal_sbn_bridge import publicar_en_puente_7d as _pub_7d
+                        _pub_7d(st.session_state, res_gw, nombre_territorio)
+                    except Exception:
+                        pass
                 except Exception as exc:
                     st.error(f"Error durante el análisis hidro-subterráneo: {exc}")
 

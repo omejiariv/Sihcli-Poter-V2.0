@@ -1835,6 +1835,12 @@ def render_geofractal_y_extremos_ui(
                         percentil_knickpoint=float(pct_kp),
                     )
                     st.session_state[ck] = res_7c
+                    # 🔗 PUENTE SBN/PSA: PUBLICAR FASE 7C
+                    try:
+                        from modules.fractal_sbn_bridge import publicar_en_puente_7c as _pub_7c
+                        _pub_7c(st.session_state, res_7c, nombre_territorio)
+                    except Exception:
+                        pass
                 except Exception as exc:
                     st.error(f"Error en el motor Geo-Fractal: {exc}")
 

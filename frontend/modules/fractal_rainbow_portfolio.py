@@ -655,6 +655,13 @@ def construir_reporte_html_portafolio(port: Dict[str, Any], sim_runoff: Optional
             f"</tr>"
         )
 
+    _bloque_puente_7cd_html = ''
+    try:
+        from modules.fractal_sbn_bridge import cargar_estado_puente_7cd as _c_p7, construir_tarjeta_puente_arcoiris_html as _h_p7
+        _p7_st = _c_p7(None, nombre_territorio_actual=str(port.get('territorio') or ''))
+        _bloque_puente_7cd_html = _h_p7(_p7_st, nombre_territorio=str(port.get('territorio') or ''))
+    except Exception:
+        _bloque_puente_7cd_html = ''
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -682,6 +689,7 @@ def construir_reporte_html_portafolio(port: Dict[str, Any], sim_runoff: Optional
   <div class="sub">SIHCLI-POTER · Soluciones Verdes (SbN), Azules (SUDS), Híbridas (SbE), Grises Estratégicas y Amarillas (Gobernanza/SATC) · {_esc(fecha)}</div>
   <div class="ejes">{cards_ejes}</div>
   {construir_caja_sintesis_ejecutiva_html(port, sim_runoff=sim_runoff)}
+  {_bloque_puente_7cd_html}
   <table>
     <thead><tr><th>Familia Arcoíris</th><th>Solución y Disparador Territorial</th><th>Prioridad</th><th>Amenaza Principal</th><th>Meta Física Indicativa</th><th>Efecto Hidrológico Esperado</th><th>Horizonte · Costo</th></tr></thead>
     <tbody>{trs}</tbody>
@@ -754,6 +762,15 @@ def render_portafolio_arcoiris_ui(
     # Caja de Síntesis Ejecutiva Integrada (Fase 6D + Fase 6E — "cereza del pastel")
     st.markdown(construir_caja_sintesis_ejecutiva_html(port, sim_runoff=sim_runoff), unsafe_allow_html=True)
 
+    # 🔗 PUENTE SBN/PSA: TARJETA 7C/7D EN PORTAFOLIO ARCOIRIS
+    try:
+        from modules.fractal_sbn_bridge import cargar_estado_puente_7cd as _c_p7u, construir_tarjeta_puente_arcoiris_html as _h_p7u
+        _p7_ui = _c_p7u(st.session_state, nombre_territorio_actual=nom_t)
+        _html_p7_ui = _h_p7u(_p7_ui, nombre_territorio=nom_t)
+        if _html_p7_ui:
+            st.markdown(_html_p7_ui, unsafe_allow_html=True)
+    except Exception:
+        pass
     # Gráficos: Perfil de Amenazas (3 ejes) + Mix Arcoíris recomendado
     c_g1, c_g2 = st.columns([1.05, 1.35])
     with c_g1:

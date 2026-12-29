@@ -2285,6 +2285,14 @@ with st.spinner("Sincronizando inventario predial de Supabase..."):
     st.subheader(f"🎯 Inteligencia de Negociación: Priorización Predial ({nombre_zona})")
     st.markdown("Cruza las necesidades de restauración riparia con la estructura predial alojada en la nube para identificar qué propiedades priorizar.")
 
+
+    # 🔗 PUENTE FASES 7C/7D -> PREDIOS ELEGIBLES SbN/PSA
+    try:
+        from modules.fractal_sbn_bridge import render_puente_7cd_en_toma_decisiones as _render_sbn_br
+        _render_sbn_br(gdf_zona, nombre_zona)
+    except Exception:
+        pass
+
     rios_strahler_crudos = st.session_state.get('gdf_rios')
     buffer_m = st.session_state.get('buffer_m_ripario', None) 
     rios_strahler = None
