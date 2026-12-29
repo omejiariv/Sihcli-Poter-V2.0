@@ -1923,6 +1923,76 @@ def construir_mapa_hidrorriesgo_folium(
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
     folium.LayerControl(collapsed=False, position="topright").add_to(m)
     m.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]], padding=(16, 16))
+
+    try:
+        from modules import fractal_wms_legend as fwl
+    except ImportError:
+        import fractal_wms_legend as fwl
+
+    secciones_hr = [
+        {
+            "titulo": "🌊 Red de Drenaje D8 (Horton-Strahler)",
+            "match": "Drenaje",
+            "visible_inicial": bool(gj_d8.get("features")),
+            "items": [
+                {"color": "#38bdf8", "forma": "line", "label": "Orden 1–2 (Cabeceras y tributarios)"},
+                {"color": "#0284c7", "forma": "line", "label": "Orden 3–4 (Cauces intermedios)"},
+                {"color": "#1e3a8a", "forma": "line", "label": "Orden 5–6 (Cauce principal)"},
+                {"color": "#38bdf8", "borde": "#0c4a6e", "forma": "triangle", "label": "Flecha = sentido exacto aguas abajo"},
+            ],
+        },
+        {
+            "titulo": "🛣️ Calles por Pendiente Longitudinal",
+            "match": "Calles",
+            "visible_inicial": bool(gj_c.get("features")),
+            "items": [
+                {"color": "#0284c7", "forma": "line", "label": "Suave (< 3% · posible encharcamiento)"},
+                {"color": "#d97706", "forma": "line", "label": "Moderada (3 – 8%)"},
+                {"color": "#ea580c", "forma": "line", "label": "Alta (8 – 15% · escorrentía rápida)"},
+                {"color": "#b91c1c", "forma": "line", "label": "Torrencial (> 15% · alta energía)"},
+            ],
+        },
+        {
+            "titulo": "💧 Zonas Críticas de Inundación (TWI)",
+            "match": "TWI",
+            "visible_inicial": bool(gj_in.get("features")),
+            "items": [
+                {"color": "#06b6d4", "borde": "#0891b2", "forma": "box", "label": "Convergencia / anegamiento (TWI ≥ P90)"},
+            ],
+        },
+        {
+            "titulo": "⚡ Corredores de Creciente (SPI)",
+            "match": "SPI",
+            "visible_inicial": bool(gj_to.get("features")),
+            "items": [
+                {"color": "#ef4444", "borde": "#b91c1c", "forma": "box", "label": "Alta potencia erosiva / torrencialidad"},
+            ],
+        },
+        {
+            "titulo": "🏘️ Trama Urbana (OSM)",
+            "match": "Manzanas",
+            "visible_inicial": bool(gj_mz.get("features")),
+            "items": [
+                {"color": "#fde68a", "borde": "#d97706", "forma": "box", "label": "Manzanas urbanas delimitadas"},
+                {"color": "#64748b", "borde": "#334155", "forma": "box", "label": "Edificaciones / huellas construidas"},
+            ],
+        },
+        {
+            "titulo": "🏔️ Estructuras Geológicas (Panel 2)",
+            "match": "Geológicas",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#78350f", "forma": "line", "label": "Crestas y lineamientos estructurales"},
+                {"color": "#d97706", "forma": "line", "label": "Escarpes / quiebres de pendiente"},
+            ],
+        },
+    ]
+    fwl.agregar_leyenda_dinamica_folium(
+        m,
+        titulo="Convenciones — Escorrentía y Riesgo",
+        subtitulo=f"{res_hr.get('nombre_territorio', '')} · Dinámica por capa",
+        secciones=secciones_hr,
+    )
     return m
 
 

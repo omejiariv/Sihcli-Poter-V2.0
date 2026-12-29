@@ -527,11 +527,17 @@ def _clasificar_leyenda_cob2026_a_macro() -> Tuple[Dict[int, str], Dict[int, str
             nom = str(info.get("name") or info.get("label") or info.get("nombre") or info if isinstance(info, dict) else info)
             mapa_codigo_nombre[cid] = nom
             nl = nom.lower()
+            # DFI Fix: usar límite de palabra `\br[ií]o(s)?\b` para que "transitorios",
+            # "secundario" o "agropecuario" NUNCA coincidan con "rio" ni se clasifiquen como agua/humedal.
+            es_agua_real = (
+                any(w in nl for w in ("agua", "humedal", "pantano", "embalse", "laguna", "ciénaga", "cienaga", "lago", "cauce", "quebrada"))
+                or bool(re.search(r"\br[ií]o(s)?\b", nl))
+            )
             if any(w in nl for w in ("urban", "tejido", "construid", "infraest", "vial", "indus", "artificial")):
                 mapa_codigo_macro[cid] = "Zonas Urbanas e Infraestructura"
             elif any(w in nl for w in ("miner", "extrac", "desnud", "degrad", "quema", "tierras sin", "arena", "roca", "afloram")):
                 mapa_codigo_macro[cid] = "Minería y Suelos Desnudos"
-            elif any(w in nl for w in ("agua", "humedal", "pantano", "embalse", "laguna", "río", "rio", "ciénaga", "cienaga")):
+            elif es_agua_real:
                 mapa_codigo_macro[cid] = "Cuerpos de Agua y Humedales"
             elif any(w in nl for w in ("bosque", "selva", "vegetación secundaria", "vegetacion secundaria", "páramo", "paramo", "arbust", "natural")):
                 mapa_codigo_macro[cid] = "Bosques y Vegetación Natural"

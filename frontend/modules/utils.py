@@ -369,6 +369,14 @@ def cargar_capa_espacial_cache(query_sql, _arg2=None, geom_col="geometry", **kwa
     if "SELECT" in query_str.upper():
         if isinstance(_arg2, str) and _arg2: 
             geom_col = _arg2
+        # ⚡ ALEPH FAST CACHE DISCO SQL (PARQUET/GEOJSON.GZ)
+        try:
+            from modules.aleph_fast_loader import cargar_sql_postgis_con_cache_disco as _sql_disk_fast
+            _gdf_disk_sql = _sql_disk_fast(query_str, geom_col=geom_col)
+            if _gdf_disk_sql is not None and not _gdf_disk_sql.empty:
+                return _gdf_disk_sql
+        except Exception:
+            pass
         try:
             from sqlalchemy import text
             from modules.db_manager import get_engine
@@ -385,6 +393,16 @@ def cargar_capa_espacial_cache(query_sql, _arg2=None, geom_col="geometry", **kwa
     # Normalizamos la palabra que estamos buscando
     target = ''.join(c for c in unicodedata.normalize('NFD', query_str.upper()) if unicodedata.category(c) != 'Mn')
     
+    # ⚡ ALEPH FAST UTILS LOOKUP (POSTGIS + DISCO)
+    # Evita descargar TerritorioMaestro.geojson (138 MB) al buscar un territorio por nombre:
+    try:
+        from modules.aleph_fast_loader import resolver_poligono_rapido_aleph as _res_u_fast
+        _gdf_u_fast = _res_u_fast(nombre_seleccion=query_str, nivel_jerarquico='')
+        if _gdf_u_fast is not None and not _gdf_u_fast.empty:
+            return _gdf_u_fast
+    except Exception:
+        pass
+
     url_tm = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/TerritorioMaestro.geojson"
     try:
         resp = requests.get(url_tm, timeout=20)

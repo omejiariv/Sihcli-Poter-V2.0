@@ -251,6 +251,14 @@ def renderizar_menu_navegacion(pagina_actual):
                     }
                     
                     # 🚀 INTERVENCIÓN QUIRÚRGICA: Paginación para evadir el límite de 1000 registros
+                    # ⚡ ALEPH FAST CATALOGO CUENCAS (SQL + DISCO)
+                    try:
+                        from modules.aleph_fast_loader import listar_catalogo_cuencas_rapido as _cue_fast
+                        _df_cf = _cue_fast()
+                        if _df_cf is not None and not _df_cf.empty:
+                            return _df_cf
+                    except Exception:
+                        pass
                     todas_las_cuencas = []
                     offset = 0
                     while True:
@@ -272,9 +280,16 @@ def renderizar_menu_navegacion(pagina_actual):
                 st.error(f"Error conectando al catálogo REST de cuencas: {e}")
             return pd.DataFrame()
 
-        @st.cache_data(ttl=86400, show_spinner=False)
         def obtener_indice_veredas():
-            """Descarga solo nombres (sin geometría) para el selector en cascada (< 200 KB)."""
+            """Índice de veredas de Antioquia con caché en disco + PostGIS (nunca cachea vacío)."""
+            # ⚡ ALEPH FAST INDICE VEREDAS (SQL + DISCO · SIN CACHE VACIO)
+            try:
+                from modules.aleph_fast_loader import listar_indice_veredas_rapido as _ver_fast
+                _df_vf = _ver_fast()
+                if _df_vf is not None and not _df_vf.empty:
+                    return _df_vf
+            except Exception:
+                pass
             try:
                 url_sb = st.secrets.get("SUPABASE_URL") or st.secrets.get("supabase", {}).get("SUPABASE_URL")
                 key_sb = st.secrets.get("SUPABASE_KEY") or st.secrets.get("supabase", {}).get("SUPABASE_KEY")
@@ -333,6 +348,11 @@ def renderizar_menu_navegacion(pagina_actual):
             """Descarga TerritorioMaestro una sola vez, extrae Medellín y libera RAM."""
             import gc
             try:
+                # ⚡ ALEPH FAST CATALOGO MEDELLIN (POSTGIS + DISCO)
+                from modules.aleph_fast_loader import listar_catalogo_medellin_rapido as _cat_med_fast
+                _b_fast, _c_fast = _cat_med_fast()
+                if _b_fast or _c_fast:
+                    return _b_fast, _c_fast
                 url_tm = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/TerritorioMaestro.geojson"
                 r = requests.get(url_tm, timeout=20)
                 if r.status_code != 200:
@@ -557,44 +577,71 @@ def renderizar_menu_navegacion(pagina_actual):
         gdf = gpd.GeoDataFrame.from_features(feats, crs="EPSG:4326")
         return gdf if not gdf.empty else None
 
-    if str(nivel_backend).strip().lower() == "departamental" and "antioquia" in str(lugar_original).lower():
+    # ⚡ ALEPH FAST PUENTE CARTOGRAFICO UNIVERSAL
+    # Resuelve 1 solo polígono desde caché local en disco (<0.01 s) o PostGIS (<0.5 s)
+    # para TODAS las escalas (Depto, Mpio, Subregión, CAR, Cuenca, Vereda, Comuna, Barrio).
+    _sig_bridge_act = (str(nivel_backend).strip(), str(lugar_original).strip())
+    _poly_prev_ok = (
+        st.session_state.get('_aleph_fast_sig') == _sig_bridge_act
+        and st.session_state.get('aleph_poligono') is not None
+        and not getattr(st.session_state.get('aleph_poligono'), 'empty', True)
+    )
+    if not _poly_prev_ok:
+        _gdf_bridge = None
         try:
-            url_ant = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/Antioquia.geojson"
-            resp = requests.get(url_ant, timeout=10)
-            if resp.status_code == 200:
-                geojson_antioquia = resp.json()
-                geojson_antioquia['nombre_homologado'] = 'ANTIOQUIA'
-                st.session_state['aleph_poligono'] = _geojson_a_gdf(geojson_antioquia)
+            from modules.aleph_fast_loader import resolver_poligono_rapido_aleph as _res_aleph_fast
+            _nom_q_fast = lugar_original
+            if nivel_backend == 'VEREDA':
+                _mp_p = str(st.session_state.get('aleph_municipio_padre', '') or '').strip()
+                _vr_p = str(st.session_state.get('aleph_vereda_exacta', '') or '').strip()
+                if _vr_p:
+                    _nom_q_fast = f'{_vr_p} ({_mp_p})' if _mp_p else _vr_p
+            if _nom_q_fast and _nom_q_fast != 'SIN DATOS':
+                _gdf_bridge = _res_aleph_fast(
+                    nombre_seleccion=str(_nom_q_fast),
+                    nivel_jerarquico=str(nivel_backend),
+                    codigo_cuenca=str(st.session_state.get('aleph_codigo_cuenca', '') or ''),
+                )
         except Exception:
-            pass
-    elif nivel_backend == "VEREDA" and territorio_final != "SIN DATOS":
-        mpio_p = st.session_state.get('aleph_municipio_padre', '')
-        ver_p = st.session_state.get('aleph_vereda_exacta', '')
-        st.session_state['aleph_poligono'] = _geojson_a_gdf(obtener_poligono_vereda(mpio_p, ver_p))
+            _gdf_bridge = None
 
-    elif nivel_backend == "COMUNA" and territorio_final != "SIN DATOS":
-        dict_c = obtener_comunas_corregimientos_medellin()
-        feats_c = dict_c.get(territorio_final, [])
-        gdf_c = _geojson_a_gdf({"type": "FeatureCollection", "features": feats_c})
-        if gdf_c is not None and len(gdf_c) > 1:
-            import geopandas as gpd
-            gdf_c = gpd.GeoDataFrame(geometry=[gdf_c.geometry.unary_union], crs="EPSG:4326")
-        st.session_state['aleph_poligono'] = gdf_c
+        # Respaldo clásico solo si PostGIS/caché no resolvió la geometría
+        if _gdf_bridge is None or getattr(_gdf_bridge, 'empty', True):
+            if str(nivel_backend).strip().lower() == 'departamental' and 'antioquia' in str(lugar_original).lower():
+                try:
+                    url_ant = 'https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/geojson/Antioquia.geojson'
+                    resp = requests.get(url_ant, timeout=10)
+                    if resp.status_code == 200:
+                        geojson_antioquia = resp.json()
+                        geojson_antioquia['nombre_homologado'] = 'ANTIOQUIA'
+                        _gdf_bridge = _geojson_a_gdf(geojson_antioquia)
+                except Exception:
+                    pass
+            elif nivel_backend == 'VEREDA' and territorio_final != 'SIN DATOS':
+                mpio_p = st.session_state.get('aleph_municipio_padre', '')
+                ver_p = st.session_state.get('aleph_vereda_exacta', '')
+                _gdf_bridge = _geojson_a_gdf(obtener_poligono_vereda(mpio_p, ver_p))
+            elif nivel_backend == 'COMUNA' and territorio_final != 'SIN DATOS':
+                dict_c = obtener_comunas_corregimientos_medellin()
+                feats_c = [ft for ft in dict_c.get(territorio_final, []) if isinstance(ft, dict) and ft.get('type') == 'Feature']
+                if feats_c:
+                    gdf_c = _geojson_a_gdf({'type': 'FeatureCollection', 'features': feats_c})
+                    if gdf_c is not None and len(gdf_c) > 1:
+                        import geopandas as gpd
+                        gdf_c = gpd.GeoDataFrame(geometry=[gdf_c.geometry.unary_union], crs='EPSG:4326')
+                    _gdf_bridge = gdf_c
+            elif nivel_backend == 'BARRIO' and territorio_final != 'SIN DATOS':
+                dict_b = obtener_barrios_medellin()
+                feat_b = dict_b.get(territorio_final)
+                if isinstance(feat_b, dict) and feat_b.get('type') == 'Feature':
+                    _gdf_bridge = _geojson_a_gdf({'type': 'FeatureCollection', 'features': [feat_b]})
 
-    elif nivel_backend == "BARRIO" and territorio_final != "SIN DATOS":
-        dict_b = obtener_barrios_medellin()
-        feat_b = dict_b.get(territorio_final)
-        if feat_b:
-            st.session_state['aleph_poligono'] = _geojson_a_gdf({
-                "type": "FeatureCollection",
-                "features": [feat_b]
-            })
+        if _gdf_bridge is not None and not getattr(_gdf_bridge, 'empty', True):
+            st.session_state['aleph_poligono'] = _gdf_bridge
+            st.session_state['_aleph_fast_sig'] = _sig_bridge_act
         else:
             st.session_state['aleph_poligono'] = None
-    else:
-        if 'aleph_poligono' in st.session_state:
-            st.session_state['aleph_poligono'] = None
-    # ==========================================================
+            st.session_state['_aleph_fast_sig'] = None
 
     renderizar_telemetria_aleph()
     

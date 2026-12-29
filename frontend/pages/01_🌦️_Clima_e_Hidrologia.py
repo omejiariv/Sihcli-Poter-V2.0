@@ -108,7 +108,9 @@ def fetch_territorio_maestro():
         print(f"Fallo de red detectado: {e}")
         
     # 🚀 ANTI-ENVENENAMIENTO: Si falló, limpiamos el caché para que intente de nuevo la próxima vez
-    st.cache_data.clear()
+    # ⚡ FIX: NO BORRAR CACHE GLOBAL SI FALLA TERRITORIOMAESTRO
+    pass  # Evita borrar toda la caché global cuando falla la red
+
     return gpd.GeoDataFrame()
 
 # ==========================================
@@ -144,6 +146,17 @@ def main():
     # --- C. CEREBRO ESTRUCTURAL (EL ALEPH) ---
     gdf_zona = None
     
+    # ⚡ ALEPH FAST LOADER EN MAIN() DE CLIMA E HIDROLOGIA
+    try:
+        from modules.aleph_fast_loader import sincronizar_poligono_rapido_en_sesion as _sync_clima_fast
+        gdf_zona = _sync_clima_fast(
+            st.session_state,
+            gdf_actual=st.session_state.get('aleph_poligono'),
+            nombre_fallback=str(locals().get('nombre_seleccion') or locals().get('nombre_zona') or ''),
+            nivel_fallback=str(locals().get('nivel_jerarquico') or ''),
+        )
+    except Exception:
+        pass
     # 1. Recuperar de memoria (si el menú ya lo validó)
     if 'aleph_poligono' in st.session_state and st.session_state['aleph_poligono'] is not None:
         poligono_memoria = st.session_state['aleph_poligono']
@@ -1094,6 +1107,20 @@ def main():
             grid_res = st.slider("Resolución del Grid (Celdas)", min_value=50, max_value=500, value=100, help="Mayor resolución = más detalle pero más tiempo de cálculo.")
             
             # 2. GEOMETRÍA (El Fix Métrico Real)
+            # ⚡ RESCATE ULTRARRAPIDO POSTGIS + CACHE DISCO (ALEPH FAST LOADER)
+            # Evita descargar TerritorioMaestro.geojson (138 MB) o load_and_process_all_data() completo
+            # con señal baja: resuelve 1 solo polígono desde caché en disco o PostGIS (~15 KB, <0.5 s).
+            try:
+                from modules.aleph_fast_loader import sincronizar_poligono_rapido_en_sesion as _sync_aleph_fast
+                gdf_zona = _sync_aleph_fast(
+                    st.session_state,
+                    gdf_actual=gdf_zona,
+                    nombre_fallback=str(locals().get('nombre_seleccion') or locals().get('nombre_zona') or locals().get('lugar_actual') or locals().get('lugar_sel') or ''),
+                    nivel_fallback=str(locals().get('nivel_jerarquico') or locals().get('escala_actual') or locals().get('escala_sel') or ''),
+                )
+            except Exception:
+                pass
+
             if gdf_zona is None or gdf_zona.empty: 
                 gdf_zona = gdf_filtered
             

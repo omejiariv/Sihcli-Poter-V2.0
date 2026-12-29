@@ -902,34 +902,14 @@ def _construir_mapa_coropletico_vista_sql(
         ).add_to(fg_niv)
         fg_niv.add_to(m)
 
-    # Capas oficiales del Servicio Geológico Colombiano (SGC) vía WMS (desactivadas por defecto)
+    try:
+        from modules import fractal_wms_legend as fwl
+    except ImportError:
+        import fractal_wms_legend as fwl
+
+    # Capas oficiales del Servicio Geológico Colombiano (SGC) vía WMS con resolución dinámica
     if incluir_sgc_wms:
-        folium.WmsTileLayer(
-            url=SGC_WMS_MGC_2023,
-            name="🪨 Geología Oficial SGC V2023 (WMS)",
-            layers="733",
-            fmt="image/png",
-            transparent=True,
-            version="1.3.0",
-            attr="Servicio Geológico Colombiano (SGC)",
-            overlay=True,
-            control=True,
-            show=False,
-            opacity=0.68,
-        ).add_to(m)
-        folium.WmsTileLayer(
-            url=SGC_WMS_MOV_MASA_100K,
-            name="⚠️ Amenaza Mov. Masa 100K SGC (WMS)",
-            layers="0",
-            fmt="image/png",
-            transparent=True,
-            version="1.3.0",
-            attr="Servicio Geológico Colombiano (SGC)",
-            overlay=True,
-            control=True,
-            show=False,
-            opacity=0.60,
-        ).add_to(m)
+        fwl.agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.68, opacidad_mm=0.60)
 
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
@@ -939,23 +919,36 @@ def _construir_mapa_coropletico_vista_sql(
     if bounds_fit is not None:
         m.fit_bounds(bounds_fit, padding=(14, 14))
 
-    filas_ley = [
-        f"<div style='font-weight:700;margin-bottom:4px;color:#0f172a;'>{_html.escape(cfg['label'])}</div>",
-        f"<div style='font-size:10px;color:#475569;margin-bottom:5px;'>{_html.escape(titulo_capa)} · {len(niveles_ordenados)} capa(s) · {len(feats):,} polígonos</div>",
+    secciones_coro = [
+        {
+            "titulo": cfg["label"],
+            "match": "",
+            "visible_inicial": True,
+            "items": [
+                {"color": c_h, "borde": "#334155", "forma": "box", "label": etq}
+                for c_h, etq in zip(cfg["colores"], cfg["etiquetas"])
+            ] + (
+                [{"color": "#0f172a", "forma": "dashed", "label": "Contorno discontinuo = límites macro (SZH/Subregión/CAR/Depto)"}]
+                if len(niveles_ordenados) > 1
+                else []
+            ),
+        },
+        {
+            "titulo": "🪨 Geología Oficial SGC (WMS)",
+            "match": "SGC",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#f59e0b", "borde": "#78350f", "forma": "box", "label": "Unidades Cronoestratigráficas (SGC V2023 / Depto)"},
+                {"color": "#dc2626", "borde": "#7f1d1d", "forma": "box", "label": "Amenaza Movimientos en Masa 100K SGC"},
+            ],
+        },
     ]
-    for col_hex, etq in zip(cfg["colores"], cfg["etiquetas"]):
-        filas_ley.append(
-            f"<div><span style='display:inline-block;width:11px;height:11px;background:{col_hex};"
-            f"border:1px solid #334155;vertical-align:middle;margin-right:6px;'></span>{_html.escape(etq)}</div>"
-        )
-    leyenda_html = (
-        '<div style="position:fixed;bottom:22px;left:14px;z-index:999;background:rgba(255,255,255,0.95);'
-        'border:1px solid #cbd5e1;border-radius:8px;padding:9px 12px;font-family:Segoe UI,Arial,sans-serif;'
-        'font-size:11px;color:#0f172a;box-shadow:0 2px 8px rgba(15,23,42,0.18);line-height:1.5;">'
-        + "".join(filas_ley)
-        + "</div>"
+    fwl.agregar_leyenda_dinamica_folium(
+        m,
+        titulo="Convenciones — Mapa Temático",
+        subtitulo=f"{titulo_capa} · {len(niveles_ordenados)} capa(s) · {len(feats):,} polígonos",
+        secciones=secciones_coro,
     )
-    m.get_root().html.add_child(folium.Element(leyenda_html))
     return m
 
 

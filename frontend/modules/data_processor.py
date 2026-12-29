@@ -72,8 +72,14 @@ def load_and_process_all_data():
                 FROM estaciones
             """
             # Leemos directamente la geometría sin pasar por WKT
-            gdf_stations = gpd.read_postgis(sql_est, engine, geom_col="geometry")
-            
+            # ⚡ ALEPH FAST CACHE DISCO ESTACIONES
+            _gdf_est_c = None
+            try:
+                from modules.aleph_fast_loader import cargar_sql_postgis_con_cache_disco as _est_disk_fast
+                _gdf_est_c = _est_disk_fast(sql_est, geom_col='geometry')
+            except Exception:
+                _gdf_est_c = None
+            gdf_stations = _gdf_est_c if (_gdf_est_c is not None and not _gdf_est_c.empty) else gpd.read_postgis(sql_est, engine, geom_col='geometry')
             # Aseguramos el CRS Web Global
             if gdf_stations.crs is None:
                 gdf_stations.set_crs(epsg=4326, inplace=True)
@@ -126,13 +132,20 @@ def load_and_process_all_data():
                 gdf_predios = gpd.GeoDataFrame()
                 
             # 3.2 Intento 2 (Fallback): Si PostGIS vino vacío, leer el GeoJSON directo del Bucket
+            # ⚡ ALEPH FAST CACHE DISCO PREDIOS STORAGE
             if gdf_predios is None or gdf_predios.empty:
                 try:
-                    import requests
-                    from io import BytesIO
-                    res_pred = requests.get(Config.PREDIOS_MAESTROS_URL, headers={'User-Agent': 'Mozilla/5.0'}, timeout=30)
-                    if res_pred.status_code == 200:
-                        gdf_predios = gpd.read_file(BytesIO(res_pred.content))
+                    from modules.aleph_fast_loader import leer_cache_sql_disco as _l_pr, guardar_cache_sql_disco as _g_pr
+                    _gdf_pr_d = _l_pr('predios_maestros_storage', geom_col='geometry')
+                    if _gdf_pr_d is not None and not _gdf_pr_d.empty:
+                        gdf_predios = _gdf_pr_d
+                    else:
+                        import requests
+                        from io import BytesIO
+                        res_pred = requests.get(Config.PREDIOS_MAESTROS_URL, headers={'User-Agent': 'Mozilla/5.0'}, timeout=30)
+                        if res_pred.status_code == 200:
+                            gdf_predios = gpd.read_file(BytesIO(res_pred.content))
+                            _g_pr(gdf_predios, 'predios_maestros_storage', geom_col='geometry')
                 except Exception:
                     gdf_predios = gpd.GeoDataFrame()
 

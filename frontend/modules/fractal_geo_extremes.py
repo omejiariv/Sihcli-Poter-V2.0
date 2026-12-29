@@ -106,26 +106,38 @@ def calcular_ksn_y_knickpoints(
             },
         }
 
-    # Pendiente de canal suavizada a 2 pasos aguas abajo para reducir ruido escalonado del DEM
+    # Pendiente de canal suavizada por ventana longitudinal (criterio Wobus et al.:
+    # caída vertical >= 15 m o recorrido >= max(240 m, 6 px), hasta 14 pasos D8) para eliminar
+    # el efecto diente de sierra causado por escalones planos del Priority-Flood sobre el DEM.
     area_m2 = np.maximum(1.0, acc) * (px_m ** 2)
+    dist_min_w = max(240.0, px_m * 6.0)
+    dz_min_w = 15.0
+    max_pasos_w = 14
     for y, x in zip(ys.tolist(), xs.tolist()):
-        r1 = int(recv_idx[y, x])
-        if r1 < 0:
-            continue
-        y1, x1 = divmod(r1, w)
-        d1 = math.hypot(x1 - x, y1 - y) * px_m
+        cy, cx = y, x
         z0 = dem_fill[y, x]
-        z_end = dem_fill[y1, x1]
-        d_tot = d1
-        r2 = int(recv_idx[y1, x1])
-        if r2 >= 0:
-            y2, x2 = divmod(r2, w)
-            if vm[y2, x2]:
-                d_tot += math.hypot(x2 - x1, y2 - y1) * px_m
-                z_end = dem_fill[y2, x2]
-        slp = max(0.0005, (z0 - z_end) / max(1.0, d_tot))
+        z_end = z0
+        d_tot = 0.0
+        acc_path = [area_m2[y, x]]
+        for _ in range(max_pasos_w):
+            rn = int(recv_idx[cy, cx])
+            if rn < 0:
+                break
+            ny, nx_ = divmod(rn, w)
+            if not vm[ny, nx_]:
+                break
+            d_tot += math.hypot(nx_ - cx, ny - cy) * px_m
+            cy, cx = ny, nx_
+            z_end = dem_fill[cy, cx]
+            acc_path.append(area_m2[cy, cx])
+            if d_tot >= dist_min_w and (z0 - z_end) >= dz_min_w:
+                break
+        if d_tot < 1.0:
+            continue
+        slp = max(0.0005, (z0 - z_end) / d_tot)
+        a_mid = acc_path[len(acc_path) // 2]
         slope_ch[y, x] = slp
-        ksn_grid[y, x] = slp * (area_m2[y, x] ** theta)
+        ksn_grid[y, x] = slp * (a_mid ** theta)
 
     ksn_vals = ksn_grid[st_mask & np.isfinite(ksn_grid)]
     if ksn_vals.size < 5:
@@ -219,10 +231,17 @@ def calcular_ksn_y_knickpoints(
             "es_knickpoint": bool(kv_n >= thr_kp and thr_kp > 0),
         })
 
+    df_perf = pd.DataFrame(perfil_rows)
+    if not df_perf.empty and len(df_perf) >= 5:
+        df_perf["ksn"] = (
+            df_perf["ksn"].rolling(window=5, center=True, min_periods=1).median().round(1)
+        )
+        df_perf["es_knickpoint"] = df_perf["ksn"] >= thr_kp
+
     return {
         "ksn_grid": ksn_grid,
         "knickpoints": knickpoints,
-        "perfil_principal": pd.DataFrame(perfil_rows),
+        "perfil_principal": df_perf,
         "stats_ksn": {
             "ksn_mediano": round(ksn_med, 1),
             "ksn_p90": round(ksn_p90, 1),
@@ -847,22 +866,22 @@ def detectar_columna_litologia(gdf_geo: gpd.GeoDataFrame) -> str:
 
 
 def _clasificar_familia_roca(texto_lito: str) -> Tuple[str, str]:
-    """Clasifica una descripción litológica SGC en 5 familias mecánicas y comportamiento drenaje esperado."""
+    """Clasifica una descripción litológica SGC/Antioquia en familias mecánicas y comportamiento de drenaje esperado."""
     tl = str(texto_lito or "").lower()
-    if any(k in tl for k in ("batolito", "granit", "granodior", "tonalit", "cuarzodior", "diorit", "gabro", "pluton", "intrusiv", "stock")):
+    if any(k in tl for k in ("batolito", "granit", "granodior", "tonalit", "cuarzodior", "diorit", "gabro", "pluton", "intrusiv", "stock", "sabanalarga", "antioqueño", "antioqueno", "ovejas", "altavista", "buriticá", "buritica", "monzogran")):
         return "Ígnea Plutónica (Masiva)", "Dendrítica homogénea; baja anisotropía si no está fallada"
-    if any(k in tl for k in ("esquist", "gneis", "anfibol", "migmat", "filit", "metamor", "serpentin", "dunita")):
+    if any(k in tl for k in ("esquist", "gneis", "neis", "anfibol", "migmat", "filit", "metamor", "serpentin", "dunita", "cajamarca", "ayurá", "ayura", "montebello", "arquía", "arquia", "milónit", "milonit")):
         return "Metamórfica (Foliada)", "Sub-paralela / enrejada guiada por foliación y fracturas"
-    if any(k in tl for k in ("basalt", "andesit", "volcan", "toba", "diabas", "piroclast", "porfid")):
-        return "Volcánica / Subvolcánica", "Alta resistencia; knickpoints frecuentes en contactos"
+    if any(k in tl for k in ("barroso", "kvb", "quebradagrande", "basalt", "andesit", "volcan", "volcán", "toba", "diabas", "piroclast", "porfid", "pórfid", "ofiolit", "espilit", "dacit", "riolit")):
+        return "Volcánica / Ofiolítica (Básica)", "Alta resistencia; knickpoints frecuentes en contactos y zonas falladas"
     if any(k in tl for k in ("lleno", "antrop", "antróp", "escombrera")):
         return "Lleno Antrópico / Intervenido", "Material no consolidado de alta vulnerabilidad geotécnica e infiltración irregular"
     if any(k in tl for k in ("deslizamiento", "vertiente", "escombros", "lodos", "flujo", "coluv", "qd", "q2v")):
         return "Depósito de Vertiente / Deslizamiento (Cuaternario)", "Depósito heterogéneo de ladera; alta susceptibilidad a remoción y recarga local"
     if any(k in tl for k in ("aluv", "depósito", "deposito", "terraza", "cuatern", "fluvio", "llanura", "abanico", "qal", "qat", "q2al")):
         return "Depósito Cuaternario (Aluvial/Terraza)", "Alta permeabilidad, potencial acuífero elevado y menor pendiente"
-    if any(k in tl for k in ("arenisc", "lutit", "lodolit", "conglomer", "caliz", "sediment", "shale", "arcillolit")):
-        return "Sedimentaria", "Contraste alternante duro–blando; drenaje enrejado/subdendrítico"
+    if any(k in tl for k in ("penderisco", "cañasgordas", "canasgordas", "urrao", "ksu", "kch", "chert", "amagá", "amaga", "clástic", "clastic", "turbidit", "arenisc", "lutit", "lodolit", "conglomer", "caliz", "sediment", "shale", "arcillolit", "limolit", "interestratif")):
+        return "Sedimentaria / Metasedimentaria", "Contraste alternante duro–blando; drenaje enrejado/subdendrítico"
     return "Unidad Geológica General", "Comportamiento estructural de referencia"
 
 
@@ -957,10 +976,24 @@ def cruzar_geologia_con_red_y_discordancias(
             for sub_g in poly_g.geoms:
                 _dibujar_poly(sub_g, val_id)
 
+    feats_geo_clip: List[Dict[str, Any]] = []
     for _, row_g in z_geo.iterrows():
         try:
             inter_g = row_g.geometry.buffer(0).intersection(poly_u)
-            _dibujar_poly(inter_g, lbl_to_id[row_g["__lito_lbl"]])
+            lbl_i = row_g["__lito_lbl"]
+            uid_i = lbl_to_id[lbl_i]
+            _dibujar_poly(inter_g, uid_i)
+            if not inter_g.is_empty and len(feats_geo_clip) < 400:
+                fam_i, _ = _clasificar_familia_roca(lbl_i)
+                feats_geo_clip.append({
+                    "type": "Feature",
+                    "geometry": mapping(inter_g.simplify(0.00009, preserve_topology=True)),
+                    "properties": {
+                        "uid": int(uid_i),
+                        "unidad_litologica": lbl_i,
+                        "familia_roca": fam_i,
+                    },
+                })
         except Exception:
             continue
 
@@ -1120,6 +1153,7 @@ def cruzar_geologia_con_red_y_discordancias(
         "lito_labels": id_to_lbl,
         "mask_contactos": mask_contactos,
         "mask_discordancia": mask_disc & vm,
+        "geojson_geologia": {"type": "FeatureCollection", "metadata": {"crs": "EPSG:4326"}, "features": feats_geo_clip},
     }
 
 
@@ -1426,38 +1460,101 @@ def construir_mapa_geofractal_folium(
             ).add_to(fg_k)
         fg_k.add_to(m)
 
-    folium.WmsTileLayer(
-        url=SGC_WMS_MGC_2023,
-        name="🪨 Mapa Geológico Oficial SGC V2023 (WMS)",
-        layers="733",
-        fmt="image/png",
-        transparent=True,
-        version="1.3.0",
-        attr="Servicio Geológico Colombiano (SGC)",
-        overlay=True,
-        control=True,
-        show=False,
-        opacity=0.65,
-    ).add_to(m)
-    folium.WmsTileLayer(
-        url=SGC_WMS_MOV_MASA_100K,
-        name="⚠️ Amenaza Mov. en Masa 100K SGC (WMS)",
-        layers="0",
-        fmt="image/png",
-        transparent=True,
-        version="1.3.0",
-        attr="Servicio Geológico Colombiano (SGC)",
-        overlay=True,
-        control=True,
-        show=False,
-        opacity=0.58,
-    ).add_to(m)
+    # Capa vectorial directa de la geología recortada (Supabase zonas_hidrogeologicas / SGC REST / local)
+    gg_d = res_7c.get("geologia") or {}
+    gj_geo_v = gg_d.get("geojson_geologia") or {}
+    if gj_geo_v.get("features"):
+        _pal_hex = [
+            "#fdba74", "#93c5fd", "#86efac", "#d8b4fe", "#fde047", "#fca5a5",
+            "#5eead4", "#cbd5e1", "#f9a8d4", "#a5b4fc", "#bef264", "#fb923c",
+        ]
+        fg_gv = folium.FeatureGroup(
+            name=f"🪨 Litología Recortada ({len(gj_geo_v['features'])} políg. · {gg_d.get('pct_cobertura_geologia', 0):.0f}%)",
+            show=False,
+        )
+        folium.GeoJson(
+            data=gj_geo_v,
+            style_function=lambda ft: {
+                "color": "#1e293b",
+                "weight": 0.9,
+                "fillColor": _pal_hex[(int((ft.get("properties") or {}).get("uid", 1)) - 1) % len(_pal_hex)],
+                "fillOpacity": 0.50,
+            },
+            tooltip=folium.GeoJsonTooltip(
+                fields=["unidad_litologica", "familia_roca"],
+                aliases=["Unidad Geológica:", "Familia de Roca:"],
+            ),
+        ).add_to(fg_gv)
+        fg_gv.add_to(m)
+
+    try:
+        from modules import fractal_wms_legend as fwl
+    except ImportError:
+        import fractal_wms_legend as fwl
+
+    fwl.agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.65, opacidad_mm=0.58)
 
     plugins.Fullscreen(position="topleft", title="Pantalla Completa", title_cancel="Salir", force_separate_button=True).add_to(m)
     plugins.MeasureControl(position="topleft", primary_length_unit="meters", secondary_length_unit="kilometers", primary_area_unit="hectares").add_to(m)
     plugins.MousePosition(position="bottomright", separator=" , ", prefix="WGS84:", num_digits=5).add_to(m)
     folium.LayerControl(collapsed=False, position="topright").add_to(m)
     m.fit_bounds([[lat_min, lon_min], [lat_max, lon_max]], padding=(14, 14))
+
+    sk_l = (res_7c.get("ksn") or {}).get("stats_ksn") or {}
+    secciones_7c = [
+        {
+            "titulo": "⚡ Empinamiento Fluvial (k_sn)",
+            "match": "Empinamiento k_sn",
+            "visible_inicial": True,
+            "items": [
+                {"color": "#dc2626", "forma": "line", "label": f"Crítico ≥ P92 (k_sn ≥ {sk_l.get('umbral_knickpoint_ksn', '—')})"},
+                {"color": "#ea580c", "forma": "line", "label": "Alto (P75 – P92)"},
+                {"color": "#d97706", "forma": "line", "label": f"Moderado (mediana ≈ {sk_l.get('ksn_mediano', '—')})"},
+                {"color": "#0ea5e9", "forma": "line", "label": "Bajo / Fluvial suave (< P40)"},
+            ],
+        },
+        {
+            "titulo": "🔺 Knickpoints Anómalos (k_sn)",
+            "match": "Knickpoints",
+            "visible_inicial": bool(kps),
+            "items": [
+                {"color": "#dc2626", "borde": "#0f172a", "forma": "circle", "label": "Knickpoint Crítico (Z ≥ 3)"},
+                {"color": "#ea580c", "borde": "#0f172a", "forma": "circle", "label": "Knickpoint Fuerte (2 ≤ Z < 3)"},
+                {"color": "#facc15", "borde": "#0f172a", "forma": "circle", "label": "Knickpoint Moderado (Z < 2)"},
+            ],
+        },
+        {
+            "titulo": "🟣 Discordancias Morfo-Litológicas",
+            "match": "Discordancia",
+            "visible_inicial": bool(gj_d.get("features")),
+            "items": [
+                {"color": "#ec4899", "borde": "#be185d", "forma": "box", "label": "Anomalía red/knickpoint vs. litología"},
+            ],
+        },
+        {
+            "titulo": "🔥 Parches de Alta Energía (SPI)",
+            "match": "Alta Energía",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#f97316", "borde": "#ea580c", "forma": "box", "label": "Cicatriz / corredor erosivo extremo"},
+            ],
+        },
+        {
+            "titulo": "🪨 Geología / Amenaza SGC",
+            "match": "SGC",
+            "visible_inicial": False,
+            "items": [
+                {"color": "#f59e0b", "borde": "#78350f", "forma": "box", "label": "Unidades Geológicas SGC (WMS)"},
+                {"color": "#dc2626", "borde": "#7f1d1d", "forma": "box", "label": "Amenaza Alta/Muy Alta Mov. Masa 100K"},
+            ],
+        },
+    ]
+    fwl.agregar_leyenda_dinamica_folium(
+        m,
+        titulo="Convenciones — Geo-Fractal (7C)",
+        subtitulo=f"{res_7c.get('nombre_territorio', '')} · Dinámica según capas activas",
+        secciones=secciones_7c,
+    )
     return m
 
 

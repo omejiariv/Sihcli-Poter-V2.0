@@ -73,6 +73,20 @@ gdf_zona = None
 if 'aleph_poligono' in st.session_state and st.session_state['aleph_poligono'] is not None and not st.session_state['aleph_poligono'].empty:
     gdf_zona = st.session_state['aleph_poligono']
 
+# ⚡ RESCATE ULTRARRAPIDO POSTGIS + CACHE DISCO (ALEPH FAST LOADER)
+# Evita descargar TerritorioMaestro.geojson (138 MB) o load_and_process_all_data() completo
+# con señal baja: resuelve 1 solo polígono desde caché en disco o PostGIS (~15 KB, <0.5 s).
+try:
+    from modules.aleph_fast_loader import sincronizar_poligono_rapido_en_sesion as _sync_aleph_fast
+    gdf_zona = _sync_aleph_fast(
+        st.session_state,
+        gdf_actual=gdf_zona,
+        nombre_fallback=str(locals().get('nombre_seleccion') or locals().get('nombre_zona') or locals().get('lugar_actual') or locals().get('lugar_sel') or ''),
+        nivel_fallback=str(locals().get('nivel_jerarquico') or locals().get('escala_actual') or locals().get('escala_sel') or ''),
+    )
+except Exception:
+    pass
+
 # 🪂 PARACAÍDAS CARTOGRÁFICO ESTRUCTURAL
 if gdf_zona is None or gdf_zona.empty:
     with st.spinner("🪂 Sincronizando topología estricta con Google Earth Engine..."):
