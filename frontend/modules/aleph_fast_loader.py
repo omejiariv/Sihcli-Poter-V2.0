@@ -1,25 +1,33 @@
 # frontend/modules/aleph_fast_loader.py
 """
-Cargador Ultrarrápido Universal de Polígonos para El Aleph (SIHCLI-POTER v2).
+Cargador Ultrarrápido Universal de Polígonos y Capas Base para El Aleph (SIHCLI-POTER v3).
 
-Resuelve el cuello de botella del "Paracaídas Cartográfico" en TODAS las páginas
-cuando la señal de internet es lenta o inestable:
-  1. Caché local en disco (`.cache_aleph_poligonos/`, 0 bytes red, < 0.01 s).
-  2. Consulta quirúrgica de 1 solo polígono en Supabase PostGIS (~15 KB, < 0.6 s)
-     con `statement_timeout` estricto para no congelar nunca el navegador:
-       - Cuencas IDEAM (`AH`, `ZH`, `SZH`, `NSS1`, `NSS2`, `NSS3`) -> `public.cuencas`
-       - Unidades político-administrativas (`depto`, `subregion`, `car`, `mpio`,
-         `comuna_med`, `correg_med`, `barrio_med`, `vereda_med`) -> `public.territorio_unidades`
-       - Veredas departamentales de Antioquia -> `public.veredas_geometria` (respaldo)
-  3. Evita descargar `TerritorioMaestro.geojson` (138 MB) o `load_and_process_all_data()`.
+Resuelve los cuellos de botella de arranque y navegación con señal de internet débil:
+  1. Polígono único bajo demanda (`resolver_poligono_rapido_aleph`):
+       - Caché local en disco (`.cache_aleph_poligonos/`, 0 bytes red, < 0.01 s).
+       - Consulta quirúrgica de 1 polígono en PostGIS (~15 KB, < 0.6 s) en
+         `public.cuencas`, `public.territorio_unidades` y `public.veredas_geometria`.
+  2. Catálogos ligeros en disco (0 bytes en recargas):
+       - Medellín (`barrio_med`, `comuna_med`, `correg_med`),
+       - Veredas de Antioquia (`4,627` filas, `veredas_geometria` / `veredas_poblacion`),
+       - Cuencas IDEAM (`1,816` filas, solo atributos).
+  3. Caché persistente en disco (GeoParquet Snappy / GeoJSON.gz) para las capas
+     base de `load_and_process_all_data()` (`estaciones`, `municipios`, `cuencas`, `predios`):
+       - Para tablas pesadas (`SELECT * FROM cuencas`), auto-detecta el nombre real de
+         la columna geométrica (`geom` o `geometry`) y aplica simplificación topológica
+         en el servidor PostGIS (`ST_SimplifyPreserveTopology(..., 0.0005)` ≈ 55 m),
+         reduciendo la descarga ~20× (de ~50 MB / timeout a ~2 MB / <10 s) y luego
+         leyendo desde disco en <0.1 s con respaldo offline automático.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
 import re
+import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -56,6 +64,8 @@ ALIASES_MUNICIPIOS: Dict[str, str] = {
     "el santuario": "EL SANTUARIO",
     "santuario": "EL SANTUARIO",
 }
+
+_MEM_CACHE_CATALOGOS: Dict[str, Any] = {}
 
 
 def _norm_txt(t: Any) -> str:
@@ -178,7 +188,6 @@ def _consultar_cuenca_postgis(
         cod = _extraer_codigo_parentesis(nombre_seleccion)
     nom_base = _sin_parentesis(nombre_seleccion).replace("CAR: ", "").strip()
 
-    # 1) Búsqueda exacta por código IDEAM (instantánea: NSS3 -> NSS2 -> NSS1 -> SZH -> ZH -> AH)
     if cod:
         cod_cols = [cmap[k] for k in ("nss3", "nss2", "nss1", "id_cuenca", "szh", "cod_szh", "zh", "ah") if k in cmap]
         for cc in cod_cols:
@@ -198,7 +207,6 @@ def _consultar_cuenca_postgis(
                         crs="EPSG:4326",
                     )
 
-    # 2) Búsqueda por nombre exacto si no tenía código
     if nom_base:
         nom_cols = [cmap[k] for k in ("nom_nss3", "nombre_cuenca", "nom_nss2", "nom_nss1", "nom_szh", "nomzh", "nomah") if k in cmap]
         for nc in nom_cols:
@@ -320,7 +328,6 @@ def _consultar_vereda_postgis(
     p: str,
     nombre_seleccion: str,
 ) -> Optional[gpd.GeoDataFrame]:
-    """Respaldo ultrarrápido contra `public.veredas_geometria` para Veredas de Antioquia."""
     from sqlalchemy import text
 
     if not bool(conn.execute(text("SELECT to_regclass('public.veredas_geometria') IS NOT NULL")).scalar()):
@@ -363,10 +370,8 @@ def _consultar_vereda_postgis(
 
     raw_s = str(nombre_seleccion).strip()
     cod_par = _extraer_codigo_parentesis(raw_s)
-    # Formatos comunes: "Vereda (Municipio)" o "Vereda - Municipio" o "Vereda (codigo)"
     nom_ver_cand = _sin_parentesis(raw_s).split(" - ")[0].strip()
 
-    # 1) Si el paréntesis parece un código numérico, buscar por código exacto
     if cod_par and cod_par.replace("-", "").isdigit() and col_cod:
         row = conn.execute(
             text(
@@ -384,7 +389,6 @@ def _consultar_vereda_postgis(
                     crs="EPSG:4326",
                 )
 
-    # 2) Buscar por nombre de vereda (+ municipio si venía en paréntesis o tras guion)
     if col_ver and nom_ver_cand:
         mpio_cand = ""
         if cod_par and not cod_par.replace("-", "").isdigit():
@@ -436,22 +440,13 @@ def resolver_poligono_rapido_aleph(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 10,
 ) -> Optional[gpd.GeoDataFrame]:
-    """
-    Resuelve el polígono exacto de la unidad seleccionada en El Aleph en <0.5 s:
-      1. Caché local en disco (`.cache_aleph_poligonos/`, 0 bytes red).
-      2. Consulta quirúrgica de 1 polígono en Supabase PostGIS
-         (`public.cuencas`, `public.territorio_unidades` o `public.veredas_geometria`).
-    Retorna `GeoDataFrame` EPSG:4326 o `None` si no se encontró (para que actúe el respaldo clásico).
-    """
     if not nombre_seleccion or str(nombre_seleccion).strip() in ("", "None"):
         return None
 
-    # 1) Caché local en disco (instantáneo y funciona offline)
     gdf_disk = _leer_cache_disco(nivel_jerarquico, nombre_seleccion, cache_dir=cache_dir)
     if gdf_disk is not None and not gdf_disk.empty:
         return gdf_disk
 
-    # 2) Consulta PostGIS de 1 solo polígono (10–40 KB en lugar de 138 MB)
     try:
         from sqlalchemy import text
         from modules.db_manager import get_engine
@@ -488,12 +483,6 @@ def sincronizar_poligono_rapido_en_sesion(
     nombre_fallback: str = "",
     nivel_fallback: str = "",
 ) -> Optional[gpd.GeoDataFrame]:
-    """
-    Helper de 1 línea para cualquier página de SIHCLI-POTER:
-      - Invalida `gdf_actual` si el usuario cambió de territorio en El Aleph.
-      - Si está vacío, lo resuelve en <0.5 s desde caché en disco o PostGIS
-        y actualiza `session_state['aleph_poligono']` + firma `_aleph_fast_sig`.
-    """
     nom = str(session_state.get("aleph_lugar") or nombre_fallback or "").strip()
     niv = str(session_state.get("aleph_escala") or nivel_fallback or "").strip()
     if not nom or nom == "None":
@@ -525,13 +514,6 @@ def listar_catalogo_medellin_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 8,
 ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, List[Dict[str, str]]]]:
-    """
-    Obtiene los catálogos de Barrios y Comunas/Corregimientos de Medellín en <0.2 s (~8 KB)
-    sin descargar `TerritorioMaestro.geojson` (138 MB):
-      1. Caché local en disco (`.cache_aleph_poligonos/_catalogo_medellin.json`, 0 bytes red).
-      2. Consulta ligera solo de atributos (`nombre`, `codigo`, `nivel`) en `public.territorio_unidades`.
-    Retorna `(dict_barrios, dict_comunas)` ordenados alfabéticamente, compatibles con `selectors.py`.
-    """
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, "_catalogo_medellin.json")
 
@@ -594,18 +576,10 @@ def listar_catalogo_medellin_rapido(
     return {}, {}
 
 
-_MEM_CACHE_CATALOGOS: Dict[str, Any] = {}
-
-
 def listar_indice_veredas_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 12,
 ) -> Any:
-    """
-    Carga el índice de Veredas de Antioquia (`nomb_mpio`, `nombre_ver`) en 1 sola consulta
-    y lo persiste en disco (`.cache_aleph_poligonos/_indice_veredas.json`) para cargas
-    instantáneas (<0.01 s) incluso sin internet. NUNCA cachea resultados vacíos.
-    """
     import pandas as pd
 
     mem_hit = _MEM_CACHE_CATALOGOS.get("veredas")
@@ -615,7 +589,6 @@ def listar_indice_veredas_rapido(
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, "_indice_veredas.json")
 
-    # 1) Caché local en disco (0 bytes de red)
     try:
         if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 20:
             with open(cache_path, "r", encoding="utf-8") as f:
@@ -628,7 +601,6 @@ def listar_indice_veredas_rapido(
     except Exception:
         pass
 
-    # 2) Consulta directa en 1 solo viaje SQL a Supabase PostGIS (`veredas_geometria` -> fallback `veredas_poblacion`)
     filas_ok: List[Dict[str, str]] = []
     try:
         from sqlalchemy import text
@@ -657,8 +629,8 @@ def listar_indice_veredas_rapido(
                         f'SELECT DISTINCT TRIM(CAST("{c_m}" AS TEXT)), TRIM(CAST("{c_v}" AS TEXT)) '
                         f'FROM public."{tb_name}" '
                         f'WHERE "{c_m}" IS NOT NULL AND "{c_v}" IS NOT NULL '
-                        f'AND TRIM(CAST("{c_m}" AS TEXT)) <> \'\' AND TRIM(CAST("{c_v}" AS TEXT)) <> \'\' '
-                        f'ORDER BY 1, 2'
+                        f"AND TRIM(CAST(\"{c_m}\" AS TEXT)) <> '' AND TRIM(CAST(\"{c_v}\" AS TEXT)) <> '' "
+                        f"ORDER BY 1, 2"
                     )
                 ).fetchall()
                 if rows:
@@ -684,11 +656,6 @@ def listar_catalogo_cuencas_rapido(
     cache_dir: str = CACHE_DIR_DEFAULT,
     timeout_s: int = 12,
 ) -> Any:
-    """
-    Carga el catálogo de atributos de `public.cuencas` (`nomah..nss3`, sin geometrías)
-    en 1 sola consulta SQL y lo guarda en disco (`.cache_aleph_poligonos/_catalogo_cuencas.json`)
-    para que el selector de cuencas abra al instante incluso sin internet.
-    """
     import pandas as pd
 
     mem_hit = _MEM_CACHE_CATALOGOS.get("cuencas")
@@ -748,8 +715,10 @@ def listar_catalogo_cuencas_rapido(
     return pd.DataFrame()
 
 
+# ==============================================================================
+# CACHÉ PERSISTENTE EN DISCO PARA CAPAS BASE POSTGIS (GeoParquet / GeoJSON.gz)
+# ==============================================================================
 def _ruta_cache_sql_base(clave_sql: str, geom_col: str = "geometry", cache_dir: str = CACHE_DIR_DEFAULT) -> Tuple[str, str]:
-    """Devuelve `(ruta_parquet, ruta_geojson_gz)` deterministas dentro de `.cache_aleph_poligonos/`."""
     os.makedirs(cache_dir, exist_ok=True)
     norm_q = re.sub(r"\s+", " ", str(clave_sql or "").strip()).lower()
     h = hashlib.sha1(f"{norm_q}|{str(geom_col).lower()}".encode("utf-8")).hexdigest()[:14]
@@ -766,18 +735,10 @@ def leer_cache_sql_disco(
     ttl_dias: float = 7.0,
     permitir_expirado: bool = False,
 ) -> Optional[gpd.GeoDataFrame]:
-    """
-    Lee una capa espacial SQL desde el caché local en disco (`.parquet` Snappy o `.geojson.gz`).
-    Retorna `None` si no existe o expiró (salvo `permitir_expirado=True` como paracaídas offline).
-    """
-    import gzip
-    import time
-
     p_pq, p_gz = _ruta_cache_sql_base(clave_sql, geom_col=geom_col, cache_dir=cache_dir)
     max_age_s = float(max(0.01, ttl_dias)) * 86400.0
     ahora = time.time()
 
-    # 1) Preferir GeoParquet (Snappy — ultra rápido ~0.05 s)
     if os.path.isfile(p_pq) and os.path.getsize(p_pq) > 64:
         age = ahora - os.path.getmtime(p_pq)
         if permitir_expirado or age <= max_age_s:
@@ -790,7 +751,6 @@ def leer_cache_sql_disco(
             except Exception:
                 pass
 
-    # 2) Respaldo GeoJSON comprimido (`.geojson.gz`, 0 dependencias externas)
     if os.path.isfile(p_gz) and os.path.getsize(p_gz) > 40:
         age = ahora - os.path.getmtime(p_gz)
         if permitir_expirado or age <= max_age_s:
@@ -814,13 +774,6 @@ def guardar_cache_sql_disco(
     geom_col: str = "geometry",
     cache_dir: str = CACHE_DIR_DEFAULT,
 ) -> Optional[str]:
-    """
-    Guarda un GeoDataFrame no vacío en disco (`.parquet` Snappy con respaldo automático
-    `.geojson.gz`) usando escritura atómica (`.tmp` -> `os.replace`) para no corromper
-    archivos si se interrumpe Streamlit.
-    """
-    import gzip
-
     if gdf is None or getattr(gdf, "empty", True):
         return None
 
@@ -829,7 +782,6 @@ def guardar_cache_sql_disco(
     if g_save.crs is None:
         g_save = g_save.set_crs(epsg=4326)
 
-    # Sanitizar columnas de objetos complejos (dict/list/Decimal) para compatibilidad Arrow/JSON
     gcol_name = g_save.geometry.name
     for c in list(g_save.columns):
         if c == gcol_name:
@@ -841,7 +793,6 @@ def guardar_cache_sql_disco(
             except Exception:
                 g_save[c] = g_save[c].astype(str)
 
-    # 1) Intentar GeoParquet Snappy
     try:
         tmp_pq = p_pq + ".tmp"
         g_save.to_parquet(tmp_pq, compression="snappy")
@@ -854,7 +805,6 @@ def guardar_cache_sql_disco(
         except Exception:
             pass
 
-    # 2) Respaldo seguro GeoJSON.gz (sin depender de pyarrow ni fiona)
     try:
         g_ll = g_save.to_crs("+proj=longlat +datum=WGS84 +no_defs") if g_save.crs.to_epsg() != 4326 else g_save
         for c in list(g_ll.columns):
@@ -874,19 +824,94 @@ def guardar_cache_sql_disco(
     return None
 
 
+def _optimizar_select_estrella_postgis(
+    conn: Any,
+    query_sql: str,
+    geom_col_alias: str = "geometry",
+    simplify_tol_cuencas: float = 0.0005,
+) -> Tuple[str, str]:
+    """
+    Si `query_sql` es un `SELECT * FROM [public.]<tabla>` simple (como `SELECT * FROM cuencas`),
+    inspecciona `information_schema.columns` para:
+      1. Detectar el nombre real de la columna geométrica (`geom` vs `geometry`) y evitar
+         el error `Query missing geometry column 'geometry'` tras descargar todo.
+      2. Aplicar `ST_SimplifyPreserveTopology(..., tol)` en el servidor PostGIS para tablas
+         poligonales pesadas (`cuencas`, `veredas_geometria`, `municipios`), reduciendo el
+         volumen de red ~15-25× (de >50 MB a ~2 MB) y conservando el alias esperado.
+    Retorna `(sql_optimizado, geom_col_final)`.
+    """
+    from sqlalchemy import text
+
+    m = re.match(r"^\s*SELECT\s+\*\s+FROM\s+(?:public\.)?([a-zA-Z0-9_]+)\s*;?\s*$", str(query_sql), re.IGNORECASE)
+    if not m:
+        return str(query_sql), geom_col_alias
+
+    tb = m.group(1)
+    try:
+        cols_info = conn.execute(
+            text(
+                "SELECT column_name, data_type, udt_name "
+                "FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = :tb "
+                "ORDER BY ordinal_position"
+            ),
+            {"tb": tb},
+        ).fetchall()
+    except Exception:
+        return str(query_sql), geom_col_alias
+
+    if not cols_info:
+        return str(query_sql), geom_col_alias
+
+    gcol_real = None
+    attr_cols: List[str] = []
+    for cname, dt, udt in cols_info:
+        cn = str(cname)
+        if str(udt).lower() == "geometry" or str(dt).lower() == "user-defined":
+            if gcol_real is None or cn.lower() in ("geom", "geometry"):
+                gcol_real = cn
+        else:
+            attr_cols.append(cn)
+
+    if not gcol_real:
+        return str(query_sql), geom_col_alias
+
+    p = _detectar_prefijo_st(conn)
+    g_id = f'"{gcol_real}"'
+    g_4326 = (
+        f"CASE WHEN {p}ST_SRID({g_id}) IN (0, 4326) "
+        f"THEN {p}ST_SetSRID({g_id}, 4326) "
+        f"ELSE {p}ST_Transform({g_id}, 4326) END"
+    )
+
+    tb_low = tb.lower()
+    if tb_low in ("cuencas", "veredas_geometria"):
+        g_expr = f"{p}ST_SimplifyPreserveTopology({g_4326}, {float(simplify_tol_cuencas)})"
+    elif tb_low in ("municipios", "predios"):
+        g_expr = f"{p}ST_SimplifyPreserveTopology({g_4326}, 0.00025)"
+    else:
+        g_expr = g_4326
+
+    alias_ok = geom_col_alias if geom_col_alias.replace("_", "").isalnum() else "geometry"
+    sel_attrs = ", ".join(f'"{c}"' for c in attr_cols if c.lower() != alias_ok.lower())
+    sel_all = f'{sel_attrs}, {g_expr} AS "{alias_ok}"' if sel_attrs else f'{g_expr} AS "{alias_ok}"'
+    return f'SELECT {sel_all} FROM public."{tb}" WHERE {g_id} IS NOT NULL', alias_ok
+
+
 def cargar_sql_postgis_con_cache_disco(
     query_sql: str,
     geom_col: str = "geometry",
     cache_dir: str = CACHE_DIR_DEFAULT,
     ttl_dias: float = 7.0,
-    timeout_s: int = 45,
+    timeout_s: int = 55,
 ) -> Optional[gpd.GeoDataFrame]:
     """
     Ejecuta una consulta espacial `SELECT ...` en PostGIS con caché persistente en disco:
       1. Si existe caché local vigente (`<= ttl_dias`), lo lee en <0.1 s (0 bytes de red).
-      2. Si no existe, ejecuta `gpd.read_postgis` con `statement_timeout` estricto y lo guarda
-         en `.cache_aleph_poligonos/sql_*.parquet` (o `.geojson.gz`).
-      3. Si la red falla o agota tiempo, intenta servir caché expirado local (modo offline).
+      2. Si no existe, optimiza `SELECT * FROM <tabla>` (auto-detecta `geom`/`geometry` y
+         simplifica en el servidor PostGIS para reducir ~20× el tráfico de red), ejecuta
+         `gpd.read_postgis` con `statement_timeout` y persiste en `.cache_aleph_poligonos/`.
+      3. Si la red falla, sirve automáticamente el caché expirado local (modo offline).
     """
     gdf_hit = leer_cache_sql_disco(query_sql, geom_col=geom_col, cache_dir=cache_dir, ttl_dias=ttl_dias, permitir_expirado=False)
     if gdf_hit is not None and not gdf_hit.empty:
@@ -899,15 +924,15 @@ def cargar_sql_postgis_con_cache_disco(
         engine = get_engine()
         if engine is not None:
             with engine.begin() as conn:
-                conn.execute(text(f"SET LOCAL statement_timeout = '{int(max(10, timeout_s))}s'"))
-                gdf_res = gpd.read_postgis(text(str(query_sql)), conn, geom_col=geom_col)
+                conn.execute(text(f"SET LOCAL statement_timeout = '{int(max(12, timeout_s))}s'"))
+                sql_opt, gcol_eff = _optimizar_select_estrella_postgis(conn, str(query_sql), geom_col_alias=geom_col)
+                gdf_res = gpd.read_postgis(text(sql_opt), conn, geom_col=gcol_eff)
             if gdf_res is not None and not gdf_res.empty:
                 if gdf_res.crs is None:
                     gdf_res = gdf_res.set_crs(epsg=4326)
                 guardar_cache_sql_disco(gdf_res, query_sql, geom_col=geom_col, cache_dir=cache_dir)
                 return gdf_res
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[aleph_fast_loader] Aviso cargando SQL ({str(query_sql)[:60]}): {exc}")
 
-    # Respaldo offline si había una copia local anterior expirada
     return leer_cache_sql_disco(query_sql, geom_col=geom_col, cache_dir=cache_dir, ttl_dias=ttl_dias, permitir_expirado=True)
