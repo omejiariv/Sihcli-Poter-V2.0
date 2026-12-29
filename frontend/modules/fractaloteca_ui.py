@@ -752,6 +752,13 @@ def render_atlas_comparativo(nombre_territorio: str = "Territorio Activo") -> No
         st.info("Guarda al menos 2 fichas en el Laboratorio para explorar el Atlas Comparativo.")
         return
 
+    # 📖 GUIA DE INTERPRETACION DEL ATLAS COMPARATIVO
+    try:
+        from modules.fractal_atlas_guide import render_guia_interpretacion_atlas as _render_guia_atlas
+        _render_guia_atlas(df_all)
+    except Exception:
+        pass
+
     # 1. Espacio Morfométrico (D₂D vs Lacunaridad) + Escala Física vs D₂D
     cg1, cg2 = st.columns(2)
     with cg1:
@@ -772,7 +779,7 @@ def render_atlas_comparativo(nombre_territorio: str = "Territorio Activo") -> No
                         x=grp["dimension_fractal_2d"],
                         y=grp["lacunaridad_media"],
                         mode="markers",
-                        name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0]}",
+                        name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0].rstrip(',;:')}",
                         marker=dict(
                             size=12,
                             color=t_info["color_hex"],
@@ -812,7 +819,7 @@ def render_atlas_comparativo(nombre_territorio: str = "Territorio Activo") -> No
                         x=grp["escala_fisica_m"],
                         y=grp["dimension_fractal_2d"],
                         mode="markers",
-                        name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0]}",
+                        name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0].rstrip(',;:')}",
                         marker=dict(size=12, color=t_info["color_hex"], line=dict(color="#fff", width=1.2)),
                         hovertext=[
                             f"<b>{_esc(r.get('especie_o_etiqueta') or r.get('nombre_muestra'))}</b><br>"
@@ -860,7 +867,7 @@ def render_atlas_comparativo(nombre_territorio: str = "Territorio Activo") -> No
             fig_box.add_trace(
                 go.Box(
                     y=grp[col_m],
-                    name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0]}",
+                    name=f"{t_info['icono']} {t_info['nombre'].split(' ')[0].rstrip(',;:')}",
                     marker_color=t_info["color_hex"],
                     boxpoints="all",
                     jitter=0.25,
@@ -942,6 +949,13 @@ def render_atlas_comparativo(nombre_territorio: str = "Territorio Activo") -> No
             d_row[col_name] = fn(r)
         filas_t.append(d_row)
     st.dataframe(pd.DataFrame(filas_t), width="stretch", hide_index=True)
+
+    # 🧠 SINTESIS AUTOMATICA DEL COMPARADOR LADO A LADO
+    try:
+        from modules.fractal_atlas_guide import render_sintesis_comparador_atlas as _render_sint_cmp
+        _render_sint_cmp(df_cmp)
+    except Exception:
+        pass
 
     # Radar de firma estructural + Rosa superpuesta
     rc1, rc2 = st.columns(2)

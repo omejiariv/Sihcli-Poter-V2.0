@@ -778,12 +778,32 @@ def render_biblioteca_alejandria(
         )
         df_s_filt = df_cat.copy() if sala_sel == "(Todas las Salas)" else df_cat[df_cat["Sala"] == sala_sel].copy()
 
-        nivs_disp = ["(Todas las escalas)"] + sorted(df_s_filt["Nivel_Unidad"].dropna().astype(str).replace("", pd.NA).dropna().unique().tolist()) if not df_s_filt.empty else ["(Todas las escalas)"]
+        # ⚡ DFI FIX: ESCALA VEREDAS ANTIOQUIA Y ETIQUETAS LEGIBLES EN SALAS
+        _raw_nivs = sorted(df_s_filt['Nivel_Unidad'].dropna().astype(str).replace('', pd.NA).dropna().unique().tolist()) if not df_s_filt.empty else []
+        if 'vereda' not in _raw_nivs:
+            _raw_nivs = sorted(_raw_nivs + ['vereda'])
+        nivs_disp = ['(Todas las escalas)'] + _raw_nivs
+        _etiq_niv_salas = {
+            '(Todas las escalas)': '(Todas las escalas)',
+            'vereda': '🏡 Veredas (Antioquia)',
+            'vereda_med': '🌿 Veredas (Medellín)',
+            'barrio_med': '🏘️ Barrios (Medellín)',
+            'comuna_med': '🏙️ Comunas (Medellín)',
+            'correg_med': '🌾 Corregimientos (Medellín)',
+            'mpio': '🏢 Municipios',
+            'subregion': '🧩 Subregiones',
+            'car': '🦅 Autoridades Ambientales (CAR)',
+            'depto': '🏛️ Departamental',
+            'cuenca_nss3_unica': '💧 Cuencas NSS3',
+            'cuenca_nss2_unica': '💧 Cuencas NSS2',
+            'cuenca_nss1_unica': '💧 Cuencas NSS1',
+        }
         niv_sel = f2.selectbox(
             "Escala / Nivel de unidad:",
             options=nivs_disp,
+            format_func=lambda _k: _etiq_niv_salas.get(_k, _k),
             key="flib_niv_sel",
-            help="Separa cuencas NSS3, municipios, barrios de Medellín, veredas o muestras de campo/laboratorio.",
+            help="Separa cuencas NSS3, municipios, barrios de Medellín, veredas de Antioquia/Medellín o muestras de campo/laboratorio.",
         )
         if niv_sel != "(Todas las escalas)":
             df_s_filt = df_s_filt[df_s_filt["Nivel_Unidad"] == niv_sel]

@@ -64,10 +64,7 @@ try:
     encender_gemelo_digital()
 except: pass
 
-if st.sidebar.button("🧹 Limpiar Memoria y Recargar"):
-    st.cache_data.clear()
-    st.rerun()
-
+# (Botón duplicado de purga unificado en El Aleph)
 st.title("💧 Aguas Subterráneas: El Corazón Invisible")
 with st.expander("🌊 Manifiesto de las Aguas Ocultas", expanded=False):
     st.markdown("""
@@ -661,9 +658,19 @@ if gdf_zona is not None:
             cols[3].metric("🌱 Infilt.", fmt(inf_med, "mm/a"))
             cols[4].metric("💧 Recarga", fmt(rec_med, "mm/a"), help="Oferta hídrica subterránea")
             cols[5].metric("🌊 Escorrentía", fmt(esc_med, "mm/a"))
-            cols[6].metric("⚖️ Q. Medio", f"{q_medio_m3s:.2f} m³/s")
-            cols[7].metric("📉 Q. Min 50a", f"{q_min_50a:.2f} m³/s", delta_color="inverse", help="Caudal mínimo (Tr=50a)")
-            cols[8].metric("🐟 Q. Eco.", f"{q_eco:.2f} m³/s", help="Caudal ambiental (Q95)")
+            # ⚡ DFI FIX: UNIDADES DINAMICAS L/s VS m3/s
+            def _fmt_q_sub(_qv):
+                try:
+                    _f = float(_qv)
+                    if abs(_f) < 0.05:
+                        _ls = _f * 1000.0
+                        return f'{_ls:.1f} L/s' if abs(_ls) >= 10.0 else f'{_ls:.2f} L/s'
+                    return f'{_f:.2f} m³/s'
+                except Exception:
+                    return '0.00 L/s'
+            cols[6].metric("⚖️ Q. Medio", _fmt_q_sub(q_medio_m3s))
+            cols[7].metric("📉 Q. Min 50a", _fmt_q_sub(q_min_50a), delta_color="inverse", help="Caudal mínimo (Tr=50a)")
+            cols[8].metric("🐟 Q. Eco.", _fmt_q_sub(q_eco), help="Caudal ambiental (Q95)")
             cols[9].metric("📡 Ests.", len(df_puntos))
             
             # --- ❤️ BISTURÍ 2: EL LATIDO DEL RÍO (Conexión de Salida) ---

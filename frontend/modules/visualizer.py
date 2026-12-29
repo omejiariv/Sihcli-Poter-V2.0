@@ -1085,8 +1085,18 @@ def display_spatial_distribution_tab(
         # =====================================================================
         if gdf_municipios is not None and not gdf_municipios.empty:
             # 🔍 Buscador Inteligente: Encuentra el nombre y el código
-            col_nom_m = next((c for c in gdf_municipios.columns if c.lower() in ['mpio_cnmbr', 'nombre', 'nom_muni']), gdf_municipios.columns[0])
-            col_cod_m = 'mpio_cdpmp' if 'mpio_cdpmp' in gdf_municipios.columns else gdf_municipios.columns[1]
+            # ⚡ DFI FIX: TOOLTIP MUNICIPIO VS CODIGO DANE
+            _cols_m = [c for c in gdf_municipios.columns if c.lower() != 'geometry']
+            col_nom_m = next((c for c in _cols_m if c.lower() in ('mpio_cnmbr', 'municipio', 'nomb_mpio', 'nom_mpio', 'nombre', 'nom_muni', 'mpio_nombre', 'name')), _cols_m[0])
+            col_cod_m = next((c for c in _cols_m if c != col_nom_m and c.lower() in ('mpio_cdpmp', 'codigo_dane', 'cod_dane', 'cod_mpio', 'codigo', 'dane', 'mpio_ccdgo', 'id_mpio')), (_cols_m[1] if len(_cols_m) > 1 and _cols_m[1] != col_nom_m else col_nom_m))
+            # Verificación por contenido: si col_nom_m contiene dígitos y col_cod_m texto, intercambiar
+            try:
+                _v_n = str(gdf_municipios[col_nom_m].dropna().iloc[0]).strip()
+                _v_c = str(gdf_municipios[col_cod_m].dropna().iloc[0]).strip()
+                if _v_n.replace('-', '').isdigit() and not _v_c.replace('-', '').isdigit():
+                    col_nom_m, col_cod_m = col_cod_m, col_nom_m
+            except Exception:
+                pass
             
             folium.GeoJson(
                 gdf_municipios,

@@ -210,13 +210,20 @@ def get_live_oni_data():
     url = "https://psl.noaa.gov/data/correlation/oni.data"
     try:
         txt_content = fetch_url_secure(url)
-        df = pd.read_csv(
-            StringIO(txt_content),
-            skiprows=1,
-            sep=r'\s+',
-            header=None,
-            names=['YEAR', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12']
-        )
+        # ⚡ DFI FIX: PARSER ROBUSTO NOAA ONI (TOLERANTE A PIE DE PAGINA)
+        _oni_cols = ['YEAR', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12']
+        _oni_rows = []
+        for _ln in str(txt_content or '').splitlines()[1:]:
+            _toks = _ln.strip().split()
+            if len(_toks) >= 2 and _toks[0].isdigit() and 1900 <= int(_toks[0]) <= 2100:
+                try:
+                    if abs(float(_toks[1])) >= 500.0:
+                        continue
+                except Exception:
+                    continue
+                _row_13 = _toks[:13] + [np.nan] * max(0, 13 - len(_toks))
+                _oni_rows.append(_row_13)
+        df = pd.DataFrame(_oni_rows, columns=_oni_cols)
         df['YEAR'] = pd.to_numeric(df['YEAR'], errors='coerce')
         df = df.dropna(subset=['YEAR'])
         df_melt = df.melt(id_vars=['YEAR'], var_name='mes', value_name='oni')
