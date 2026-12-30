@@ -155,9 +155,7 @@ def cargar_y_cortar_dem(ruta_dem, _gdf_corte, zona_id):
         st.error(f"Error de conexión con el Backend: {e}")
         return None, "API_ERROR", None
 
-st.title("🏔️ Análisis Geomorfológico y Terreno 3D")
-st.markdown("Esta herramienta utiliza el **Modelo Digital de Elevación (DEM)** para modelar el terreno, calcular pendientes, extraer vectores de drenaje y realizar diagnósticos hidrológicos automáticos.")
-
+# 🎨 HERO GEOMORFOLOGIA PRO (el banner ejecutivo se renderiza con las métricas del DEM)
 nombre_zona = st.session_state.get('aleph_lugar', 'MEDELLIN')
 nivel_jerarquico = st.session_state.get('aleph_escala', 'Municipal')
 gdf_zona_seleccionada = None
@@ -398,13 +396,23 @@ if gdf_zona_seleccionada is not None:
             acc = st.session_state.get('acc_obj')
             fdir = st.session_state.get('fdir_obj')
 
-            # KPIs
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Mínima", f"{min_el:.0f} m")
-            c2.metric("Máxima", f"{max_el:.0f} m")
-            c3.metric("Media", f"{mean_el:.0f} m")
-            c4.metric("Rango", f"{max_el - min_el:.0f} m")
-
+            # KPIs + Hero Ejecutivo (Módulo Geomorfología Pro v3)
+            try:
+                from modules.geomorfologia_fractal_bridge import render_encabezado_geomorfologia_pro
+                render_encabezado_geomorfologia_pro(
+                    nombre_zona=nombre_zona,
+                    nivel_jerarquico=nivel_jerarquico,
+                    min_el=min_el,
+                    max_el=max_el,
+                    mean_el=mean_el,
+                    elevs_valid=elevs_valid,
+                )
+            except Exception:
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric('Mínima', f'{min_el:.0f} m')
+                c2.metric('Máxima', f'{max_el:.0f} m')
+                c3.metric('Media', f'{mean_el:.0f} m')
+                c4.metric('Rango', f'{max_el - min_el:.0f} m')
             tab1, tab2, tab3, tab4, tab6, tab7, tab8, tab9, tab5 = st.tabs([
                 "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría",
                 "🌊 Hidrología", "📊 Índices Morfo-métricos", "🚨 Amenazas",
@@ -500,98 +508,19 @@ if gdf_zona_seleccionada is not None:
             # --- TAB 3: HIPSOMETRÍA ---
             # =====================================================================
             with tab3:
-                elevs_sorted = np.sort(elevs_valid)[::-1]
-                total_pixels = len(elevs_sorted)
-                
-                if total_pixels > 0:
-                    x_pct = np.linspace(0, 100, total_pixels)
-                    idx = np.linspace(0, total_pixels-1, min(500, total_pixels), dtype=int)
-                    
-                    c_hip1, c_hip2 = st.columns(2)
-                    with c_hip1:
-                        fig_hyp = go.Figure()
-                        fig_hyp.add_trace(go.Scatter(x=x_pct[idx], y=elevs_sorted[idx], fill='tozeroy', name='Real', line=dict(color='#2E86C1')))
-                        fig_hyp.update_layout(title="Curva Hipsométrica (Absoluta)", xaxis_title="% Área Acumulada", yaxis_title="Altitud (m.s.n.m)", height=450, margin=dict(l=0,r=0,t=40,b=0))
-                        st.plotly_chart(fig_hyp, config={'scrollZoom': True})
-    
-                    with c_hip2:
-                        h_rel = (elevs_sorted[idx] - min_el) / (max_el - min_el) if max_el > min_el else np.zeros_like(idx)
-                        a_rel = x_pct[idx] / 100.0 
-                        
-                        fig_adim = go.Figure()
-                        fig_adim.add_trace(go.Scatter(x=a_rel, y=h_rel, name='Cuenca Actual', line=dict(color='#E74C3C', width=3)))
-                        fig_adim.add_trace(go.Scatter(x=[0, 1], y=[1, 0], name='Equilibrio (Ref)', line=dict(color='gray', dash='dot')))
-                        fig_adim.update_layout(title="Curva Adimensional (Ciclo de Erosión)", xaxis_title="Área Relativa (a/A)", yaxis_title="Altura Relativa (h/H)", height=450, margin=dict(l=0,r=0,t=40,b=0))
-                        st.plotly_chart(fig_adim, config={'scrollZoom': True})
-                        
-                    st.info("**Interpretación Adimensional:**\n* **Curva Convexa:** Cuenca joven.\n* **Curva Concava:** Cuenca vieja.\n* **Forma de 'S':** Cuenca madura.")
-                    
-                    st.markdown("---")
-                    st.markdown("#### 🧮 Ecuación Hipsométrica $A(h)$")
-                    
-                    z_poly = np.polyfit(elevs_sorted[idx], x_pct[idx], 3)
-                    col_eq1, col_eq2 = st.columns([2, 1])
-                    with col_eq1: st.latex(f"A(h) = {z_poly[0]:.3e} \\cdot h^3 {z_poly[1]:+.3e} \\cdot h^2 {z_poly[2]:+.3e} \\cdot h {z_poly[3]:+.3e}")
-                    
-                    with col_eq2:
-                        p_func = np.poly1d(z_poly)
-                        y_pred = p_func(elevs_sorted[idx])
-                        y_real = x_pct[idx]
-                        r2 = 1 - (np.sum((y_real - y_pred) ** 2) / (np.sum((y_real - np.mean(y_real)) ** 2) + 1e-9))
-                        st.metric("Precisión del Ajuste ($R^2$)", f"{r2:.4f}")
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_hipsometria_pro
+                    render_tab_hipsometria_pro(
+                        nombre_zona=nombre_zona,
+                        nivel_jerarquico=nivel_jerarquico,
+                        elevs_valid=elevs_valid,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        get_engine_fn=get_engine,
+                    )
+                except Exception as _exc_t3:
+                    st.error(f'Error en Hipsometría Pro: {_exc_t3}')
 
-                # =================================================================
-                # 🚀 INYECCIÓN A LA MATRIZ MAESTRA HIPSOMÉTRICA (GEMELO DIGITAL)
-                # =================================================================
-                st.markdown("---")
-                st.markdown("#### 💾 Forja de Ecuaciones (Matriz Maestra)")
-                st.info("Guarda esta ecuación polinómica en SQL. El módulo de **Calidad y Vertimientos** usará estos coeficientes para calcular el caudal exacto del río en cualquier altitud.")
-                
-                if st.button("🚀 Inyectar Ecuación a Base de Datos", type="primary"):
-                    try:
-                        from sqlalchemy import text
-                        from modules.utils import normalizar_texto
-                        
-                        # Crear llave universal (Mismo formato del Módulo 09)
-                        nivel_llave = "MUNICIPAL" if "Municipio" in nombre_zona else "CUENCA" # Ajustar según tu selector
-                        t_norm = normalizar_texto(nombre_zona).upper().replace(" ", "_")
-                        llave_u = f"{nivel_llave}_{t_norm}_TOTAL"
-                        
-                        # Estructurar los datos
-                        df_hipso_db = pd.DataFrame([{
-                            "LLAVE_UNIVERSAL": llave_u,
-                            "Territorio": nombre_zona,
-                            "Nivel": nivel_llave,
-                            "Coef_C3": float(z_poly[0]),
-                            "Coef_C2": float(z_poly[1]),
-                            "Coef_C1": float(z_poly[2]),
-                            "Coef_C0": float(z_poly[3]),
-                            "R2_Ajuste": float(r2),
-                            "H_Minima": float(h_min),
-                            "H_Maxima": float(h_max)
-                        }])
-                        
-                        # Asegurar que la tabla existe y guardar
-                        engine_sql = get_engine()
-                        with engine_sql.connect() as conn:
-                            conn.execute(text('''
-                                CREATE TABLE IF NOT EXISTS matriz_maestra_hipsometrica (
-                                    "LLAVE_UNIVERSAL" TEXT PRIMARY KEY,
-                                    "Territorio" TEXT, "Nivel" TEXT,
-                                    "Coef_C3" FLOAT, "Coef_C2" FLOAT, "Coef_C1" FLOAT, "Coef_C0" FLOAT,
-                                    "R2_Ajuste" FLOAT, "H_Minima" FLOAT, "H_Maxima" FLOAT
-                                );
-                            '''))
-                            # Upsert: Borrar si existe y volver a insertar
-                            conn.execute(text(f"DELETE FROM matriz_maestra_hipsometrica WHERE \"LLAVE_UNIVERSAL\" = '{llave_u}'"))
-                            
-                        df_hipso_db.to_sql('matriz_maestra_hipsometrica', engine_sql, if_exists='append', index=False)
-                        st.success(f"✅ ¡Ecuación A(h) para **{nombre_zona}** guardada exitosamente en el Gemelo Digital!")
-                        
-                    except Exception as e:
-                        st.error(f"🚨 Error inyectando a SQL: {e}")
-                    
-            # --- TAB 4: HIDROLOGÍA ---
             with tab4:
                 import math
                 st.subheader(f"🌊 Hidrología: Red de Drenaje y Cuencas - {nombre_zona}")
@@ -923,124 +852,20 @@ if gdf_zona_seleccionada is not None:
 
             # --- TAB 7: AMENAZAS ---
             with tab7:
-                st.subheader("🚨 Zonificación de Amenazas Hidrológicas")
-                def mapa_amenaza_contexto(mask_binaria, color_amenaza, titulo, gdf_oficial):
-                    from rasterio import features
-                    fig = go.Figure()
-
-                    if gdf_oficial is not None:
-                        gdf_4326 = gdf_oficial.to_crs("EPSG:4326")
-                        poly = gdf_4326.geometry.iloc[0]
-                        xo, yo = poly.exterior.coords.xy if poly.geom_type == 'Polygon' else max(poly.geoms, key=lambda a: a.area).exterior.coords.xy
-                        fig.add_trace(go.Scattermapbox(mode="lines", lon=list(xo), lat=list(yo), line={'width': 3, 'color': '#00FF00'}, name="Cuenca Oficial"))
-                        c_lat, c_lon = gdf_4326.centroid.y.mean(), gdf_4326.centroid.x.mean()
-                    else: c_lat, c_lon = 6.2, -75.5
-
-                    try:
-                        try: r = cargar_capa_espacial_cache("SELECT * FROM red_drenaje", engine, geom_col='geometry')
-                        except: r = cargar_capa_espacial_cache("SELECT * FROM red_drenaje", engine, geom_col='geom')
-                        
-                        if gdf_oficial is not None:
-                            r_clip = gpd.clip(r.to_crs("EPSG:3116"), gdf_oficial.to_crs("EPSG:3116"))
-                            if not r_clip.empty:
-                                r_viz = r_clip.to_crs("EPSG:4326")
-                                l, lt = [], []
-                                for g in r_viz.geometry:
-                                    if g.geom_type=='LineString': x,y=g.xy; l.extend(list(x)+[None]); lt.extend(list(y)+[None])
-                                    elif g.geom_type=='MultiLineString': 
-                                        for s in g.geoms: x,y=s.xy; l.extend(list(x)+[None]); lt.extend(list(y)+[None])
-                                fig.add_trace(go.Scattermapbox(mode="lines", lon=l, lat=lt, line={'width':1.5, 'color':'#0044FF'}, name="Red Drenaje"))
-                    except: pass
-
-                    geoms = [shape(g) for g, v in features.shapes(np.ascontiguousarray(mask_binaria, dtype=np.uint8), transform=transform) if v == 1]
-                    if geoms:
-                        gdf_threat = gpd.GeoDataFrame({'geometry': geoms}, crs=meta['crs']).to_crs("EPSG:3116")
-                        gdf_threat = gdf_threat[gdf_threat.geometry.area > 900]
-                        if not gdf_threat.empty:
-                            gdf_threat['geometry'] = gdf_threat.simplify(20).to_crs("EPSG:4326")
-                            fig.add_trace(go.Choroplethmapbox(geojson=gdf_threat.geometry.__geo_interface__, locations=gdf_threat.index, z=[1]*len(gdf_threat), colorscale=[[0, color_amenaza], [1, color_amenaza]], showscale=False, marker_opacity=0.6, name="Zona Amenaza"))
-                        else: st.info("✅ Zona segura (Amenazas pequeñas filtradas).")
-                    else: st.info("✅ Sin amenazas detectadas.")
-
-                    fig.update_layout(title=titulo, mapbox_style="open-street-map", mapbox_zoom=12, mapbox_center={"lat": c_lat, "lon": c_lon}, height=600, margin=dict(l=0,r=0,t=30,b=0))
-                    st.plotly_chart(fig, width="stretch", config={'scrollZoom': True})
-
-                def caja_analisis_ai(mask_riesgo, tipo):
-                    pct = (np.sum(mask_riesgo) / mask_riesgo.size) * 100
-                    color = "red" if "Torrencial" in tipo else "#0099FF"
-                    nivel = "CRÍTICO" if pct > 5 else ("Medio" if pct > 1 else "Bajo")
-                    st.markdown(f"""
-                    <div style="border-left: 5px solid {color}; padding: 15px; background-color: rgba(240,242,246,0.5); border-radius: 5px; margin-bottom: 20px;">
-                        <strong style="color: {color}; font-size: 1.1em;">📊 Diagnóstico: {tipo}</strong>
-                        <ul style="margin-bottom: 0;"><li><b>Área Afectada:</b> {pct:.2f}% de la zona visible.</li><li><b>Nivel de Alerta:</b> {nivel}</li></ul>
-                    </div>""", unsafe_allow_html=True)
-
-                if 'acc' in locals() and acc is not None and 'slope_deg' in locals():
-                    min_h, min_w = min(slope_deg.shape[0], acc.shape[0]), min(slope_deg.shape[1], acc.shape[1])
-                    s_core, acc_raw = slope_deg[:min_h, :min_w], acc[:min_h, :min_w]
-                    a_core_log = np.log1p(acc_raw)
-                    
-                    t1, t2 = st.tabs(["🔴 Avenida Torrencial", "🔵 Inundación (TWI)"])
-                    
-                    with t1:
-                        c_t1, c_t2 = st.columns([1, 3])
-                        with c_t1:
-                            st.markdown("#### Parámetros Físicos y Energía")
-                            q_max_aleph = st.session_state.get('aleph_q_max_m3s', 0.0)
-                            s_range = st.slider("Rango de Pendiente Crítica (°)", 0.0, 60.0, (15.0, 45.0), key="s_torrencial")
-                            if q_max_aleph > 0:
-                                st.success(f"🧠 **Caudal Pico Sincronizado:** {q_max_aleph:,.1f} m³/s")
-                                a_sugerido = max(4.0, 8.5 - np.log10(q_max_aleph + 1))
-                            else:
-                                st.warning("⚠️ Usando energía teórica. Ejecuta el Aleph en la Pág 01.")
-                                a_sugerido = 6.0
-                                
-                            a_umb = st.slider("Umbral de Energía (Acumulación Log):", min_value=4.0, max_value=9.0, value=float(a_sugerido), step=0.1, key="a_torrencial")
-                            
-                            if st.button("🚀 Guardar Zona Torrencial (Para Biodiversidad)"):
-                                st.session_state['aleph_twi_umbral'] = a_umb
-                                st.session_state['aleph_pendiente_max'] = s_range[1]
-                                st.session_state['aleph_pendiente_min'] = s_range[0]
-                                st.toast("✅ Zona torrencial guardada para diseño de bosques de protección.", icon="🪨")
-
-                        with c_t2:
-                            mask_t = (s_core >= s_range[0]) & (s_core <= s_range[1]) & (a_core_log >= a_umb)
-                            caja_analisis_ai(mask_t, "Avenida Torrencial (Flujo de Detritos)")
-                            mapa_amenaza_contexto(mask_t, "#e74c3c", f"Zonas de Alta Energía / Susceptibilidad Torrencial", gdf_zona_seleccionada)
-
-                    with t2:
-                        c_in1, c_in2 = st.columns([1, 3])
-                        with c_in1:
-                            st.markdown("#### Motor Hidráulico (Manning-TWI)")
-                            q_max_aleph = st.session_state.get('aleph_q_max_m3s', 0.0)
-                            if q_max_aleph > 0:
-                                st.success(f"🧠 **Caudal Pico Sincronizado:** {q_max_aleph:,.1f} m³/s")
-                                q_diseno = q_max_aleph
-                            else:
-                                st.warning("⚠️ Usando caudal teórico. Ejecuta el Aleph en la Pág 01 para usar hidrología real.")
-                                q_diseno = 50.0 
-                                
-                            twi_sugerido = max(5.0, 16.0 - np.log1p(q_diseno))
-                            twi_val = st.slider("Umbral de Desbordamiento (TWI):", min_value=5.0, max_value=25.0, value=float(twi_sugerido), step=0.5, key="twi_slider")
-                            
-                            with st.spinner("Inundando llanura aluvial..."):
-                                s_rad = np.deg2rad(s_core)
-                                tan_s = np.where(np.tan(s_rad) < 0.001, 0.001, np.tan(s_rad))
-                                twi = np.log((acc_raw * 30.0 + 1) / tan_s)
-                                
-                            strict = st.checkbox("Restringir a valles (< 5°)", value=True)
-                            
-                            if st.button("🚀 Guardar Zona de Riesgo (Para Corredores Riparios)"):
-                                st.session_state['aleph_twi_umbral'] = twi_val
-                                st.session_state['aleph_pendiente_max'] = 5 if strict else 90
-                                st.toast("✅ Zona de inundación guardada en Memoria Global.", icon="🌊")
-
-                        with c_in2:
-                            mask_i = (twi >= twi_val) & (s_core <= 5) if strict else (twi >= twi_val)
-                            caja_analisis_ai(mask_i, "Inundación por Desbordamiento")
-                            mapa_amenaza_contexto(mask_i, "#0099FF", f"Llanura de Inundación (Q = {q_diseno:,.1f} m³/s)", gdf_zona_seleccionada)
-                else:
-                    st.warning("⚠️ Calcula la Hidrología en el Tab 4 primero.")
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_amenazas_pro
+                    render_tab_amenazas_pro(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        slope_deg=slope_deg if 'slope_deg' in locals() else None,
+                        acc=acc if 'acc' in locals() else None,
+                        transform=transform,
+                        meta=meta,
+                        gdf_zona_seleccionada=gdf_zona_seleccionada,
+                        engine=engine if 'engine' in locals() else None,
+                    )
+                except Exception as _exc_t7:
+                    st.error(f'Error en Amenazas Pro: {_exc_t7}')
 
             # =====================================================================
             # --- TAB 8: DELIMITACIÓN Y MORFOMETRÍA DE CUENCAS ---

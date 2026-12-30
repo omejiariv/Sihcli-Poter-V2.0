@@ -1,18 +1,29 @@
 # frontend/modules/geomorfologia_fractal_bridge.py
 """
-Salto Evolutivo para `05_🏔️_Geomorfologia.py` (v2 — Pestaña `🔬 Fractal, Geoformas & SGC`).
+Motor Ejecutivo y Visual de Geomorfología Cuantitativa para `05_🏔️_Geomorfologia.py` (v3).
 
-Integra en la página de Geomorfología los motores consolidados en `🔬 Morfometría Fractal (Foto Real)`,
-`public.matriz_maestra_fractal`, `fractal_sbn_bridge` (Fases 7C/7D) y `fractal_wms_legend` v4 (SGC):
-  1. **Firma Oficial en `public.matriz_maestra_fractal` + Percentiles vs. Antioquia** (< 0.2 s,
-     con caché en memoria de Streamlit para cambios de pestaña instantáneos).
-  2. **Clasificación de Geoformas TPI (Weiss, 2001) + Índice de Rugosidad TRI (Riley et al., 1999)**
-     calculada en RAM (< 0.5 s) directamente sobre el `arr_elevacion` ya recortado en la página.
-  3. **Puente Tectónico e Hidrogeológico (Fases 7C/7D) + Visor Geológico SGC Oficial (WMS v4)**
-     con `Mapa Geológico V2023`, `Geología Antioquia` y `Amenaza Mov. en Masa 100K (Capa 3)`
-     y leyenda dinámica Leaflet nativa (`GetLegendGraphic` perezoso).
-  4. **Exportación Ejecutiva Autocontenida:** Ficha Geomorfológica HTML -> PDF A4 (SVG nativo,
-     `@media print`), Excel multihojas (`.xlsx`) y GeoTIFFs de Geoformas TPI y Rugosidad TRI.
+Eleva la página de Geomorfología al estándar visual y analítico del módulo Fractal:
+  1. **Identidad Visual Ejecutiva (`render_encabezado_geomorfologia_pro`)**:
+     CSS limpio (paleta `#0f766e` / `#0f172a`), banner territorial y cinta de 6 tarjetas
+     KPI unificando Altitud, Relieve, Integral Hipsométrica (HI), D2D Fractal,
+     Índice Torrencial I_TMF y Orden de Strahler.
+  2. **Fix exacto de escala métrica (`_estimar_tamano_pixel_xy_m`)**:
+     Reconoce cadenas PROJ4 (`+proj=longlat ...`), EPSG:4326/4686 y pasos en grados
+     (`< 0.05°`) convirtiéndolos con factor latitudinal `cos(lat)` exacto. Restaura
+     pendientes reales (°), hectáreas exactas y **Planicies / Terrazas Aluviales** en
+     valles andinos como Medellín y altiplanos como Rionegro/Guarne.
+  3. **Salto en `📈 Hipsometría` (`render_tab_hipsometria_pro`)**:
+     Integral Hipsométrica (HI) exacta, Estadio Evolutivo de Strahler, Elevación
+     Mediana (H50), Pisos Térmicos de Caldas-Lang (% y ha), ecuación polinómica
+     A(h) en LaTeX limpio, simulador de altitud y Forja SQL (`engine.begin()`).
+  4. **Salto en `🚨 Amenazas` (`render_tab_amenazas_pro`)**:
+     Elimina por completo el `statement timeout` de `SELECT * FROM red_drenaje` mediante
+     consulta espacial acotada al bbox + respaldo silencioso en `gdf_rios` de PySheds.
+     Incorpora mapas Folium interactivos con WMS SGC v4 (`Amenaza Mov. en Masa 100K Capa 3`),
+     Knickpoints 7C, leyenda dinámica plegable y nueva sub-pestaña de Movimientos en Masa.
+  5. **Pestaña `🔬 Fractal, Geoformas & SGC` (`render_tab_geomorfologia_fractal`)**:
+     Percentiles Antioquia, Geoformas TPI (Weiss) + TRI (Riley) con escala métrica real,
+     Puente 7C/7D, visor SGC v4 y exportación HTML -> PDF A4 + Excel + GeoTIFFs.
 """
 
 from __future__ import annotations
@@ -30,12 +41,20 @@ import pandas as pd
 
 
 GEOFORMA_META: List[Tuple[int, str, str, str]] = [
-    (1, "Fondo de Valle / Cañón", "#1d4ed8", "TPI_z ≤ -1.0 · Convergencia de flujo y acumulación"),
-    (2, "Ladera Baja / Piedemonte", "#0d9488", "-1.0 < TPI_z ≤ -0.5 · Transición coluvio-aluvial"),
-    (3, "Planicie / Terraza", "#84cc16", "-0.5 < TPI_z < 0.5 y Pend. < 6° · Baja energía"),
-    (4, "Ladera Media", "#eab308", "-0.5 < TPI_z < 0.5 y Pend. ≥ 6° · Transporte activo"),
+    (1, "Fondo de Valle / Cañón", "#1d4ed8", "TPI_z ≤ -1.0 y Pend. ≥ 6° · Incisión fluvial y cañón"),
+    (2, "Ladera Baja / Piedemonte", "#0d9488", "-1.0 < TPI_z ≤ -0.5 y Pend. ≥ 6° · Transición coluvio-aluvial"),
+    (3, "Planicie / Terraza Aluvial", "#84cc16", "Pend. < 6° (valle plano, terraza o altiplano) · Baja energía"),
+    (4, "Ladera Media", "#eab308", "-0.5 < TPI_z < 0.5 y Pend. ≥ 6° · Transporte activo en vertiente"),
     (5, "Ladera Alta / Hombrera", "#f97316", "0.5 ≤ TPI_z < 1.0 · Zona de arranque erosivo"),
     (6, "Filo / Cresta / Divisoria", "#b91c1c", "TPI_z ≥ 1.0 · Divisoria de aguas y recarga alta"),
+]
+
+PISOS_CALDAS: List[Tuple[str, float, float, str, str]] = [
+    ("Cálido (< 1,000 m)", -500.0, 1000.0, "#ea580c", "> 24 °C"),
+    ("Templado (1,000–2,000 m)", 1000.0, 2000.0, "#16a34a", "18–24 °C"),
+    ("Frío (2,000–3,000 m)", 2000.0, 3000.0, "#0284c7", "12–18 °C"),
+    ("Muy Frío / Subpáramo (3,000–3,700 m)", 3000.0, 3700.0, "#6366f1", "6–12 °C"),
+    ("Páramo (> 3,700 m)", 3700.0, 9000.0, "#7c3aed", "< 6 °C"),
 ]
 
 
@@ -58,10 +77,204 @@ def _norm_txt(val: Any) -> str:
 
 
 # ==============================================================================
-# 1. CONSULTA RÁPIDA A `public.matriz_maestra_fractal` + PERCENTILES ANTIOQUIA
+# 1. IDENTIDAD VISUAL PRO (ENCABEZADO + CINTA KPI EJECUTIVA)
+# ==============================================================================
+def inyectar_estilos_geomorfologia_pro() -> None:
+    """Inyecta CSS ligero coherente con el módulo Fractal y la Biblioteca de Alejandría."""
+    import streamlit as st
+
+    st.markdown(
+        """
+        <style>
+        .geo-hero {
+            background: linear-gradient(135deg, #0f172a 0%, #115e59 58%, #0f766e 100%);
+            color: #f8fafc;
+            border-radius: 12px;
+            padding: 16px 20px;
+            margin-bottom: 12px;
+            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+        }
+        .geo-hero-title {
+            font-size: 1.48rem;
+            font-weight: 800;
+            letter-spacing: -0.01em;
+            margin: 0 0 4px 0;
+            color: #ffffff;
+        }
+        .geo-hero-sub {
+            font-size: 0.87rem;
+            color: #ccfbf1;
+            margin: 0;
+            line-height: 1.42;
+        }
+        .geo-pill-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 9px;
+        }
+        .geo-pill {
+            background: rgba(255, 255, 255, 0.14);
+            border: 1px solid rgba(255, 255, 255, 0.24);
+            border-radius: 999px;
+            padding: 2px 10px;
+            font-size: 0.76rem;
+            font-weight: 600;
+            color: #f0fdfa;
+        }
+        .geo-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 10px;
+            margin: 8px 0 14px 0;
+        }
+        @media (max-width: 1100px) {
+            .geo-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        }
+        .geo-kpi-card {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-top: 3.5px solid var(--accent, #0f766e);
+            border-radius: 10px;
+            padding: 10px 12px;
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+        }
+        .geo-kpi-lbl {
+            font-size: 0.70rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #64748b;
+            font-weight: 700;
+        }
+        .geo-kpi-val {
+            font-size: 1.24rem;
+            font-weight: 800;
+            color: #0f172a;
+            margin-top: 2px;
+            line-height: 1.2;
+        }
+        .geo-kpi-sub {
+            font-size: 0.73rem;
+            color: #0f766e;
+            margin-top: 3px;
+            font-weight: 600;
+        }
+        .geo-banner-diag {
+            background: #f0fdfa;
+            border: 1px solid #99f6e4;
+            border-left: 4.5px solid #0d9488;
+            border-radius: 9px;
+            padding: 11px 14px;
+            font-size: 0.87rem;
+            color: #134e4a;
+            margin: 6px 0 12px 0;
+        }
+        .geo-sec-hdr {
+            font-size: 1.04rem;
+            font-weight: 700;
+            color: #0f172a;
+            border-bottom: 2px solid #e2e8f0;
+            padding-bottom: 4px;
+            margin: 12px 0 8px 0;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_encabezado_geomorfologia_pro(
+    nombre_zona: str,
+    nivel_jerarquico: str,
+    min_el: float,
+    max_el: float,
+    mean_el: float,
+    elevs_valid: Optional[np.ndarray] = None,
+) -> None:
+    """Renderiza el encabezado ejecutivo y la cinta de 6 KPIs (DEM + HI + Matriz Maestra)."""
+    import streamlit as st
+
+    inyectar_estilos_geomorfologia_pro()
+    rango_el = float(max_el) - float(min_el)
+    hi_val = (float(mean_el) - float(min_el)) / rango_el if rango_el > 0 else 0.5
+    estadio, col_hi = _clasificar_estadio_hipsometrico(hi_val)
+
+    perfil = consultar_perfil_fractal_unidad(nombre_zona)
+    f_mat = perfil.get("fila") or {}
+    pcts = perfil.get("percentiles") or {}
+
+    d2d = _safe_float(f_mat.get("d2d_fractal"))
+    r2_f = _safe_float(f_mat.get("r2_fractal"))
+    itmf = _safe_float(f_mat.get("indice_torrencialidad_itmf"))
+    cat_itmf = str(f_mat.get("categoria_torrencialidad") or "Sin índice")
+    ord_s = f_mat.get("orden_strahler")
+    rb_h = _safe_float(f_mat.get("rb_horton"))
+    area_km2 = _safe_float(f_mat.get("area_km2"))
+
+    d2d_txt = f"{d2d:.4f}" if not math.isnan(d2d) else "—"
+    d2d_sub = f"R²={r2_f:.4f} · P{pcts['d2d_fractal']:.0f}" if (not math.isnan(r2_f) and "d2d_fractal" in pcts) else ("Matriz Maestra" if not math.isnan(d2d) else "Sin registro")
+    itmf_txt = f"{itmf:.1f}/100" if not math.isnan(itmf) else "—"
+    col_itmf = "#dc2626" if (not math.isnan(itmf) and itmf >= 65) else ("#d97706" if (not math.isnan(itmf) and itmf >= 45) else "#0d9488")
+    ord_txt = f"Orden {int(ord_s)}" if ord_s is not None and not pd.isna(ord_s) else "—"
+    ord_sub = f"Rb={rb_h:.2f} · Dd={_safe_float(f_mat.get('dd_km_km2'), 0.0):.2f}" if not math.isnan(rb_h) else "Jerarquía D8"
+    area_pill = f"📐 {area_km2:,.1f} km²" if not math.isnan(area_km2) else "📐 DEM activo"
+
+    st.markdown(
+        f"""
+        <div class="geo-hero">
+          <div class="geo-hero-title">🏔️ Geomorfología Cuantitativa, Relieve 3D y Dinámica Fractal — {_esc(nombre_zona)}</div>
+          <p class="geo-hero-sub">
+            Integración de modelo digital de elevación (DEM), morfometría fluvial (PySheds), geoformas TPI/TRI,
+            espectro hipsométrico, cartografía geológica SGC y firma oficial en <code>public.matriz_maestra_fractal</code>.
+          </p>
+          <div class="geo-pill-row">
+            <span class="geo-pill">📍 Escala: {_esc(nivel_jerarquico)}</span>
+            <span class="geo-pill">{area_pill}</span>
+            <span class="geo-pill">⛰️ Cota: {min_el:,.0f} – {max_el:,.0f} msnm</span>
+            <span class="geo-pill">🧬 Ciclo erosivo: {_esc(estadio)} (HI={hi_val:.3f})</span>
+          </div>
+        </div>
+        <div class="geo-kpi-grid">
+          <div class="geo-kpi-card" style="--accent:#0284c7;">
+            <div class="geo-kpi-lbl">Altitud Mín / Máx</div>
+            <div class="geo-kpi-val">{min_el:,.0f}–{max_el:,.0f} m</div>
+            <div class="geo-kpi-sub">Media: {mean_el:,.0f} msnm</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:#0f766e;">
+            <div class="geo-kpi-lbl">Relieve Total (ΔH)</div>
+            <div class="geo-kpi-val">{rango_el:,.0f} m</div>
+            <div class="geo-kpi-sub">Gradiente altitudinal</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:{col_hi};">
+            <div class="geo-kpi-lbl">Integral Hipso. (HI)</div>
+            <div class="geo-kpi-val">{hi_val:.3f}</div>
+            <div class="geo-kpi-sub" style="color:{col_hi};">{_esc(estadio)}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:#7c3aed;">
+            <div class="geo-kpi-lbl">Dimensión Fractal D2D</div>
+            <div class="geo-kpi-val">{d2d_txt}</div>
+            <div class="geo-kpi-sub" style="color:#6d28d9;">{_esc(d2d_sub)}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:{col_itmf};">
+            <div class="geo-kpi-lbl">Torrencialidad I_TMF</div>
+            <div class="geo-kpi-val">{itmf_txt}</div>
+            <div class="geo-kpi-sub" style="color:{col_itmf};">{_esc(cat_itmf)}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:#0369a1;">
+            <div class="geo-kpi-lbl">Red Strahler / Horton</div>
+            <div class="geo-kpi-val">{ord_txt}</div>
+            <div class="geo-kpi-sub">{_esc(ord_sub)}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# ==============================================================================
+# 2. CONSULTA RÁPIDA A `public.matriz_maestra_fractal` + PERCENTILES ANTIOQUIA
 # ==============================================================================
 def _cargar_tabla_matriz_maestra_df() -> pd.DataFrame:
-    """Lee columnas morfométricas y fractales de `public.matriz_maestra_fractal`."""
     try:
         from sqlalchemy import text
         from modules.db_manager import get_engine
@@ -102,10 +315,6 @@ def consultar_perfil_fractal_unidad(
     nombre_unidad: str,
     df_matriz: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
-    """
-    Localiza la unidad activa en `public.matriz_maestra_fractal` y calcula sus percentiles
-    (P0–P100) frente a todas las unidades pares del mismo `nivel_analisis`.
-    """
     out: Dict[str, Any] = {"encontrado": False, "fila": {}, "percentiles": {}, "n_pares": 0}
     if not nombre_unidad:
         return out
@@ -130,7 +339,6 @@ def consultar_perfil_fractal_unidad(
     if hits.empty:
         return out
 
-    # Priorizar coincidencia exacta con d2d_fractal no nulo
     if "d2d_fractal" in hits.columns and hits["d2d_fractal"].notna().any():
         hits = hits[hits["d2d_fractal"].notna()]
     row = hits.iloc[0]
@@ -138,7 +346,7 @@ def consultar_perfil_fractal_unidad(
     sub = df[df["nivel_analisis"] == nivel_ref]
 
     pcts: Dict[str, float] = {}
-    metric_cols = (
+    for col in (
         "d2d_fractal",
         "pendiente_media_pct",
         "dd_km_km2",
@@ -146,8 +354,7 @@ def consultar_perfil_fractal_unidad(
         "indice_torrencialidad_itmf",
         "area_critica_inundacion_twi_pct",
         "area_critica_torrencial_spi_pct",
-    )
-    for col in metric_cols:
+    ):
         if col not in sub.columns:
             continue
         val = _safe_float(row.get(col))
@@ -168,7 +375,6 @@ def generar_diagnostico_geomorfologico_texto(
     perfil_fractal: Dict[str, Any],
     res_geoformas: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Sintetiza un diagnóstico geomorfológico integrado a partir de D2D, Melton, ITMF, TPI y TRI."""
     partes: List[str] = []
     f = (perfil_fractal or {}).get("fila") or {}
     pcts = (perfil_fractal or {}).get("percentiles") or {}
@@ -193,43 +399,75 @@ def generar_diagnostico_geomorfologico_texto(
     if res_geoformas and res_geoformas.get("ok"):
         dom = res_geoformas.get("geoforma_dominante", "")
         dom_pct = _safe_float(res_geoformas.get("geoforma_dominante_pct"), 0.0)
+        df_gf = res_geoformas.get("df_geoformas")
+        pct_plan = 0.0
+        if df_gf is not None and not df_gf.empty:
+            m_p = df_gf[df_gf["ID"] == 3]
+            if not m_p.empty:
+                pct_plan = float(m_p["Porcentaje"].iloc[0])
         tri_med = _safe_float(res_geoformas.get("tri_medio"), 0.0)
         tri_cls = res_geoformas.get("tri_clase_riley", "")
         partes.append(
-            f"Morfología local dominada por **{dom}** ({dom_pct:.1f}% del área) con rugosidad TRI media de "
-            f"**{tri_med:.1f} m** (relieve *{tri_cls}* según Riley)."
+            f"Morfología dominada por **{dom}** ({dom_pct:.1f}% del área; Planicies/Terrazas: **{pct_plan:.1f}%**) "
+            f"con rugosidad TRI media de **{tri_med:.1f} m** (relieve *{tri_cls}* según Riley)."
         )
 
     return " ".join(partes) if partes else "Ejecuta el recorte DEM o selecciona una unidad indexada para obtener el diagnóstico integrado."
 
 
 # ==============================================================================
-# 2. MOTOR TPI (GEOFORMAS WEISS 2001) + TRI (RUGOSIDAD RILEY 1999) EN RAM
+# 3. ESCALA MÉTRICA EXACTA + GEOFORMAS TPI (WEISS 2001) + TRI (RILEY 1999)
 # ==============================================================================
-def _estimar_tamano_pixel_m(meta: Optional[Dict[str, Any]], arr_shape: Tuple[int, int]) -> float:
-    """Estima el tamaño medio de píxel en metros desde `meta['transform']` y `meta['crs']`."""
+def _estimar_tamano_pixel_xy_m(
+    meta: Optional[Dict[str, Any]],
+    arr_shape: Tuple[int, int],
+) -> Tuple[float, float]:
+    """
+    Devuelve `(dx_m, dy_m)` exactos en metros por píxel.
+    Detecta CRS geográficos incluso cuando vienen como cadena PROJ4
+    (`+proj=longlat +datum=WGS84 +no_defs`), EPSG:4326/4686 o incrementos `< 0.05°`,
+    aplicando la corrección de latitud `cos(lat_centro)`.
+    """
     try:
         if not meta or "transform" not in meta:
-            return 30.0
+            return 30.0, 30.0
         tf = meta["transform"]
-        dx = abs(float(tf.a))
-        dy = abs(float(tf.e))
-        px_raw = 0.5 * (dx + dy)
+        dx_raw = abs(float(tf.a))
+        dy_raw = abs(float(tf.e))
+        px_raw = 0.5 * (dx_raw + dy_raw)
+        if px_raw <= 0:
+            return 30.0, 30.0
+
         crs = meta.get("crs")
-        is_geo = False
-        if crs is not None:
-            is_geo = bool(getattr(crs, "is_geographic", False)) or ("4326" in str(crs))
-        elif px_raw < 0.05:
-            is_geo = True
+        crs_str = str(crs or "").lower()
+        is_geo = (
+            bool(getattr(crs, "is_geographic", False))
+            or any(k in crs_str for k in ("longlat", "latlong", "4326", "4686", "degree"))
+            or (px_raw < 0.05)
+        )
+        if not is_geo and crs is not None:
+            try:
+                from rasterio.crs import CRS
+                is_geo = bool(CRS.from_user_input(crs).is_geographic)
+            except Exception:
+                pass
+
         if is_geo:
-            return max(5.0, px_raw * 110900.0)
-        return max(1.0, px_raw)
+            h = max(1, int(arr_shape[0]))
+            lat_c = float(tf.f) + 0.5 * h * float(tf.e)
+            if not (-89.0 <= lat_c <= 89.0):
+                lat_c = 6.25
+            cos_lat = max(0.15, math.cos(math.radians(lat_c)))
+            dx_m = max(1.0, dx_raw * 111320.0 * cos_lat)
+            dy_m = max(1.0, dy_raw * 110574.0)
+            return dx_m, dy_m
+
+        return max(1.0, dx_raw), max(1.0, dy_raw)
     except Exception:
-        return 30.0
+        return 30.0, 30.0
 
 
 def _nan_uniform_filter(arr: np.ndarray, size: int) -> Tuple[np.ndarray, np.ndarray]:
-    """Media y desviación estándar locales exactas ignorando NaN (convolución normalizada)."""
     from scipy.ndimage import uniform_filter
 
     valid = np.isfinite(arr)
@@ -248,7 +486,6 @@ def _nan_uniform_filter(arr: np.ndarray, size: int) -> Tuple[np.ndarray, np.ndar
 
 
 def _clasificar_tri_riley(tri_m: float) -> str:
-    """Escala clásica de Riley et al. (1999) en metros de desnivel RMS."""
     if tri_m < 8.0:
         return "Nivelado / Muy suave"
     if tri_m < 16.0:
@@ -268,10 +505,11 @@ def calcular_geoformas_tpi_y_tri(
     arr_elevacion: np.ndarray,
     meta: Optional[Dict[str, Any]] = None,
     radio_celdas: int = 7,
+    umbral_planicie_deg: float = 6.0,
 ) -> Dict[str, Any]:
     """
-    Calcula TPI estandarizado (6 Geoformas de Weiss, 2001) y TRI (Riley et al., 1999)
-    en menos de 0.5 s sobre el DEM en RAM (con diezmado automático si excede 900 px).
+    Calcula Geoformas TPI (Weiss, 2001, adaptado a valles y altiplanos andinos) y
+    Rugosidad TRI (Riley et al., 1999) con resolución métrica real `(dx_m, dy_m)`.
     """
     if arr_elevacion is None or arr_elevacion.size < 25:
         return {"ok": False, "nota": "DEM insuficiente para clasificación TPI/TRI."}
@@ -286,12 +524,15 @@ def calcular_geoformas_tpi_y_tri(
         return {"ok": False, "nota": "Sin píxeles válidos de elevación."}
 
     arr = np.where(valid, arr, np.nan)
-    px_m = _estimar_tamano_pixel_m(meta, (h0, w0)) * float(step)
-    ha_px = (px_m * px_m) / 10000.0
+    dx_base, dy_base = _estimar_tamano_pixel_xy_m(meta, (h0, w0))
+    dx_m = dx_base * float(step)
+    dy_m = dy_base * float(step)
+    px_m = 0.5 * (dx_m + dy_m)
+    ha_px = (dx_m * dy_m) / 10000.0
 
-    # Pendiente en grados (llenando bordes NaN con la media local para evitar artefactos)
+    # Pendiente real en grados usando espaciado exacto (dy_m, dx_m)
     z_fill = np.where(valid, arr, float(np.nanmedian(arr)))
-    gy, gx = np.gradient(z_fill, px_m)
+    gy, gx = np.gradient(z_fill, dy_m, dx_m)
     slope_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
     slope_deg = np.where(valid, slope_deg, np.nan)
 
@@ -304,15 +545,17 @@ def calcular_geoformas_tpi_y_tri(
     tpi_z = np.where(valid, tpi_raw / denom, np.nan)
 
     # Clasificación en 6 Geoformas (1..6, 0 = nodata)
+    s_flat = float(umbral_planicie_deg)
     geo_cls = np.zeros(arr.shape, dtype=np.uint8)
-    geo_cls[valid & (tpi_z <= -1.0)] = 1
-    geo_cls[valid & (tpi_z > -1.0) & (tpi_z <= -0.5)] = 2
-    geo_cls[valid & (tpi_z > -0.5) & (tpi_z < 0.5) & (slope_deg < 6.0)] = 3
-    geo_cls[valid & (tpi_z > -0.5) & (tpi_z < 0.5) & (slope_deg >= 6.0)] = 4
+    es_planicie = valid & (slope_deg < s_flat) & (tpi_z < 0.5)
+    geo_cls[es_planicie] = 3
+    geo_cls[valid & (~es_planicie) & (tpi_z <= -1.0)] = 1
+    geo_cls[valid & (~es_planicie) & (tpi_z > -1.0) & (tpi_z <= -0.5)] = 2
+    geo_cls[valid & (~es_planicie) & (tpi_z > -0.5) & (tpi_z < 0.5)] = 4
     geo_cls[valid & (tpi_z >= 0.5) & (tpi_z < 1.0)] = 5
     geo_cls[valid & (tpi_z >= 1.0)] = 6
 
-    # TRI (Riley et al. 1999): raíz de la media de diferencias al cuadrado con 8 vecinos
+    # TRI (Riley et al., 1999)
     pad = np.pad(z_fill.astype(np.float64), 1, mode="edge")
     sum_sq = np.zeros_like(z_fill, dtype=np.float64)
     for dy in (-1, 0, 1):
@@ -324,7 +567,6 @@ def calcular_geoformas_tpi_y_tri(
             sum_sq += diff * diff
     tri_arr = np.where(valid, np.sqrt(sum_sq / 8.0), np.nan).astype(np.float32)
 
-    # Tabla resumen de geoformas
     filas_gf: List[Dict[str, Any]] = []
     for cid, nombre, color_hex, criterio in GEOFORMA_META:
         m_c = geo_cls == cid
@@ -337,7 +579,7 @@ def calcular_geoformas_tpi_y_tri(
             "ID": cid,
             "Geoforma": nombre,
             "Color": color_hex,
-            "Area_ha": round(area_ha, 2),
+            "Area_ha": round(area_ha, 1),
             "Porcentaje": round(pct, 1),
             "Pendiente_Media_deg": None if math.isnan(pend_m) else round(pend_m, 1),
             "Elevacion_Media_m": None if math.isnan(elev_m) else round(elev_m, 0),
@@ -356,14 +598,18 @@ def calcular_geoformas_tpi_y_tri(
         "geo_cls": geo_cls,
         "tpi_z": tpi_z.astype(np.float32),
         "tri_arr": tri_arr,
+        "slope_deg": slope_deg.astype(np.float32),
         "df_geoformas": df_gf,
         "geoforma_dominante": str(row_dom["Geoforma"]),
         "geoforma_dominante_pct": float(row_dom["Porcentaje"]),
+        "area_total_ha": round(float(n_val) * ha_px, 1),
         "tri_medio": round(tri_med, 2),
         "tri_p90": round(tri_p90, 2),
         "tri_max": round(tri_max, 2),
         "tri_clase_riley": _clasificar_tri_riley(tri_med),
         "pixel_size_m": round(px_m, 1),
+        "dx_m": round(dx_m, 1),
+        "dy_m": round(dy_m, 1),
         "step_diezmado": int(step),
         "radio_celdas": int(radio_celdas),
     }
@@ -375,8 +621,6 @@ def _array_a_geotiff_bytes(
     step: int = 1,
     nodata: float = 0.0,
 ) -> bytes:
-    """Serializa una matriz 2D (geoformas o TRI) a GeoTIFF comprimido en memoria."""
-    import rasterio
     from rasterio.io import MemoryFile
     from rasterio.transform import Affine
 
@@ -405,7 +649,663 @@ def _array_a_geotiff_bytes(
 
 
 # ==============================================================================
-# 3. REPORTE EJECUTIVO HTML -> PDF (SVG NATIVO, @MEDIA PRINT A4) Y EXCEL
+# 4. SALTO EVOLUTIVO TAB 3: HIPSOMETRÍA CUANTITATIVA + PISOS TÉRMICOS CALDAS-LANG
+# ==============================================================================
+def _clasificar_estadio_hipsometrico(hi: float) -> Tuple[str, str]:
+    if hi > 0.60:
+        return "Cuenca Joven (Inequilibrio / Incisión)", "#dc2626"
+    if hi >= 0.35:
+        return "Cuenca Madura (Equilibrio Dinámico)", "#0d9488"
+    return "Cuenca Senil (Monadnock / Penillanura)", "#0284c7"
+
+
+def _formatear_termino_latex(coef: float, potencia: int, primero: bool = False) -> str:
+    if not np.isfinite(coef) or abs(coef) == 0.0:
+        return ""
+    signo = ("-" if coef < 0 else "") if primero else (" - " if coef < 0 else " + ")
+    val = abs(coef)
+    exp = int(math.floor(math.log10(val)))
+    mant = val / (10.0 ** exp)
+    if -2 <= exp <= 3:
+        num_str = f"{val:.3f}"
+    else:
+        num_str = f"{mant:.3f} \\times 10^{{{exp}}}"
+    if potencia == 0:
+        return f"{signo}{num_str}"
+    if potencia == 1:
+        return f"{signo}{num_str}\\,h"
+    return f"{signo}{num_str}\\,h^{potencia}"
+
+
+def construir_ecuacion_hipsometrica_latex(z_poly: np.ndarray) -> str:
+    partes = [
+        _formatear_termino_latex(float(z_poly[0]), 3, primero=True),
+        _formatear_termino_latex(float(z_poly[1]), 2, primero=False),
+        _formatear_termino_latex(float(z_poly[2]), 1, primero=False),
+        _formatear_termino_latex(float(z_poly[3]), 0, primero=False),
+    ]
+    cuerpo = "".join(p for p in partes if p) or "0"
+    return f"A(h) = {cuerpo}"
+
+
+def calcular_hipsometria_y_pisos_termicos(
+    elevs_valid: np.ndarray,
+    arr_shape: Tuple[int, int],
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ev = np.asarray(elevs_valid, dtype=np.float64)
+    ev = ev[np.isfinite(ev)]
+    if ev.size < 10:
+        return {"ok": False}
+
+    elevs_sorted = np.sort(ev)[::-1]
+    n_tot = int(elevs_sorted.size)
+    min_el = float(elevs_sorted[-1])
+    max_el = float(elevs_sorted[0])
+    mean_el = float(np.mean(elevs_sorted))
+    h50 = float(np.median(elevs_sorted))
+    h25 = float(np.percentile(elevs_sorted, 75))
+    h75 = float(np.percentile(elevs_sorted, 25))
+    rango = max(1e-6, max_el - min_el)
+
+    x_pct = np.linspace(0.0, 100.0, n_tot)
+    idx = np.linspace(0, n_tot - 1, min(500, n_tot), dtype=int)
+    x_s = x_pct[idx]
+    y_s = elevs_sorted[idx]
+    a_rel = x_s / 100.0
+    h_rel = (y_s - min_el) / rango
+
+    hi_trap = float(np.trapz(h_rel, a_rel)) if hasattr(np, "trapz") else float(np.trapezoid(h_rel, a_rel))
+    estadio, col_est = _clasificar_estadio_hipsometrico(hi_trap)
+
+    z_poly = np.polyfit(y_s, x_s, 3)
+    p_func = np.poly1d(z_poly)
+    y_pred = p_func(y_s)
+    ss_res = float(np.sum((x_s - y_pred) ** 2))
+    ss_tot = float(np.sum((x_s - np.mean(x_s)) ** 2)) + 1e-9
+    r2 = 1.0 - (ss_res / ss_tot)
+
+    dx_m, dy_m = _estimar_tamano_pixel_xy_m(meta, arr_shape)
+    ha_px = (dx_m * dy_m) / 10000.0
+    filas_pisos: List[Dict[str, Any]] = []
+    for nombre, z0, z1, col_p, temp_txt in PISOS_CALDAS:
+        cnt = int(np.count_nonzero((ev >= z0) & (ev < z1)))
+        if cnt == 0:
+            continue
+        filas_pisos.append({
+            "Piso_Termico": nombre,
+            "Temperatura_Ref": temp_txt,
+            "Area_ha": round(cnt * ha_px, 1),
+            "Porcentaje": round((cnt / float(n_tot)) * 100.0, 1),
+            "Color": col_p,
+        })
+    df_pisos = pd.DataFrame(filas_pisos)
+
+    return {
+        "ok": True,
+        "x_pct": x_s,
+        "elevs_s": y_s,
+        "a_rel": a_rel,
+        "h_rel": h_rel,
+        "hi": round(hi_trap, 4),
+        "estadio": estadio,
+        "color_estadio": col_est,
+        "min_el": min_el,
+        "max_el": max_el,
+        "mean_el": mean_el,
+        "h50": h50,
+        "h25": h25,
+        "h75": h75,
+        "z_poly": z_poly,
+        "r2": round(r2, 4),
+        "latex_eq": construir_ecuacion_hipsometrica_latex(z_poly),
+        "df_pisos": df_pisos,
+        "area_total_ha": round(n_tot * ha_px, 1),
+    }
+
+
+def render_tab_hipsometria_pro(
+    nombre_zona: str,
+    nivel_jerarquico: str,
+    elevs_valid: np.ndarray,
+    arr_elevacion: np.ndarray,
+    meta: Optional[Dict[str, Any]] = None,
+    get_engine_fn: Optional[Any] = None,
+) -> None:
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    res = calcular_hipsometria_y_pisos_termicos(elevs_valid, arr_elevacion.shape, meta=meta)
+    if not res.get("ok"):
+        st.warning("No hay suficientes píxeles válidos de elevación para el análisis hipsométrico.")
+        return
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("🧬 Integral Hipsométrica (HI)", f"{res['hi']:.3f}", res["estadio"].split("(")[0].strip())
+    c2.metric("⛰️ Altitud Mediana (H50)", f"{res['h50']:,.0f} m", f"Q25–Q75: {res['h75']:,.0f}–{res['h25']:,.0f} m")
+    c3.metric("🌡️ Pisos Térmicos Activos", f"{len(res['df_pisos'])}", f"Área DEM: {res['area_total_ha']:,.0f} ha")
+    c4.metric("📈 Ajuste Polinómico R²", f"{res['r2']:.4f}", "Grado 3 · A(h)")
+
+    st.markdown(
+        f"""
+        <div class="geo-banner-diag" style="border-left-color:{res['color_estadio']};">
+          <b>Diagnóstico Evolutivo (Strahler, 1952):</b> Con una integral <b>HI = {res['hi']:.3f}</b>,
+          <b>{_esc(nombre_zona)}</b> clasifica como <b>{_esc(res['estadio'])}</b>.
+          La mitad de su superficie se ubica por encima de los <b>{res['h50']:,.0f} msnm</b>
+          (rango total: {res['min_el']:,.0f} – {res['max_el']:,.0f} msnm).
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_h1, col_h2 = st.columns(2)
+    with col_h1:
+        fig_hyp = go.Figure()
+        for nom_p, z0, z1, col_p, _ in PISOS_CALDAS:
+            lo = max(res["min_el"], z0)
+            hi_b = min(res["max_el"], z1)
+            if hi_b > lo + 20:
+                fig_hyp.add_hrect(
+                    y0=lo, y1=hi_b, fillcolor=col_p, opacity=0.08, line_width=0,
+                    annotation_text=nom_p.split("(")[0].strip(),
+                    annotation_position="top right", annotation_font_size=10,
+                )
+        fig_hyp.add_trace(go.Scatter(
+            x=res["x_pct"], y=res["elevs_s"], fill="tozeroy",
+            fillcolor="rgba(14, 116, 144, 0.22)", line=dict(color="#0e7490", width=2.8),
+            name="Curva Real",
+            hovertemplate="Área acumulada: %{x:.1f}%<br>Altitud: %{y:,.0f} m<extra></extra>",
+        ))
+        fig_hyp.add_hline(y=res["h50"], line_dash="dot", line_color="#475569", annotation_text=f"H50={res['h50']:,.0f}m")
+        fig_hyp.update_layout(
+            title="Curva Hipsométrica Absoluta y Pisos Térmicos",
+            xaxis_title="% Área Acumulada por Encima de la Cota",
+            yaxis_title="Altitud (msnm)",
+            height=410, margin=dict(l=10, r=10, t=42, b=30),
+        )
+        st.plotly_chart(fig_hyp, use_container_width=True, config={"scrollZoom": True})
+
+    with col_h2:
+        fig_ad = go.Figure()
+        a_ref = np.linspace(0.0, 1.0, 100)
+        fig_ad.add_trace(go.Scatter(x=a_ref, y=1.0 - a_ref**2, name="Ref. Joven (HI≈0.67)", line=dict(color="#fca5a5", dash="dot", width=1.4)))
+        fig_ad.add_trace(go.Scatter(x=[0, 1], y=[1, 0], name="Equilibrio Lineal (HI=0.50)", line=dict(color="#64748b", dash="dash", width=1.5)))
+        fig_ad.add_trace(go.Scatter(x=a_ref, y=(1.0 - a_ref) ** 2, name="Ref. Senil (HI≈0.33)", line=dict(color="#93c5fd", dash="dot", width=1.4)))
+        fig_ad.add_trace(go.Scatter(
+            x=res["a_rel"], y=res["h_rel"],
+            name=f"{nombre_zona} (HI={res['hi']:.3f})",
+            fill="tozeroy", fillcolor="rgba(220, 38, 38, 0.12)",
+            line=dict(color=res["color_estadio"], width=3.2),
+            hovertemplate="a/A: %{x:.2f}<br>h/H: %{y:.2f}<extra></extra>",
+        ))
+        fig_ad.update_layout(
+            title=f"Curva Adimensional — Ciclo de Erosión (HI = {res['hi']:.3f})",
+            xaxis_title="Área Relativa (a/A)",
+            yaxis_title="Altura Relativa (h/H)",
+            legend=dict(orientation="h", yanchor="bottom", y=-0.26, x=0),
+            height=410, margin=dict(l=10, r=10, t=42, b=55),
+        )
+        st.plotly_chart(fig_ad, use_container_width=True, config={"scrollZoom": True})
+
+    if not res["df_pisos"].empty:
+        st.markdown('<div class="geo-sec-hdr">🌡️ Distribución por Pisos Térmicos (Caldas-Lang)</div>', unsafe_allow_html=True)
+        cp1, cp2 = st.columns([1.3, 1.0])
+        with cp1:
+            df_p = res["df_pisos"]
+            fig_p = go.Figure(go.Bar(
+                x=df_p["Porcentaje"], y=df_p["Piso_Termico"], orientation="h",
+                marker_color=df_p["Color"],
+                text=[f"{p:.1f}% ({a:,.0f} ha)" for p, a in zip(df_p["Porcentaje"], df_p["Area_ha"])],
+                textposition="auto",
+            ))
+            fig_p.update_layout(
+                xaxis=dict(title="% del territorio", range=[0, max(35.0, float(df_p["Porcentaje"].max()) * 1.25)]),
+                yaxis=dict(autorange="reversed"),
+                height=215, margin=dict(l=6, r=10, t=12, b=24),
+            )
+            st.plotly_chart(fig_p, use_container_width=True)
+        with cp2:
+            st.dataframe(
+                res["df_pisos"][["Piso_Termico", "Temperatura_Ref", "Area_ha", "Porcentaje"]],
+                width="stretch", hide_index=True,
+            )
+
+    st.markdown('<div class="geo-sec-hdr">🧮 Ecuación Hipsométrica A(h) y Forja SQL (Matriz Maestra)</div>', unsafe_allow_html=True)
+    ce1, ce2 = st.columns([2.2, 1.2])
+    with ce1:
+        st.latex(res["latex_eq"])
+    with ce2:
+        h_query = st.slider(
+            "Consultar % de área por encima de cota (msnm):",
+            min_value=int(math.floor(res["min_el"])),
+            max_value=int(math.ceil(res["max_el"])),
+            value=int(round(res["h50"])),
+            key=f"hipso_q_{slug}",
+        )
+        pct_encima = float(np.mean(elevs_valid >= h_query) * 100.0)
+        ha_encima = (pct_encima / 100.0) * res["area_total_ha"]
+        st.caption(f"Por encima de **{h_query:,} msnm**: **{pct_encima:.1f}%** (~**{ha_encima:,.0f} ha**)")
+
+    st.info("Guarda esta ecuación polinómica en SQL (`matriz_maestra_hipsometrica`). El módulo de **Calidad y Vertimientos** usa estos coeficientes para estimar caudales por altitud.")
+    if st.button("🚀 Inyectar Ecuación a Base de Datos", type="primary", key=f"btn_forja_hipso_{slug}"):
+        try:
+            from sqlalchemy import text
+            from modules.utils import normalizar_texto
+
+            z_poly = res["z_poly"]
+            niv_low = str(nivel_jerarquico or "").lower()
+            nivel_llave = "MUNICIPAL" if ("municip" in niv_low or "municipio" in str(nombre_zona).lower()) else "CUENCA"
+            t_norm = normalizar_texto(nombre_zona).upper().replace(" ", "_")
+            llave_u = f"{nivel_llave}_{t_norm}_TOTAL"
+
+            df_hipso_db = pd.DataFrame([{
+                "LLAVE_UNIVERSAL": llave_u,
+                "Territorio": nombre_zona,
+                "Nivel": nivel_llave,
+                "Coef_C3": float(z_poly[0]),
+                "Coef_C2": float(z_poly[1]),
+                "Coef_C1": float(z_poly[2]),
+                "Coef_C0": float(z_poly[3]),
+                "R2_Ajuste": float(res["r2"]),
+                "H_Minima": float(res["min_el"]),
+                "H_Maxima": float(res["max_el"]),
+            }])
+
+            engine_sql = get_engine_fn() if callable(get_engine_fn) else None
+            if engine_sql is None:
+                from modules.db_manager import get_engine
+                engine_sql = get_engine()
+
+            ddl_hip = (
+                'CREATE TABLE IF NOT EXISTS matriz_maestra_hipsometrica ('
+                '"LLAVE_UNIVERSAL" TEXT PRIMARY KEY, "Territorio" TEXT, "Nivel" TEXT, '
+                '"Coef_C3" FLOAT, "Coef_C2" FLOAT, "Coef_C1" FLOAT, "Coef_C0" FLOAT, '
+                '"R2_Ajuste" FLOAT, "H_Minima" FLOAT, "H_Maxima" FLOAT);'
+            )
+            with engine_sql.begin() as conn:
+                conn.execute(text(ddl_hip))
+                conn.execute(text('DELETE FROM matriz_maestra_hipsometrica WHERE "LLAVE_UNIVERSAL" = :ll'), {"ll": llave_u})
+                df_hipso_db.to_sql("matriz_maestra_hipsometrica", conn, if_exists="append", index=False)
+
+            st.success(f"✅ Ecuación A(h) para **{nombre_zona}** (`{llave_u}`) guardada en el Gemelo Digital.")
+        except Exception as exc_sql:
+            st.error(f"🚨 Error inyectando a SQL: {exc_sql}")
+
+
+# ==============================================================================
+# 5. SALTO EVOLUTIVO TAB 7: AMENAZAS SIN TIMEOUT + FOLIUM + WMS SGC 100K
+# ==============================================================================
+def _cargar_red_drenaje_rapida_bbox(
+    gdf_oficial: Optional[Any],
+    engine: Optional[Any] = None,
+    gdf_rios_fallback: Optional[Any] = None,
+) -> Optional[Any]:
+    import geopandas as gpd
+
+    if gdf_rios_fallback is not None and not gdf_rios_fallback.empty:
+        try:
+            g4326 = gdf_rios_fallback.to_crs(epsg=4326) if (gdf_rios_fallback.crs and gdf_rios_fallback.crs.to_epsg() != 4326) else gdf_rios_fallback.set_crs(epsg=4326, allow_override=True)
+            return g4326
+        except Exception:
+            pass
+
+    if engine is None or gdf_oficial is None or gdf_oficial.empty:
+        return None
+
+    try:
+        from sqlalchemy import text
+
+        g4326 = gdf_oficial.to_crs(epsg=4326) if (gdf_oficial.crs and gdf_oficial.crs.to_epsg() != 4326) else gdf_oficial.set_crs(epsg=4326, allow_override=True)
+        minx, miny, maxx, maxy = [float(x) for x in g4326.total_bounds]
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '5000'"))
+            gcol_row = conn.execute(text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'red_drenaje' "
+                "AND (udt_name = 'geometry' OR column_name IN ('geometry', 'geom')) LIMIT 1"
+            )).fetchone()
+            if not gcol_row:
+                return None
+            gcol = str(gcol_row[0])
+            srid = conn.execute(text(f'SELECT ST_SRID("{gcol}") FROM public.red_drenaje WHERE "{gcol}" IS NOT NULL LIMIT 1')).scalar() or 4326
+            env_expr = f"ST_MakeEnvelope({minx}, {miny}, {maxx}, {maxy}, 4326)"
+            if int(srid) not in (0, 4326):
+                env_expr = f"ST_Transform({env_expr}, {int(srid)})"
+            g_out = f'ST_Transform("{gcol}", 4326)' if int(srid) not in (0, 4326) else f'ST_SetSRID("{gcol}", 4326)'
+            q = text(
+                f'SELECT {g_out} AS geometry FROM public.red_drenaje '
+                f'WHERE "{gcol}" && {env_expr} AND ST_Intersects("{gcol}", {env_expr}) LIMIT 500'
+            )
+            r_gdf = gpd.read_postgis(q, conn, geom_col="geometry")
+            if r_gdf is not None and not r_gdf.empty:
+                return r_gdf.set_crs(epsg=4326, allow_override=True)
+    except Exception:
+        return None
+    return None
+
+
+def _render_mapa_amenaza_folium(
+    mask_binaria: np.ndarray,
+    transform: Any,
+    meta: Dict[str, Any],
+    color_amenaza: str,
+    etiqueta_capa: str,
+    nombre_zona: str,
+    gdf_oficial: Optional[Any],
+    gdf_red: Optional[Any],
+    puente_7cd: Optional[Dict[str, Any]],
+    key_map: str,
+    mostrar_sgc_mm_inicial: bool = False,
+) -> float:
+    import folium
+    import geopandas as gpd
+    from rasterio import features
+    from shapely.geometry import shape
+    from streamlit_folium import st_folium
+    from modules.fractal_wms_legend import agregar_capas_sgc_wms_a_mapa, agregar_leyenda_dinamica_folium
+
+    g4326 = None
+    if gdf_oficial is not None and not gdf_oficial.empty:
+        g4326 = gdf_oficial.to_crs(epsg=4326) if (gdf_oficial.crs and gdf_oficial.crs.to_epsg() != 4326) else gdf_oficial.set_crs(epsg=4326, allow_override=True)
+        b = g4326.total_bounds
+        c_lat, c_lon = 0.5 * (b[1] + b[3]), 0.5 * (b[0] + b[2])
+    else:
+        c_lat, c_lon = 6.25, -75.56
+
+    m = folium.Map(location=[c_lat, c_lon], zoom_start=12, tiles=None, control_scale=True)
+    folium.TileLayer(tiles="OpenStreetMap", name="🗺️ Callejero (OpenStreetMap)", overlay=False, control=True, show=True).add_to(m)
+    folium.TileLayer(tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png", attr="© OpenTopoMap", name="⛰️ Topográfico (OpenTopoMap)", overlay=False, control=True, show=False, max_zoom=17).add_to(m)
+    folium.TileLayer(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", attr="Esri", name="🛰️ Satélite (Esri)", overlay=False, control=True, show=False).add_to(m)
+
+    secciones_leg: List[Dict[str, Any]] = []
+
+    if g4326 is not None:
+        folium.GeoJson(
+            g4326[["geometry"]].__geo_interface__,
+            name=f"📐 Límite {nombre_zona}",
+            style_function=lambda _: {"fillColor": "none", "color": "#16a34a", "weight": 2.4},
+        ).add_to(m)
+        secciones_leg.append({
+            "titulo": "Territorio",
+            "match": f"Límite {nombre_zona}",
+            "visible_inicial": True,
+            "items": [{"color": "#16a34a", "forma": "line", "label": f"Límite {nombre_zona}"}],
+        })
+
+    if gdf_red is not None and not gdf_red.empty:
+        try:
+            r_sim = gdf_red[["geometry"]].copy()
+            r_sim["geometry"] = r_sim.geometry.simplify(0.00015)
+            folium.GeoJson(
+                r_sim.__geo_interface__,
+                name="🌊 Red de Drenaje",
+                style_function=lambda _: {"color": "#0284c7", "weight": 1.4, "opacity": 0.8},
+                show=True,
+            ).add_to(m)
+            secciones_leg.append({
+                "titulo": "Hidrografía",
+                "match": "Red de Drenaje",
+                "visible_inicial": True,
+                "items": [{"color": "#0284c7", "forma": "line", "label": "Red de Drenaje"}],
+            })
+        except Exception:
+            pass
+
+    area_amenaza_ha = 0.0
+    try:
+        geoms = [shape(g) for g, v in features.shapes(np.ascontiguousarray(mask_binaria, dtype=np.uint8), transform=transform) if v == 1]
+        if geoms:
+            crs_in = meta.get("crs") or "EPSG:4326"
+            gdf_t = gpd.GeoDataFrame({"geometry": geoms}, crs=crs_in).to_crs(epsg=3116)
+            gdf_t = gdf_t[gdf_t.geometry.area > 900]
+            if not gdf_t.empty:
+                area_amenaza_ha = float(gdf_t.geometry.area.sum()) / 10000.0
+                gdf_t["geometry"] = gdf_t.geometry.simplify(18)
+                gdf_t4326 = gdf_t.to_crs(epsg=4326)
+                folium.GeoJson(
+                    gdf_t4326[["geometry"]].__geo_interface__,
+                    name=etiqueta_capa,
+                    style_function=lambda _, col=color_amenaza: {
+                        "fillColor": col, "color": col, "weight": 1.2, "fillOpacity": 0.56,
+                    },
+                    show=True,
+                ).add_to(m)
+                secciones_leg.append({
+                    "titulo": "Zonificación Activa",
+                    "match": etiqueta_capa,
+                    "visible_inicial": True,
+                    "items": [{"color": color_amenaza, "borde": color_amenaza, "forma": "box", "label": f"{etiqueta_capa} ({area_amenaza_ha:,.1f} ha)"}],
+                })
+    except Exception:
+        pass
+
+    agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.58, opacidad_mm=0.60)
+    if mostrar_sgc_mm_inicial:
+        for ch in m._children.values():
+            if getattr(ch, "layer_name", "").find("Amenaza Mov. en Masa") != -1:
+                ch.show = True
+
+    f7c = (puente_7cd or {}).get("fase_7c") or {}
+    kps = f7c.get("knickpoints") or []
+    if kps and (puente_7cd or {}).get("coincide_territorio", True):
+        fg_kp = folium.FeatureGroup(name="🔺 Knickpoints Tectónicos (7C)", show=True)
+        for kp in kps[:80]:
+            folium.CircleMarker(
+                location=[float(kp["lat"]), float(kp["lon"])],
+                radius=4.5, color="#7f1d1d", fill=True, fill_color="#facc15", fill_opacity=0.9,
+                tooltip=f"Knickpoint 7C · k_sn={kp.get('ksn', 0):.1f} · Z={kp.get('elev_m', 0):.0f} m",
+            ).add_to(fg_kp)
+        fg_kp.add_to(m)
+        secciones_leg.append({
+            "titulo": "Puente Tectónico 7C",
+            "match": "Knickpoints",
+            "visible_inicial": True,
+            "items": [{"color": "#facc15", "borde": "#7f1d1d", "forma": "circle", "label": f"Knickpoints 7C ({len(kps)})"}],
+        })
+
+    agregar_leyenda_dinamica_folium(m, titulo="Amenazas & SGC", subtitulo="Activa capas SGC arriba a la derecha", secciones=secciones_leg)
+    folium.LayerControl(collapsed=False).add_to(m)
+    st_folium(m, height=500, width=None, returned_objects=[], key=key_map)
+    return area_amenaza_ha
+
+
+def render_tab_amenazas_pro(
+    nombre_zona: str,
+    arr_elevacion: np.ndarray,
+    slope_deg: Optional[np.ndarray],
+    acc: Optional[np.ndarray],
+    transform: Any,
+    meta: Dict[str, Any],
+    gdf_zona_seleccionada: Optional[Any],
+    engine: Optional[Any] = None,
+) -> None:
+    import streamlit as st
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
+    st.markdown('<div class="geo-sec-hdr">🚨 Zonificación Integrada de Amenazas Hidrológicas y Geomorfológicas</div>', unsafe_allow_html=True)
+    st.caption(
+        "Combina energía del flujo (PySheds), llanura aluvial (Manning-TWI), susceptibilidad morfométrica (Pendiente + TRI), "
+        "indicadores de `public.matriz_maestra_fractal` y capas oficiales del Servicio Geológico Colombiano (SGC 100K)."
+    )
+
+    perfil = consultar_perfil_fractal_unidad(nombre_zona)
+    f_mat = perfil.get("fila") or {}
+    puente: Dict[str, Any] = {}
+    try:
+        from modules.fractal_sbn_bridge import cargar_estado_puente_7cd
+        puente = cargar_estado_puente_7cd(st.session_state, nombre_territorio_actual=nombre_zona)
+    except Exception:
+        pass
+
+    dx_m, dy_m = _estimar_tamano_pixel_xy_m(meta, arr_elevacion.shape)
+    px_m = 0.5 * (dx_m + dy_m)
+    ha_px = (dx_m * dy_m) / 10000.0
+    valid_dem = np.isfinite(arr_elevacion) & (arr_elevacion > -500.0) & (arr_elevacion < 9000.0)
+    z_fill = np.where(valid_dem, arr_elevacion, float(np.nanmedian(arr_elevacion[valid_dem])) if valid_dem.any() else 0.0)
+    gy, gx = np.gradient(z_fill.astype(np.float64), dy_m, dx_m)
+    slope_real = np.where(valid_dem, np.degrees(np.arctan(np.hypot(gx, gy))), np.nan).astype(np.float32)
+
+    gdf_red = _cargar_red_drenaje_rapida_bbox(
+        gdf_zona_seleccionada,
+        engine=engine,
+        gdf_rios_fallback=st.session_state.get("gdf_rios"),
+    )
+
+    has_hydro = acc is not None
+    t1, t2, t3 = st.tabs([
+        "🔴 Avenida Torrencial (Energía / SPI)",
+        "🔵 Inundación Aluvial (Manning-TWI)",
+        "⛰️ Movimientos en Masa (SGC 100K + TRI)",
+    ])
+
+    def _caja_diag(pct: float, ha_afect: float, tipo: str, color: str) -> None:
+        nivel = "CRÍTICO" if pct > 5 else ("MODERADO" if pct > 1.2 else "BAJO")
+        st.markdown(
+            f"""
+            <div style="border:1px solid #e2e8f0; border-left:5px solid {color}; padding:11px 14px;
+                        background:#f8fafc; border-radius:8px; margin-bottom:10px;">
+              <div style="font-weight:800; color:{color}; font-size:0.98rem;">📊 Diagnóstico: {_esc(tipo)}</div>
+              <div style="font-size:0.84rem; color:#1e293b; margin-top:4px;">
+                <b>Área crítica:</b> {pct:.2f}% del territorio (~<b>{ha_afect:,.1f} ha</b>) &nbsp;·&nbsp;
+                <b>Nivel de alerta:</b> <b>{nivel}</b>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with t1:
+        if not has_hydro:
+            st.warning("⚠️ Calcula la Hidrología en el Tab 4 para habilitar la acumulación D8 de Avenida Torrencial.")
+        else:
+            min_h, min_w = min(slope_real.shape[0], acc.shape[0]), min(slope_real.shape[1], acc.shape[1])
+            s_core = slope_real[:min_h, :min_w]
+            acc_raw = acc[:min_h, :min_w]
+            v_core = valid_dem[:min_h, :min_w]
+            a_core_log = np.log1p(np.maximum(0.0, acc_raw))
+
+            c_t1, c_t2 = st.columns([1.0, 2.7])
+            with c_t1:
+                st.markdown("#### Parámetros Físicos y Energía")
+                q_max_aleph = float(st.session_state.get("aleph_q_max_m3s", 0.0) or 0.0)
+                s_range = st.slider("Rango de Pendiente Crítica (°)", 0.0, 60.0, (12.0, 45.0), key="s_torrencial")
+                if q_max_aleph > 0:
+                    st.success(f"🧠 **Caudal Pico Sincronizado:** {q_max_aleph:,.1f} m³/s")
+                    a_sugerido = max(4.0, min(8.5, 8.5 - math.log10(q_max_aleph + 1.0)))
+                else:
+                    st.info("ℹ️ Usando energía teórica base (ejecuta el Aleph en Pág 01 para sincronizar caudal pico).")
+                    a_sugerido = 5.8
+
+                a_umb = st.slider("Umbral de Energía (Acumulación Log):", 3.5, 9.0, float(round(a_sugerido, 1)), 0.1, key="a_torrencial")
+
+                itmf_v = _safe_float(f_mat.get("indice_torrencialidad_itmf"))
+                melton_v = _safe_float(f_mat.get("numero_melton"))
+                if not math.isnan(itmf_v):
+                    st.metric("⚡ I_TMF (Matriz Maestra)", f"{itmf_v:.1f}/100", f"Melton={melton_v:.3f}" if not math.isnan(melton_v) else None)
+
+                if st.button("🚀 Guardar Zona Torrencial (Para Biodiversidad)", width="stretch", key=f"btn_save_torr_{slug}"):
+                    st.session_state["aleph_twi_umbral"] = a_umb
+                    st.session_state["aleph_pendiente_max"] = s_range[1]
+                    st.session_state["aleph_pendiente_min"] = s_range[0]
+                    st.toast("✅ Zona torrencial guardada para diseño de bosques de protección.", icon="🪨")
+
+            with c_t2:
+                mask_t = v_core & (s_core >= s_range[0]) & (s_core <= s_range[1]) & (a_core_log >= a_umb)
+                n_v = max(1, int(np.count_nonzero(v_core)))
+                n_m = int(np.count_nonzero(mask_t))
+                _caja_diag((n_m / float(n_v)) * 100.0, n_m * ha_px, "Avenida Torrencial (Flujo de Detritos)", "#dc2626")
+                _render_mapa_amenaza_folium(
+                    mask_t, transform, meta, "#dc2626", "🔴 Susceptibilidad Torrencial",
+                    nombre_zona, gdf_zona_seleccionada, gdf_red, puente, key_map=f"map_am_torr_{slug}",
+                )
+
+    with t2:
+        if not has_hydro:
+            st.warning("⚠️ Calcula la Hidrología en el Tab 4 para habilitar la acumulación D8 de Inundación TWI.")
+        else:
+            min_h, min_w = min(slope_real.shape[0], acc.shape[0]), min(slope_real.shape[1], acc.shape[1])
+            s_core = slope_real[:min_h, :min_w]
+            acc_raw = acc[:min_h, :min_w]
+            v_core = valid_dem[:min_h, :min_w]
+
+            c_in1, c_in2 = st.columns([1.0, 2.7])
+            with c_in1:
+                st.markdown("#### Motor Hidráulico (Manning-TWI)")
+                q_max_aleph = float(st.session_state.get("aleph_q_max_m3s", 0.0) or 0.0)
+                if q_max_aleph > 0:
+                    st.success(f"🧠 **Caudal Pico Sincronizado:** {q_max_aleph:,.1f} m³/s")
+                    q_diseno = q_max_aleph
+                else:
+                    st.info("ℹ️ Usando caudal teórico de referencia (50 m³/s).")
+                    q_diseno = 50.0
+
+                twi_sugerido = max(6.0, min(18.0, 16.0 - math.log1p(q_diseno)))
+                twi_val = st.slider("Umbral de Desbordamiento (TWI):", 5.0, 25.0, float(round(twi_sugerido, 1)), 0.5, key="twi_slider")
+
+                s_rad = np.deg2rad(np.where(np.isfinite(s_core), s_core, 1.0))
+                tan_s = np.maximum(0.002, np.tan(s_rad))
+                twi = np.log((np.maximum(0.0, acc_raw) * px_m + px_m) / tan_s)
+
+                strict = st.checkbox("Restringir a llanuras y valles (< 6°)", value=True, key=f"twi_strict_{slug}")
+                twi_mm = _safe_float(f_mat.get("area_critica_inundacion_twi_pct"))
+                if not math.isnan(twi_mm):
+                    st.metric("💧 TWI Crítico (Matriz Maestra)", f"{twi_mm:.1f}%", "Referencia departamental")
+
+                if st.button("🚀 Guardar Zona de Riesgo (Para Corredores Riparios)", width="stretch", key=f"btn_save_twi_{slug}"):
+                    st.session_state["aleph_twi_umbral"] = twi_val
+                    st.session_state["aleph_pendiente_max"] = 6 if strict else 90
+                    st.toast("✅ Zona de inundación guardada en Memoria Global.", icon="🌊")
+
+            with c_in2:
+                mask_i = v_core & (twi >= twi_val) & (s_core <= 6.0) if strict else (v_core & (twi >= twi_val))
+                n_v = max(1, int(np.count_nonzero(v_core)))
+                n_m = int(np.count_nonzero(mask_i))
+                _caja_diag((n_m / float(n_v)) * 100.0, n_m * ha_px, f"Inundación Aluvial (Q = {q_diseno:,.1f} m³/s)", "#0284c7")
+                _render_mapa_amenaza_folium(
+                    mask_i, transform, meta, "#0284c7", "🔵 Llanura de Inundación TWI",
+                    nombre_zona, gdf_zona_seleccionada, gdf_red, puente, key_map=f"map_am_twi_{slug}",
+                )
+
+    with t3:
+        c_m1, c_m2 = st.columns([1.0, 2.7])
+        with c_m1:
+            st.markdown("#### Susceptibilidad Morfométrica + SGC 100K")
+            umb_pend = st.slider("Pendiente crítica de ladera (°):", 15.0, 50.0, 28.0, 1.0, key=f"mm_pend_{slug}")
+            umb_tri = st.slider("Rugosidad crítica TRI (m):", 10.0, 90.0, 35.0, 2.5, key=f"mm_tri_{slug}")
+            st.caption(
+                "La capa oficial **⚠️ Amenaza Mov. en Masa 100K SGC (WMS)** (Capa 3) se activa "
+                "automáticamente sobre el mapa para contraste directo con la susceptibilidad topográfica."
+            )
+
+        pad = np.pad(z_fill.astype(np.float64), 1, mode="edge")
+        sum_sq = np.zeros_like(z_fill, dtype=np.float64)
+        for dy_i in (-1, 0, 1):
+            for dx_i in (-1, 0, 1):
+                if dy_i == 0 and dx_i == 0:
+                    continue
+                nb = pad[1 + dy_i : 1 + dy_i + z_fill.shape[0], 1 + dx_i : 1 + dx_i + z_fill.shape[1]]
+                diff = z_fill - nb
+                sum_sq += diff * diff
+        tri_full = np.where(valid_dem, np.sqrt(sum_sq / 8.0), np.nan)
+        mask_mm = valid_dem & (slope_real >= umb_pend) & (tri_full >= umb_tri)
+
+        with c_m2:
+            n_v = max(1, int(np.count_nonzero(valid_dem)))
+            n_m = int(np.count_nonzero(mask_mm))
+            _caja_diag((n_m / float(n_v)) * 100.0, n_m * ha_px, "Susceptibilidad a Movimientos en Masa (Pendiente + TRI + SGC 100K)", "#d97706")
+            _render_mapa_amenaza_folium(
+                mask_mm, transform, meta, "#ea580c", "🟠 Ladera Crítica (Pend.+TRI)",
+                nombre_zona, gdf_zona_seleccionada, gdf_red, puente,
+                key_map=f"map_am_mm_{slug}",
+                mostrar_sgc_mm_inicial=True,
+            )
+
+
+# ==============================================================================
+# 6. REPORTE EJECUTIVO HTML -> PDF A4 Y EXCEL MULTIOJAS
 # ==============================================================================
 def construir_reporte_geomorfologia_html(
     nombre_territorio: str,
@@ -414,7 +1314,6 @@ def construir_reporte_geomorfologia_html(
     res_geoformas: Optional[Dict[str, Any]] = None,
     stats_dem: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Genera una Ficha Geomorfológica y Fractal autocontenida lista para imprimir a PDF."""
     f_mat = (perfil_fractal or {}).get("fila") or {}
     pcts = (perfil_fractal or {}).get("percentiles") or {}
     f7c = (puente_7cd or {}).get("fase_7c") or {}
@@ -426,7 +1325,6 @@ def construir_reporte_geomorfologia_html(
         fv = _safe_float(v)
         return "—" if math.isnan(fv) else f"{fv:,.{dec}f}{suf}"
 
-    # SVG 1: Percentiles frente a pares de la misma escala en Antioquia
     bars_pct = []
     y = 16
     for lbl, col in (
@@ -456,7 +1354,6 @@ def construir_reporte_geomorfologia_html(
         + "</svg>"
     ) if bars_pct else "<p style='font-size:0.82rem;color:#64748b;'>Unidad sin registro pareado en Matriz Maestra.</p>"
 
-    # SVG 2 + Tabla de Geoformas TPI
     svg_gf = ""
     gf_rows_html = ""
     if res_geoformas and res_geoformas.get("ok"):
@@ -533,7 +1430,6 @@ def construir_reporte_geomorfologia_html(
       <b>Escala ref.:</b> {_esc(f_mat.get("nivel_analisis") or "DEM Local")} ({int(perfil_fractal.get("n_pares", 0))} pares)
     </div>
   </div>
-
   <div class="kpis">
     <div class="kpi"><div class="lbl">Dimensión Fractal D2D</div><div class="val">{_fmt(f_mat.get("d2d_fractal"), 4)}</div></div>
     <div class="kpi"><div class="lbl">Ajuste R² / Strahler</div><div class="val">{_fmt(f_mat.get("r2_fractal"), 4)} · Ord. {_esc(f_mat.get("orden_strahler") or "—")}</div></div>
@@ -541,26 +1437,16 @@ def construir_reporte_geomorfologia_html(
     <div class="kpi"><div class="lbl">Índice Torrencial I_TMF</div><div class="val">{_fmt(f_mat.get("indice_torrencialidad_itmf"), 1, "/100")}</div></div>
     <div class="kpi"><div class="lbl">Rugosidad TRI (Riley)</div><div class="val">{_fmt((res_geoformas or {}).get("tri_medio"), 1, " m")}</div></div>
   </div>
-
   <div class="diag">{diag_txt}<br/>{tri_line}</div>
-
   <div class="two">
-    <div>
-      <h2>1. Percentiles frente a Antioquia ({_esc(f_mat.get("nivel_analisis") or "escala")})</h2>
-      {svg_pct}
-    </div>
-    <div>
-      <h2>2. Distribución de Geoformas TPI (Weiss, 2001)</h2>
-      {svg_gf}
-    </div>
+    <div><h2>1. Percentiles frente a Antioquia ({_esc(f_mat.get("nivel_analisis") or "escala")})</h2>{svg_pct}</div>
+    <div><h2>2. Distribución de Geoformas TPI (Weiss, 2001)</h2>{svg_gf}</div>
   </div>
-
-  <h2>3. Tabla de Unidades Geomorfológicas (TPI) y Síntesis Tectónica 7C/7D</h2>
+  <h2>3. Unidades Geomorfológicas (TPI) y Síntesis Tectónica 7C/7D</h2>
   <table>
     <thead><tr><th>Geoforma</th><th>Área (ha)</th><th>% Área</th><th>Pend. Media</th><th>Elev. Media</th><th>Criterio Morfométrico</th></tr></thead>
     <tbody>{gf_rows_html}</tbody>
   </table>
-
   <table>
     <thead><tr><th>Indicador Integrado</th><th>Valor</th><th>Interpretación Técnica</th></tr></thead>
     <tbody>
@@ -570,9 +1456,8 @@ def construir_reporte_geomorfologia_html(
       <tr><td>Fase 7D (Recarga GWP / Humedales HAND)</td><td>{_fmt(f7d.get("area_recarga_prioritaria_ha"), 1, " ha")} / {_fmt(f7d.get("area_humedal_total_ha"), 1, " ha")}</td><td>Infraestructura azul y recarga acuífera prioritaria</td></tr>
     </tbody>
   </table>
-
   <div class="foot">
-    <span>SIHCLI-POTER v2 · Geomorfología Cuantitativa, Fractal y Tectónica</span>
+    <span>SIHCLI-POTER v3 · Geomorfología Cuantitativa, Fractal y Tectónica</span>
     <span>Cota DEM: {_fmt(st_d.get("min_el"), 0)}–{_fmt(st_d.get("max_el"), 0)} msnm (media {_fmt(st_d.get("mean_el"), 0)} m)</span>
   </div>
 </body>
@@ -610,7 +1495,7 @@ def exportar_geomorfologia_excel_bytes(
 
 
 # ==============================================================================
-# 4. INTERFAZ PRINCIPAL DE LA 9.ª PESTAÑA EN `05_🏔️_Geomorfologia.py`
+# 7. PESTAÑA 9: `🔬 Fractal, Geoformas & SGC` (CON ESCALA MÉTRICA CORREGIDA)
 # ==============================================================================
 def render_tab_geomorfologia_fractal(
     nombre_zona: str,
@@ -621,7 +1506,6 @@ def render_tab_geomorfologia_fractal(
     max_el: Optional[float] = None,
     mean_el: Optional[float] = None,
 ) -> None:
-    """Renderiza la pestaña completa `🔬 Fractal, Geoformas & SGC` dentro de `05_🏔️_Geomorfologia.py`."""
     import plotly.graph_objects as go
     import streamlit as st
 
@@ -633,13 +1517,12 @@ def render_tab_geomorfologia_fractal(
         "relieve_m": (float(max_el) - float(min_el)) if (min_el is not None and max_el is not None) else None,
     }
 
-    st.subheader(f"🔬 Geomorfología Cuantitativa, Fractal y Geoformas — {nombre_zona}")
+    st.markdown(f'<div class="geo-sec-hdr">🔬 Geomorfología Cuantitativa, Fractal y Geoformas — {_esc(nombre_zona)}</div>', unsafe_allow_html=True)
     st.caption(
-        "Conecta el DEM en memoria con `public.matriz_maestra_fractal` (cobertura 100% cuencas/mpios), "
-        "clasificación de geoformas TPI + rugosidad TRI, puente tectónico Fases 7C/7D y cartografía oficial SGC."
+        "Conecta el DEM en memoria con `public.matriz_maestra_fractal` (cobertura 100% — 2,736 unidades), "
+        "clasificación de geoformas TPI (Weiss) + rugosidad TRI (Riley) con escala métrica exacta, puente 7C/7D y SGC."
     )
 
-    # --- A. FIRMA OFICIAL EN MATRIZ MAESTRA FRACTAL + PERCENTILES ANTIOQUIA ---
     perfil = consultar_perfil_fractal_unidad(nombre_zona)
     if perfil.get("encontrado"):
         f_mat = perfil["fila"]
@@ -648,36 +1531,12 @@ def render_tab_geomorfologia_fractal(
         niv_lbl = str(f_mat.get("nivel_analisis") or "")
 
         k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric(
-            "📐 D2D Fractal",
-            f"{_safe_float(f_mat.get('d2d_fractal'), 0.0):.4f}" if f_mat.get("d2d_fractal") is not None else "—",
-            f"P{pcts['d2d_fractal']:.0f} vs {niv_lbl}" if "d2d_fractal" in pcts else None,
-        )
-        k2.metric(
-            "📈 Ajuste R²",
-            f"{_safe_float(f_mat.get('r2_fractal'), 0.0):.4f}" if f_mat.get("r2_fractal") is not None else "—",
-            f"Lac. {_safe_float(f_mat.get('lacunaridad'), 0.0):.2f}" if f_mat.get("lacunaridad") is not None else None,
-        )
-        k3.metric(
-            "🌊 Strahler / Rb",
-            f"Ord. {f_mat.get('orden_strahler') or '—'}",
-            f"Rb={_safe_float(f_mat.get('rb_horton'), 0.0):.2f}" if f_mat.get("rb_horton") is not None else None,
-        )
-        k4.metric(
-            "🕸️ Dd (km/km²)",
-            f"{_safe_float(f_mat.get('dd_km_km2'), 0.0):.2f}" if f_mat.get("dd_km_km2") is not None else "—",
-            f"P{pcts['dd_km_km2']:.0f}" if "dd_km_km2" in pcts else None,
-        )
-        k5.metric(
-            "⚡ I_TMF",
-            f"{_safe_float(f_mat.get('indice_torrencialidad_itmf'), 0.0):.1f}/100" if f_mat.get("indice_torrencialidad_itmf") is not None else "—",
-            str(f_mat.get("categoria_torrencialidad") or "")[:18] or None,
-        )
-        k6.metric(
-            "💧 TWI / SPI Crít.",
-            f"{_safe_float(f_mat.get('area_critica_inundacion_twi_pct'), 0.0):.1f}% / {_safe_float(f_mat.get('area_critica_torrencial_spi_pct'), 0.0):.1f}%",
-            f"Melton {_safe_float(f_mat.get('numero_melton'), 0.0):.3f}" if f_mat.get("numero_melton") is not None else None,
-        )
+        k1.metric("📐 D2D Fractal", f"{_safe_float(f_mat.get('d2d_fractal'), 0.0):.4f}" if f_mat.get("d2d_fractal") is not None else "—", f"P{pcts['d2d_fractal']:.0f} vs {niv_lbl}" if "d2d_fractal" in pcts else None)
+        k2.metric("📈 Ajuste R²", f"{_safe_float(f_mat.get('r2_fractal'), 0.0):.4f}" if f_mat.get("r2_fractal") is not None else "—", f"Lac. {_safe_float(f_mat.get('lacunaridad'), 0.0):.2f}" if f_mat.get("lacunaridad") is not None else None)
+        k3.metric("🌊 Strahler / Rb", f"Ord. {f_mat.get('orden_strahler') or '—'}", f"Rb={_safe_float(f_mat.get('rb_horton'), 0.0):.2f}" if f_mat.get("rb_horton") is not None else None)
+        k4.metric("🕸️ Dd (km/km²)", f"{_safe_float(f_mat.get('dd_km_km2'), 0.0):.2f}" if f_mat.get("dd_km_km2") is not None else "—", f"P{pcts['dd_km_km2']:.0f}" if "dd_km_km2" in pcts else None)
+        k5.metric("⚡ I_TMF", f"{_safe_float(f_mat.get('indice_torrencialidad_itmf'), 0.0):.1f}/100" if f_mat.get("indice_torrencialidad_itmf") is not None else "—", str(f_mat.get("categoria_torrencialidad") or "")[:18] or None)
+        k6.metric("💧 TWI / SPI Crít.", f"{_safe_float(f_mat.get('area_critica_inundacion_twi_pct'), 0.0):.1f}% / {_safe_float(f_mat.get('area_critica_torrencial_spi_pct'), 0.0):.1f}%", f"Melton {_safe_float(f_mat.get('numero_melton'), 0.0):.3f}" if f_mat.get("numero_melton") is not None else None)
 
         if pcts:
             lbl_map = [
@@ -697,56 +1556,46 @@ def render_tab_geomorfologia_fractal(
                     ys.append(lb)
                     cols_b.append("#dc2626" if pv >= 80 else ("#ea580c" if pv >= 60 else ("#0f766e" if pv >= 35 else "#0284c7")))
             fig_pct = go.Figure(go.Bar(
-                x=xs,
-                y=ys,
-                orientation="h",
-                marker_color=cols_b,
-                text=[f"P{v:.0f}" for v in xs],
-                textposition="outside",
+                x=xs, y=ys, orientation="h", marker_color=cols_b,
+                text=[f"P{v:.0f}" for v in xs], textposition="outside",
             ))
             fig_pct.update_layout(
                 title=f"Posición Percentil de {f_mat.get('unidad_analisis')} frente a {n_pares:,} pares ({niv_lbl})",
                 xaxis=dict(range=[0, 110], title="Percentil en Antioquia (0–100)"),
                 yaxis=dict(autorange="reversed"),
-                height=265,
-                margin=dict(l=10, r=20, t=38, b=30),
+                height=260, margin=dict(l=10, r=20, t=36, b=28),
             )
             st.plotly_chart(fig_pct, use_container_width=True)
-    else:
-        st.info(
-            f"ℹ️ **{nombre_zona}** no tiene aún una fila exacta en `public.matriz_maestra_fractal`, "
-            "pero el análisis local de Geoformas TPI, Rugosidad TRI y SGC se calcula directamente sobre tu DEM activo."
-        )
 
-    st.markdown("---")
-
-    # --- B. GEOFORMAS TPI (WEISS 2001) + RUGOSIDAD TRI (RILEY 1999) ---
-    st.markdown("#### ⛰️ Clasificación Automática de Geoformas (TPI) y Rugosidad del Terreno (TRI)")
-    c_sl1, c_sl2 = st.columns([1.4, 2.6])
+    st.markdown('<div class="geo-sec-hdr">⛰️ Clasificación Automática de Geoformas (TPI Weiss) y Rugosidad (TRI Riley)</div>', unsafe_allow_html=True)
+    c_sl1, c_sl2 = st.columns([1.15, 1.15])
     radio_tpi = c_sl1.slider(
-        "Escala de vecindad TPI (celdas DEM):",
-        min_value=3,
-        max_value=21,
-        value=7,
-        step=2,
-        key=f"geo_tpi_rad_{slug}",
-        help="Radios pequeños (3–5) resaltan micro-geoformas y quebradas; radios amplios (11–21) resaltan divisorias y grandes valles.",
+        "Escala de vecindad TPI (celdas DEM):", 3, 21, 7, 2, key=f"geo_tpi_rad_{slug}",
+        help="Radios pequeños (3–5) resaltan quebradas y micro-terrazas; radios amplios (11–21) resaltan divisorias y grandes valles.",
     )
-    res_gf = calcular_geoformas_tpi_y_tri(arr_elevacion, meta=meta, radio_celdas=int(radio_tpi))
-    c_sl2.info(generar_diagnostico_geomorfologico_texto(perfil, res_gf))
+    umbral_plan = c_sl2.slider(
+        "Umbral de pendiente para Planicie / Terraza Aluvial (°):", 3.0, 12.0, 6.0, 0.5, key=f"geo_plan_deg_{slug}",
+        help="Estándar Weiss = 6° (~10.5%). En valles andinos, 6°–8° delimita con nitidez el fondo aluvial y terrazas urbanas.",
+    )
+    res_gf = calcular_geoformas_tpi_y_tri(
+        arr_elevacion, meta=meta, radio_celdas=int(radio_tpi), umbral_planicie_deg=float(umbral_plan),
+    )
+
+    diag_html = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", generar_diagnostico_geomorfologico_texto(perfil, res_gf))
+    diag_html = re.sub(r"\*([^*]+)\*", r"<i>\1</i>", diag_html)
+    st.markdown(f'<div class="geo-banner-diag">{diag_html}</div>', unsafe_allow_html=True)
 
     if res_gf.get("ok"):
         df_gf = res_gf["df_geoformas"]
         g1, g2, g3, g4 = st.columns(4)
-        g1.metric("Geoforma Dominante", res_gf["geoforma_dominante"], f"{res_gf['geoforma_dominante_pct']:.1f}% del área")
+        g1.metric("Geoforma Dominante", res_gf["geoforma_dominante"], f"{res_gf['geoforma_dominante_pct']:.1f}% · Total {res_gf['area_total_ha']:,.0f} ha")
         g2.metric("TRI Medio (Riley)", f"{res_gf['tri_medio']:.1f} m", res_gf["tri_clase_riley"])
         g3.metric("TRI Percentil 90", f"{res_gf['tri_p90']:.1f} m", f"Máx. {res_gf['tri_max']:.1f} m")
-        g4.metric("Resolución efectiva", f"{res_gf['pixel_size_m']:.0f} m/px", f"Ventana {2*radio_tpi+1}×{2*radio_tpi+1}")
+        g4.metric("Resolución real DEM", f"{res_gf['pixel_size_m']:.0f} m/px", f"Ventana {2*radio_tpi+1}×{2*radio_tpi+1}")
 
-        col_m1, col_m2 = st.columns([1.35, 1.0])
+        col_m1, col_m2 = st.columns([1.3, 1.0])
         with col_m1:
             geo_vis = np.where(res_gf["geo_cls"] == 0, np.nan, res_gf["geo_cls"].astype(float))
-            # Diezmar solo para visualización rápida Plotly (<= 350 px)
             h_g, w_g = geo_vis.shape
             st_v = max(1, int(math.ceil(max(h_g, w_g) / 350.0)))
             colorscale_gf = [
@@ -759,13 +1608,11 @@ def render_tab_geomorfologia_fractal(
             ]
             fig_gf = go.Figure(go.Heatmap(
                 z=geo_vis[::st_v, ::st_v][::-1, :],
-                zmin=1,
-                zmax=6,
-                colorscale=colorscale_gf,
+                zmin=1, zmax=6, colorscale=colorscale_gf,
                 colorbar=dict(
                     title="Geoforma",
                     tickvals=[1.4, 2.2, 3.0, 3.9, 4.7, 5.6],
-                    ticktext=["Valle", "Lad. Baja", "Planicie", "Lad. Media", "Lad. Alta", "Filo/Cresta"],
+                    ticktext=["Valle/Cañón", "Lad. Baja", "Planicie/Terr.", "Lad. Media", "Lad. Alta", "Filo/Cresta"],
                 ),
                 hovertemplate="Clase TPI: %{z:.0f}<extra></extra>",
             ))
@@ -773,38 +1620,30 @@ def render_tab_geomorfologia_fractal(
                 title="Mapa de Unidades Geomorfológicas (TPI Weiss)",
                 xaxis=dict(visible=False),
                 yaxis=dict(visible=False, scaleanchor="x", scaleratio=1),
-                height=390,
-                margin=dict(l=6, r=6, t=36, b=6),
+                height=400, margin=dict(l=6, r=6, t=36, b=6),
             )
             st.plotly_chart(fig_gf, use_container_width=True)
 
         with col_m2:
             fig_bar = go.Figure(go.Bar(
-                x=df_gf["Porcentaje"],
-                y=df_gf["Geoforma"],
-                orientation="h",
+                x=df_gf["Porcentaje"], y=df_gf["Geoforma"], orientation="h",
                 marker_color=df_gf["Color"],
                 text=[f"{p:.1f}% ({a:,.0f} ha)" for p, a in zip(df_gf["Porcentaje"], df_gf["Area_ha"])],
                 textposition="auto",
             ))
             fig_bar.update_layout(
-                title="Distribución Superficial (% y ha)",
-                xaxis=dict(title="% del territorio", range=[0, max(35.0, float(df_gf["Porcentaje"].max()) * 1.25)]),
+                title="Distribución Superficial (% y ha reales)",
+                xaxis=dict(title="% del territorio", range=[0, max(35.0, float(df_gf["Porcentaje"].max()) * 1.28)]),
                 yaxis=dict(autorange="reversed"),
-                height=220,
-                margin=dict(l=6, r=10, t=34, b=24),
+                height=225, margin=dict(l=6, r=10, t=34, b=24),
             )
             st.plotly_chart(fig_bar, use_container_width=True)
             st.dataframe(
                 df_gf[["Geoforma", "Area_ha", "Porcentaje", "Pendiente_Media_deg", "Elevacion_Media_m"]],
-                width="stretch",
-                hide_index=True,
+                width="stretch", hide_index=True,
             )
 
-    st.markdown("---")
-
-    # --- C. PUENTE TECTÓNICO 7C/7D + VISOR GEOLÓGICO SGC OFICIAL (WMS v4) ---
-    st.markdown("#### 🪨 Geología SGC (V2023 · Antioquia · Amenaza Mov. Masa 100K) y Puente Tectónico 7C/7D")
+    st.markdown('<div class="geo-sec-hdr">🪨 Geología SGC (V2023 · Antioquia · Amenaza Mov. Masa 100K) y Puente Tectónico 7C/7D</div>', unsafe_allow_html=True)
     puente: Dict[str, Any] = {}
     try:
         from modules.fractal_sbn_bridge import cargar_estado_puente_7cd, construir_tarjeta_puente_arcoiris_html
@@ -812,10 +1651,7 @@ def render_tab_geomorfologia_fractal(
         if puente and (puente.get("fase_7c") or puente.get("fase_7d")):
             st.markdown(construir_tarjeta_puente_arcoiris_html(puente, nombre_territorio=nombre_zona), unsafe_allow_html=True)
         else:
-            st.caption(
-                "💡 Si ejecutas **Fase 7C (Geo-Fractal)** o **Fase 7D (Humedales y Acuíferos)** en `🍃 Biodiversidad`, "
-                "los *knickpoints*, discordancias litológicas y zonas de recarga GWP aparecerán automáticamente sobre este mapa."
-            )
+            st.caption("💡 Ejecuta **Fase 7C (Geo-Fractal)** o **Fase 7D (Humedales y Acuíferos)** en `🍃 Biodiversidad` para proyectar *knickpoints* y recarga GWP aquí.")
     except Exception:
         pass
 
@@ -827,38 +1663,16 @@ def render_tab_geomorfologia_fractal(
 
             g4326 = gdf_zona.to_crs(epsg=4326) if (gdf_zona.crs and gdf_zona.crs.to_epsg() != 4326) else gdf_zona.set_crs(epsg=4326, allow_override=True)
             b = g4326.total_bounds
-            lat_c = 0.5 * (b[1] + b[3])
-            lon_c = 0.5 * (b[0] + b[2])
-
-            m = folium.Map(location=[lat_c, lon_c], zoom_start=12, tiles=None, control_scale=True)
+            m = folium.Map(location=[0.5 * (b[1] + b[3]), 0.5 * (b[0] + b[2])], zoom_start=12, tiles=None, control_scale=True)
             folium.TileLayer(tiles="OpenStreetMap", name="🗺️ Callejero (OpenStreetMap)", overlay=False, control=True, show=False).add_to(m)
-            folium.TileLayer(
-                tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png",
-                attr="© OpenTopoMap",
-                name="⛰️ Topográfico (OpenTopoMap)",
-                overlay=False,
-                control=True,
-                show=True,
-                max_zoom=17,
-            ).add_to(m)
-            folium.TileLayer(
-                tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                attr="Esri",
-                name="🛰️ Satélite (Esri)",
-                overlay=False,
-                control=True,
-                show=False,
-            ).add_to(m)
+            folium.TileLayer(tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png", attr="© OpenTopoMap", name="⛰️ Topográfico (OpenTopoMap)", overlay=False, control=True, show=True, max_zoom=17).add_to(m)
+            folium.TileLayer(tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", attr="Esri", name="🛰️ Satélite (Esri)", overlay=False, control=True, show=False).add_to(m)
 
-            # Límite territorial
-            g_lim = g4326[["geometry"]].copy()
             folium.GeoJson(
-                g_lim.__geo_interface__,
+                g4326[["geometry"]].__geo_interface__,
                 name=f"📐 Límite {nombre_zona}",
                 style_function=lambda _: {"fillColor": "#0f766e", "color": "#0f172a", "weight": 2.4, "fillOpacity": 0.06},
             ).add_to(m)
-
-            # Capas WMS oficiales SGC (V2023 + Geología Antioquia + Amenaza Mov. Masa 100K Capa 3)
             agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.62, opacidad_mm=0.58)
 
             secciones_leg: List[Dict[str, Any]] = [{
@@ -868,7 +1682,6 @@ def render_tab_geomorfologia_fractal(
                 "items": [{"color": "#0f172a", "forma": "line", "label": f"Límite {nombre_zona}"}],
             }]
 
-            # Superponer Knickpoints 7C si existen en el puente y coinciden con la zona
             f7c = (puente or {}).get("fase_7c") or {}
             kps = f7c.get("knickpoints") or []
             if kps and puente.get("coincide_territorio", True):
@@ -876,11 +1689,7 @@ def render_tab_geomorfologia_fractal(
                 for kp in kps[:80]:
                     folium.CircleMarker(
                         location=[float(kp["lat"]), float(kp["lon"])],
-                        radius=5,
-                        color="#7f1d1d",
-                        fill=True,
-                        fill_color="#ef4444",
-                        fill_opacity=0.88,
+                        radius=5, color="#7f1d1d", fill=True, fill_color="#ef4444", fill_opacity=0.88,
                         tooltip=f"Knickpoint 7C · k_sn={kp.get('ksn', 0):.1f} · Z={kp.get('elev_m', 0):.0f} m",
                     ).add_to(fg_kp)
                 fg_kp.add_to(m)
@@ -891,31 +1700,17 @@ def render_tab_geomorfologia_fractal(
                     "items": [{"color": "#ef4444", "borde": "#7f1d1d", "forma": "circle", "label": f"Knickpoints 7C ({len(kps)})"}],
                 })
 
-            agregar_leyenda_dinamica_folium(
-                m,
-                titulo="Geomorfología & SGC",
-                subtitulo="Activa capas WMS SGC arriba a la derecha",
-                secciones=secciones_leg,
-            )
+            agregar_leyenda_dinamica_folium(m, titulo="Geomorfología & SGC", subtitulo="Activa capas WMS SGC arriba a la derecha", secciones=secciones_leg)
             folium.LayerControl(collapsed=False).add_to(m)
             st_folium(m, height=450, width=None, returned_objects=[], key=f"map_geo_sgc_{slug}")
         except Exception as exc_m:
             st.caption(f"Visor geológico SGC no disponible en esta sesión ({exc_m}).")
 
-    st.markdown("---")
-
-    # --- D. EXPORTACIÓN EJECUTIVA (HTML -> PDF, EXCEL, GEOTIFFS TPI/TRI) ---
-    st.markdown("#### 📥 Exportación Ejecutiva de Geomorfología Cuantitativa")
+    st.markdown('<div class="geo-sec-hdr">📥 Exportación Ejecutiva de Geomorfología Cuantitativa</div>', unsafe_allow_html=True)
     e1, e2, e3, e4 = st.columns(4)
     e1.download_button(
         "🖨️ Ficha Geomorfológica (HTML → PDF)",
-        data=construir_reporte_geomorfologia_html(
-            nombre_territorio=nombre_zona,
-            perfil_fractal=perfil,
-            puente_7cd=puente,
-            res_geoformas=res_gf,
-            stats_dem=stats_dem,
-        ).encode("utf-8"),
+        data=construir_reporte_geomorfologia_html(nombre_zona, perfil, puente, res_geoformas=res_gf, stats_dem=stats_dem).encode("utf-8"),
         file_name=f"Ficha_Geomorfologia_Fractal_{slug}.html",
         mime="text/html",
         type="primary",
@@ -933,24 +1728,10 @@ def render_tab_geomorfologia_fractal(
     if res_gf.get("ok") and meta:
         try:
             tif_gf = _array_a_geotiff_bytes(res_gf["geo_cls"], meta, step=res_gf["step_diezmado"], nodata=0)
-            e3.download_button(
-                "🗺️ Geoformas TPI (.tif)",
-                data=tif_gf,
-                file_name=f"Geoformas_TPI_{slug}.tif",
-                mime="image/tiff",
-                width="stretch",
-                key=f"dl_geo9_tpi_{slug}",
-            )
+            e3.download_button("🗺️ Geoformas TPI (.tif)", data=tif_gf, file_name=f"Geoformas_TPI_{slug}.tif", mime="image/tiff", width="stretch", key=f"dl_geo9_tpi_{slug}")
             tri_clean = np.where(np.isfinite(res_gf["tri_arr"]), res_gf["tri_arr"], -9999.0).astype(np.float32)
             tif_tri = _array_a_geotiff_bytes(tri_clean, meta, step=res_gf["step_diezmado"], nodata=-9999.0)
-            e4.download_button(
-                "⛰️ Rugosidad TRI (.tif)",
-                data=tif_tri,
-                file_name=f"Rugosidad_TRI_{slug}.tif",
-                mime="image/tiff",
-                width="stretch",
-                key=f"dl_geo9_tri_{slug}",
-            )
+            e4.download_button("⛰️ Rugosidad TRI (.tif)", data=tif_tri, file_name=f"Rugosidad_TRI_{slug}.tif", mime="image/tiff", width="stretch", key=f"dl_geo9_tri_{slug}")
         except Exception:
             e3.caption("GeoTIFF TPI no disponible")
             e4.caption("GeoTIFF TRI no disponible")
