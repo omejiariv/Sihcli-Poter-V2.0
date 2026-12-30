@@ -405,9 +405,10 @@ if gdf_zona_seleccionada is not None:
             c3.metric("Media", f"{mean_el:.0f} m")
             c4.metric("Rango", f"{max_el - min_el:.0f} m")
 
-            tab1, tab2, tab3, tab4, tab6, tab7, tab8, tab5  = st.tabs([
-                "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría", 
-                "🌊 Hidrología", "📊 Índices Morfo-métricos", "🚨 Amenazas", "💧 Delimitación de Cuencas", "📥 Descargas"
+            tab1, tab2, tab3, tab4, tab6, tab7, tab8, tab9, tab5 = st.tabs([
+                "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría",
+                "🌊 Hidrología", "📊 Índices Morfo-métricos", "🚨 Amenazas",
+                "💧 Delimitación de Cuencas", "🔬 Fractal, Geoformas & SGC", "📥 Descargas"
             ])
             
             h, w = arr_elevacion.shape
@@ -1257,6 +1258,22 @@ if gdf_zona_seleccionada is not None:
                             st.session_state.pop('pour_point_coords', None)
                             st.rerun()
                     
+            # 🔬 TAB 9: GEOMORFOLOGÍA FRACTAL, GEOFORMAS TPI/TRI & SGC
+            with tab9:
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_geomorfologia_fractal
+                    render_tab_geomorfologia_fractal(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        gdf_zona=gdf_zona_seleccionada,
+                        min_el=min_el,
+                        max_el=max_el,
+                        mean_el=mean_el,
+                    )
+                except Exception as _exc_geo9:
+                    st.error(f'Error en Geomorfología Fractal & SGC: {_exc_geo9}')
+
             # --- TAB 5: DESCARGAS ---
             with tab5:
                 st.subheader("Centro de Descargas")

@@ -305,7 +305,7 @@ def generar_mapa_interactivo(grid_data, bounds, gdf_stations, gdf_zona, gdf_buff
                         email=credenciales_dict["client_email"],
                         key_data=credenciales_dict["private_key"]
                     )
-                    ee.Initialize(credentials)
+                    ee.Initialize(credentials, project=credenciales_dict.get("project_id", "sihclim-gee"))
                 except Exception:
                     ee.Initialize(project='ee-omejiariv')
 

@@ -1018,7 +1018,7 @@ with st.expander(f"🛰️ EXPLORADOR ESPACIAL Y COBERTURAS (Google Earth Engine
         import pandas as pd
         credenciales_dict = dict(st.secrets["gcp_service_account"])
         credentials = ee.ServiceAccountCredentials(email=credenciales_dict["client_email"], key_data=credenciales_dict["private_key"])
-        ee.Initialize(credentials)
+        ee.Initialize(credentials, project=credenciales_dict.get("project_id", "sihclim-gee"))
         
         def add_ee_layer(self, ee_image_object, vis_params, name, show=True):
             map_id_dict = ee.Image(ee_image_object).getMapId(vis_params)

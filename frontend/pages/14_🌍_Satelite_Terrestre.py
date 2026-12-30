@@ -277,7 +277,7 @@ def iniciar_conexion_gee():
             email=credenciales_dict["client_email"],
             key_data=credenciales_dict["private_key"]
         )
-        ee.Initialize(credentials)
+        ee.Initialize(credentials, project=credenciales_dict.get("project_id", "sihclim-gee"))
         return True
     except Exception as e:
         st.error(f"Fallo en la comunicación con el satélite: {e}")
