@@ -65,7 +65,9 @@ engine = get_engine()
 # 📂 NAVEGACIÓN Y CONEXIÓN ALEPH
 # ==========================================
 selectors.renderizar_menu_navegacion("Geomorfología")
-encender_gemelo_digital()
+# ⚡ V5.3 SKIP GEMELO BLOQUEANTE (Geomorfología no requiere las matrices demográfica/pecuaria al iniciar)
+if st.session_state.get('aleph_gemelo_precargado'):
+    pass
 
 # --- INICIALIZACIÓN ESTRUCTURAL DE ESCALAS ---
 nivel_norm = str(st.session_state.get('aleph_escala', '')).upper().strip()
@@ -110,47 +112,41 @@ import json
 
 @st.cache_data(show_spinner="Calculando terreno en el servidor Backend...", max_entries=1)
 def cargar_y_cortar_dem(ruta_dem, _gdf_corte, zona_id):
-    if _gdf_corte is None or _gdf_corte.empty: 
+    # ⚡ V5.3 CACHE SSD DEM
+    import hashlib, os, rasterio.transform
+    if _gdf_corte is None or _gdf_corte.empty:
         return None, None, None
-        
-    url_backend = "https://sihcli-poter-v2-0-backend.onrender.com/api/geomorfologia/terreno_3d"
-    
-    # Preparamos el paquete de datos
-    payload = {
-        "geojson_str": _gdf_corte.to_crs("EPSG:4326").to_json(),
-        "ruta_dem": ruta_dem
-    }
-    
+    minx, miny, maxx, maxy = _gdf_corte.total_bounds
+    _cache_dir_dem = os.path.join('.cache_aleph_poligonos', '_dem_cortes_v53')
+    os.makedirs(_cache_dir_dem, exist_ok=True)
+    _zslug = re.sub(r'[^a-z0-9_]', '_', str(zona_id or 'zona').lower())[:28]
+    _bhash = hashlib.md5(f'{ruta_dem}|{round(float(minx),4)}|{round(float(miny),4)}|{round(float(maxx),4)}|{round(float(maxy),4)}'.encode('utf-8')).hexdigest()[:10]
+    _npz_path = os.path.join(_cache_dir_dem, f'dem_{_zslug}_{_bhash}.npz')
+    if os.path.isfile(_npz_path) and os.path.getsize(_npz_path) > 256:
+        try:
+            _d = np.load(_npz_path)
+            arr_elevacion = _d['arr_z'].astype(np.float32)
+            alto, ancho = arr_elevacion.shape
+            transform_real = rasterio.transform.from_bounds(minx, miny, maxx, maxy, ancho, alto)
+            meta_simulada = {'driver': 'GTiff', 'height': alto, 'width': ancho, 'count': 1, 'dtype': 'float32', 'crs': '+proj=longlat +datum=WGS84 +no_defs', 'transform': transform_real}
+            return arr_elevacion, meta_simulada, transform_real
+        except Exception:
+            pass
+    url_backend = 'https://sihcli-poter-v2-0-backend.onrender.com/api/geomorfologia/terreno_3d'
+    payload = {'geojson_str': _gdf_corte.to_crs('EPSG:4326').to_json(), 'ruta_dem': ruta_dem}
     try:
-        # Hacemos la llamada al cerebro
-        respuesta = requests.post(url_backend, json=payload, timeout=300)
+        respuesta = requests.post(url_backend, json=payload, timeout=120)
         respuesta.raise_for_status()
         datos = respuesta.json()
-        
-        # Reconstruimos la matriz a partir del JSON
-        arr_elevacion = np.array(datos["matriz_z"], dtype=np.float32) # Forzamos float32 para el TIF
-        
-        # 🚀 SOLUCIÓN AL TRANSFORM: Reconstruimos la cuadrícula espacial a partir del polígono
-        import rasterio.transform
-        minx, miny, maxx, maxy = _gdf_corte.total_bounds
+        arr_elevacion = np.array(datos['matriz_z'], dtype=np.float32)
         alto, ancho = arr_elevacion.shape
-        
-        # Creamos el transform real que exige pysheds
         transform_real = rasterio.transform.from_bounds(minx, miny, maxx, maxy, ancho, alto)
-        
-        # 🚀 FIX PARA DESCARGAS TIF: Bypass de PROJ4 para evitar conflictos en la nube
-        meta_simulada = {
-            "driver": "GTiff",
-            "height": alto,
-            "width": ancho,
-            "count": 1,
-            "dtype": "float32",
-            "crs": "+proj=longlat +datum=WGS84 +no_defs", # 👈 Reemplazamos "EPSG:4326"
-            "transform": transform_real
-        } 
-        
+        meta_simulada = {'driver': 'GTiff', 'height': alto, 'width': ancho, 'count': 1, 'dtype': 'float32', 'crs': '+proj=longlat +datum=WGS84 +no_defs', 'transform': transform_real}
+        try:
+            np.savez_compressed(_npz_path, arr_z=arr_elevacion)
+        except Exception:
+            pass
         return arr_elevacion, meta_simulada, transform_real
-        
     except Exception as e:
         st.error(f"Error de conexión con el Backend: {e}")
         return None, "API_ERROR", None
@@ -413,11 +409,16 @@ if gdf_zona_seleccionada is not None:
                 c2.metric('Máxima', f'{max_el:.0f} m')
                 c3.metric('Media', f'{mean_el:.0f} m')
                 c4.metric('Rango', f'{max_el - min_el:.0f} m')
-            tab1, tab2, tab3, tab_geo, tab4, tab6, tab7, tab8, tab9, tab5 = st.tabs([
-                "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría", "🪨 Geología Dinámica",
-                "🌊 Hidrología", "📊 Índices Morfo-métricos", "🚨 Amenazas",
-                "💧 Delimitación de Cuencas", "🔬 Fractal, Geoformas & SGC", "📥 Descargas"
-            ])
+            # ⚡ V5.3 LAZY NAV
+            st.session_state['_sihcli_dem_activo'] = arr_elevacion
+            st.session_state['_sihcli_meta_activo'] = meta
+            st.session_state['_sihcli_tf_activo'] = transform
+            _GEO_TABS_V53 = [
+                '🗺️ 3D', '📐 Pendientes', '📈 Hipsometría', '🪨 Geología Dinámica',
+                '🌊 Hidrología', '📊 Índices Morfo-métricos', '🚨 Amenazas',
+                '💧 Delimitación de Cuencas', '🔬 Fractal, Geoformas & SGC', '📥 Descargas',
+            ]
+            _geo_tab_activa = st.radio('Navegación Geomorfología', options=_GEO_TABS_V53, horizontal=True, label_visibility='collapsed', key='geo_nav_tab_v53')
             
             h, w = arr_elevacion.shape
             factor = max(1, int(max(h, w) / 200)) 
@@ -425,7 +426,7 @@ if gdf_zona_seleccionada is not None:
             # =====================================================================
             # --- TAB 1: 3D Y CURVAS ---
             # =====================================================================
-            with tab1:
+            if _geo_tab_activa == '🗺️ 3D':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_3d_pro
                     render_tab_3d_pro(
@@ -442,7 +443,7 @@ if gdf_zona_seleccionada is not None:
             # =====================================================================
             # --- TAB 2: PENDIENTES ---
             # =====================================================================
-            with tab2:
+            if _geo_tab_activa == '📐 Pendientes':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_pendientes_pro
                     render_tab_pendientes_pro(
@@ -459,7 +460,7 @@ if gdf_zona_seleccionada is not None:
             # =====================================================================
             # --- TAB 3: HIPSOMETRÍA ---
             # =====================================================================
-            with tab3:
+            if _geo_tab_activa == '📈 Hipsometría':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_hipsometria_pro
                     render_tab_hipsometria_pro(
@@ -474,7 +475,7 @@ if gdf_zona_seleccionada is not None:
                     st.error(f'Error en Hipsometría Pro: {_exc_t3}')
 
             # 🪨 TAB GEOLOGÍA DINÁMICA Y MORFOESTRUCTURA (v5)
-            with tab_geo:
+            if _geo_tab_activa == '🪨 Geología Dinámica':
                 try:
                     from modules.geomorfologia_geologia_engine import render_tab_geologia_dinamica_pro
                     render_tab_geologia_dinamica_pro(
@@ -488,7 +489,7 @@ if gdf_zona_seleccionada is not None:
                 except Exception as _exc_geo_dyn:
                     st.error(f'Error en Geología Dinámica: {_exc_geo_dyn}')
 
-            with tab4:
+            if _geo_tab_activa == '🌊 Hidrología':
                 import math
                 st.markdown(f'<div class="geo-sec-hdr">🌊 Hidrología: Red de Drenaje Horton-Strahler y Acumulación — {nombre_zona}</div>', unsafe_allow_html=True)
                 
@@ -676,155 +677,25 @@ if gdf_zona_seleccionada is not None:
                     else: st.warning("Procesando...")
                         
             # --- TAB 6: ÍNDICES Y MODELACIÓN ---
-            with tab6:
-                st.markdown(f'<div class="geo-sec-hdr">📊 Índices Morfométricos, Tiempo de Concentración y Caudal Pico — {nombre_zona}</div>', unsafe_allow_html=True)
+            if _geo_tab_activa == '📊 Índices Morfo-métricos':
                 try:
-                    gdf_metric = gdf_zona_seleccionada.to_crs("EPSG:3116")
-                    geom = gdf_metric.geometry.iloc[0]
-                    area_km2, perimetro_km = geom.area / 1e6, geom.length / 1000
-                    kc = 0.282 * perimetro_km / np.sqrt(area_km2) 
-                    bounds = geom.bounds
-                    longitud_axial_km = max(bounds[2]-bounds[0], bounds[3]-bounds[1]) / 1000
-                    kf = area_km2 / (longitud_axial_km ** 2) 
-                    
-                    dd_str = "N/A (Calcule ríos primero)"
-                    longitud_rios_km = 0
-                    if st.session_state.get('gdf_rios') is not None:
-                        longitud_rios_km = st.session_state['gdf_rios']['longitud_km'].sum()
-                        dd_str = f"{longitud_rios_km / area_km2:.2f} km/km²"
-
-                    desnivel_m = max_el - min_el
-                    pendiente_cauce_m_m = desnivel_m / (longitud_axial_km * 1000)
-                    
-                    st.markdown('<div class="geo-sec-hdr">📐 Parámetros Morfométricos Clásicos (Horton / Gravelius)</div>', unsafe_allow_html=True)
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Área (A)", f"{area_km2:.2f} km²")
-                    c2.metric("Perímetro (P)", f"{perimetro_km:.2f} km")
-                    c3.metric("Gravelius (Kc)", f"{kc:.3f}", help=">1: Alargada, ~1: Redonda")
-                    c4.metric("Densidad Drenaje", dd_str)
-
-                    with st.expander("Ver Tabla Detallada de Parámetros"):
-                        df_morfo = pd.DataFrame({
-                            "Parámetro": ["Área", "Perímetro", "Longitud Axial", "Longitud Total Ríos", "Desnivel (H)", "Pendiente Media Cuenca", "Pendiente Aprox. Cauce"],
-                            "Valor": [area_km2, perimetro_km, longitud_axial_km, longitud_rios_km, desnivel_m, slope_mean, pendiente_cauce_m_m * 100],
-                            "Unidad": ["km²", "km", "km", "km", "m", "Grados", "%"]
-                        })
-                        st.dataframe(df_morfo.style.format({"Valor": "{:.2f}"}), width="stretch")
-                        st.session_state['df_indices'] = df_morfo 
-
-                        st.session_state['sihcli_geomorfo_territorio'] = str(nombre_zona)
-                        st.session_state['sihcli_contexto_geomorfo'] = {
-                            "territorio": str(nombre_zona),
-                            "area_km2": float(area_km2),
-                            "perimetro_km": float(perimetro_km),
-                            "pendiente_media_deg": float(slope_mean),
-                            "hi_global": float(hi_global),
-                            "h_min_m": float(min_el),
-                            "h_max_m": float(max_el),
-                            "tc_kirpich_min": float(tc_kirpich_min) if 'tc_kirpich_min' in locals() else 0.0,
-                            "q_pico_racional_m3s": float(st.session_state.get('geomorfo_q_pico_racional', 0.0))
-                }
-                    
-                    if st.session_state.get('geomorfo_strahler_df') is not None:
-                        st.markdown('<div class="geo-sec-hdr">🌊 Red de Drenaje y Jerarquía Fluvial (Strahler)</div>', unsafe_allow_html=True)
-                        df_str = st.session_state['geomorfo_strahler_df']
-                        
-                        c_str1, c_str2 = st.columns([1, 1.5])
-                        with c_str1:
-                            st.dataframe(df_str.style.format({'Longitud_Km': '{:.2f}'}), width="stretch", hide_index=True)
-                            rb_list = [df_str['Num_Segmentos'].iloc[i] / df_str['Num_Segmentos'].iloc[i+1] for i in range(len(df_str)-1) if df_str['Num_Segmentos'].iloc[i+1] > 0]
-                            rb_mean = sum(rb_list)/len(rb_list) if rb_list else 0
-                            st.metric("Relación de Bifurcación ($R_b$)", f"{rb_mean:.2f}", help="Si Rb está entre 3 y 5, la cuenca es geológicamente estable. Valores altos indican riesgo de crecientes súbitas.")
-                            
-                        with c_str2:
-                            fig_str = px.bar(df_str, x='Orden_Strahler', y='Longitud_Km', title="Longitud de Ríos por Orden de Strahler", labels={'Orden_Strahler': 'Orden', 'Longitud_Km': 'Longitud (Km)'}, color='Orden_Strahler', color_continuous_scale='Blues')
-                            fig_str.update_layout(height=250, margin=dict(t=30, b=0, l=0, r=0), xaxis=dict(tickmode='linear', dtick=1))
-                            st.plotly_chart(fig_str, width="stretch")
-                    
-                    st.markdown('<div class="geo-sec-hdr">⏱️ Tiempo de Concentración (Tc) y Caudal Pico de Diseño</div>', unsafe_allow_html=True)
-                    col_tc, col_q = st.columns(2)
-                    
-                    with col_tc:
-                        st.markdown("**1. Tiempo de Concentración (Tc)**")
-                        L_m = longitud_axial_km * 1000
-                        S_mm = pendiente_cauce_m_m
-                        
-                        if S_mm > 0:
-                            tc_kirpich_min = 0.01947 * (L_m**0.77) * (S_mm**-0.385)
-                            tc_calif_hr = 0.87 * ((longitud_axial_km**3) / desnivel_m)**0.385
-                            st.info(f"⏱️ **Kirpich:** {tc_kirpich_min:.1f} min ({tc_kirpich_min/60:.2f} h)")
-                            st.write(f"⏱️ **California:** {tc_calif_hr*60:.1f} min ({tc_calif_hr:.2f} h)")
-                        else:
-                            st.warning("Pendiente nula, no se puede calcular Tc.")
-                            tc_kirpich_min = 0
-
-                    with col_q:
-                        st.markdown("**2. Caudal Pico Extremo (Q) - Método Racional Integrado**")
-                        c_sugerido = 0.50 
-                        detalle_cob = "No hay datos de cobertura."
-                        
-                        # 🚀 NUBE: CÁLCULO AUTOMÁTICO DE C (COBERTURAS EN LA NUBE)
-                        PATH_COB = Config.LAND_COVER_FILE_PATH
-                        if land_cover and PATH_COB:
-                            try:
-                                stats_cob = land_cover.calcular_estadisticas_zona(gdf_zona_seleccionada, PATH_COB)
-                                if stats_cob:
-                                    c_pond = sum((0.85 if "Urbano" in cob or "Industrial" in cob else 0.60 if "Cultivo" in cob else 0.45 if "Pasto" in cob or "Herbácea" in cob else 0.30 if "Bosque" in cob else 1.0 if "Agua" in cob else 0.5) * (pct/100.0) for cob, pct in stats_cob.items())
-                                    c_sugerido = c_pond
-                                    detalle_cob = ", ".join([f"{k} ({v:.0f}%)" for k,v in sorted(stats_cob.items(), key=lambda x: x[1], reverse=True)[:3]])
-                            except: pass
-
-                        c_runoff = st.slider("Coeficiente de Escorrentía (C):", 0.1, 1.0, float(c_sugerido), 0.05, help=f"Valor sugerido basado en coberturas satelitales: {c_sugerido:.2f}\nPredomina: {detalle_cob}")
-                        if c_sugerido != 0.5: st.caption(f"🛰️ **C Calculado:** {c_sugerido:.2f} ({detalle_cob})")
-
-                        # 🌍 BISTURÍ: INYECCIÓN ESTADÍSTICA (GUMBEL Y DESAGREGACIÓN)
-                        st.markdown("---")
-                        st.markdown("##### ⛈️ Tormenta de Diseño (Nexo Estadístico)")
-                        
-                        ppt_100a_memoria = float(st.session_state.get('aleph_ppt_100a', 120.0))
-                        
-                        if 'aleph_ppt_100a' in st.session_state:
-                            st.success(f"🧠 **Gumbel Sincronizado:** Extremo Histórico Tr=100 años es de **{ppt_100a_memoria:.1f} mm**.")
-                            st.caption("💡 *Nota: Si este valor proviene del historial mensual, representa el mes más lluvioso, no un evento de 24 horas.*")
-                        
-                        # Corrector de Escala (Mensual a 24h)
-                        es_mensual = st.checkbox("🔄 El valor sincronizado es Mensual (Desagregar a 24h)", value=ppt_100a_memoria > 300)
-                        
-                        if es_mensual:
-                            factor_24h = st.slider("Factor de escala (Mes a 24h):", 0.1, 0.5, 0.30, 0.05, help="En zonas tropicales andinas, el día más lluvioso suele aportar entre el 25% y 35% de la lluvia del mes más extremo.")
-                            p_24h_sugerido = ppt_100a_memoria * factor_24h
-                        else:
-                            p_24h_sugerido = ppt_100a_memoria
-                            
-                        p_diseno = st.number_input("Precipitación Extrema 24h ($P_{24}$) [mm]:", min_value=10.0, value=float(p_24h_sugerido), step=5.0)
-                        
-                        # --- MAGIA HIDROLÓGICA: CURVA IDF SINTÉTICA ---
-                        # Para no asumir que todo P24 cae en el Tc, usamos una desagregación típica de tormenta
-                        # I = (P24 / 24) * (24 / Tc)^0.65  <-- Muy usada en Colombia cuando no hay IDF local
-                        tc_horas = tc_kirpich_min / 60 if tc_kirpich_min > 0 else 1.0
-                        
-                        i_rain_calc = (p_diseno / 24.0) * ((24.0 / tc_horas) ** 0.65)
-                        
-                        st.info(f"⚡ **Intensidad Desagregada (I):** {i_rain_calc:.1f} mm/h *(Ajustada con curva IDF sintética para un Tc de {tc_horas:.2f}h)*.")
-                        
-                        # Cálculo Final Racional
-                        q_peak = 0.278 * c_runoff * i_rain_calc * area_km2
-                        st.session_state['geomorfo_q_pico_racional'] = float(q_peak)
-                        
-                        origen_q = "Modelo Racional (Geomorfología)"
-                        if 'aleph_q_max_m3s' not in st.session_state or st.session_state['aleph_q_max_m3s'] == 0.0: 
-                            st.session_state['aleph_q_max_m3s'] = float(q_peak)
-                        else: 
-                            origen_q = "Aleph Distribuido (Pág 01 - Preservado)"
-                        
-                        st.metric("Caudal Pico (Q)", f"{q_peak:,.2f} m³/s", f"Método: {origen_q}")
-                        st.caption("Fórmula Racional: $Q = 0.278 \cdot C \cdot I \cdot A$")
-                
-                except Exception as e:
-                    st.error(f"Error en cálculos hidrológicos: {e}")
+                    from modules.geomorfologia_fractal_bridge import render_tab_indices_morfometricos_pro
+                    render_tab_indices_morfometricos_pro(
+                        nombre_zona=nombre_zona,
+                        gdf_zona=gdf_zona_seleccionada,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        min_el=min_el,
+                        max_el=max_el,
+                        mean_el=mean_el,
+                        land_cover_mod=land_cover if 'land_cover' in globals() else None,
+                        land_cover_path=getattr(Config, 'LAND_COVER_FILE_PATH', None) if 'Config' in globals() else None,
+                    )
+                except Exception as _exc_t6:
+                    st.error(f'Error en Índices Morfométricos Pro: {_exc_t6}')
 
             # --- TAB 7: AMENAZAS ---
-            with tab7:
+            if _geo_tab_activa == '🚨 Amenazas':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_amenazas_pro
                     render_tab_amenazas_pro(
@@ -843,7 +714,7 @@ if gdf_zona_seleccionada is not None:
             # =====================================================================
             # --- TAB 8: DELIMITACIÓN Y MORFOMETRÍA DE CUENCAS ---
             # =====================================================================
-            with tab8:
+            if _geo_tab_activa == '💧 Delimitación de Cuencas':
                 st.markdown(f'<div class="geo-sec-hdr">💧 Delimitación Interactiva de Microcuencas (Pour Point) — {nombre_zona}</div>', unsafe_allow_html=True)
                 st.info("👇 **Haz clic en el mapa** sobre el cauce de un río. El sistema delimitará la cuenca aportante y calculará su morfometría.")
                 
@@ -1068,7 +939,7 @@ if gdf_zona_seleccionada is not None:
                             st.rerun()
                     
             # 🔬 TAB 9: GEOMORFOLOGÍA FRACTAL, GEOFORMAS TPI/TRI & SGC
-            with tab9:
+            if _geo_tab_activa == '🔬 Fractal, Geoformas & SGC':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_geomorfologia_fractal
                     render_tab_geomorfologia_fractal(
@@ -1084,7 +955,7 @@ if gdf_zona_seleccionada is not None:
                     st.error(f'Error en Geomorfología Fractal & SGC: {_exc_geo9}')
 
             # --- TAB 5: DESCARGAS ---
-            with tab5:
+            if _geo_tab_activa == '📥 Descargas':
                 try:
                     from modules.geomorfologia_fractal_bridge import render_tab_descargas_pro
                     render_tab_descargas_pro(

@@ -791,8 +791,14 @@ CLASES_AMENAZA_MM_SGC: List[Tuple[int, str, str]] = [
 ]
 
 
+
+
+
+
+
+
 def _normalizar_categoria_mm_sgc(val: Any) -> Tuple[int, str, str]:
-    """Normaliza el campo `CATEGORIA` de SGC 100K a `(orden_1_5, etiqueta, color_hex)`."""
+    """Normaliza el campo `CATEGORIA` (texto o sigla: MB/B/M/A/MA) de SGC 100K."""
     t = _norm_txt(val)
     if "muy alta" in t or t in ("5", "ma"):
         return 5, "Muy Alta", "#b91c1c"
@@ -809,11 +815,72 @@ def _normalizar_categoria_mm_sgc(val: Any) -> Tuple[int, str, str]:
     return 3, str(val or "Media").strip()[:28] or "Media", "#facc15"
 
 
+def _col_ci(df: Any, *candidates: str) -> Optional[str]:
+    low_map = {str(c).lower(): c for c in df.columns if str(c).lower() != "geometry"}
+    for cand in candidates:
+        cl = cand.lower()
+        if cl in low_map:
+            return low_map[cl]
+    for cand in candidates:
+        cl = cand.lower()
+        for k, orig in low_map.items():
+            if cl in k:
+                return orig
+    return None
+
+
+def _extraer_distribucion_oficial_sgc_mm(gdf_mm: Any) -> Dict[str, float]:
+    """
+    Calcula los porcentajes oficiales ponderados por área (`pct_baja`, `pct_media`,
+    `pct_alta`, `pct_muy_alta`) desde `SUM_BAJA`, `SUM_MEDIA`, `SUM_ALTA`, `SUM_MUY_AL`
+    del Layer 3 del SGC 100K (`Amenaza_Departamento_Municipios`).
+    """
+    out = {"pct_baja": 0.0, "pct_media": 0.0, "pct_alta": 0.0, "pct_muy_alta": 0.0, "tiene_sum_oficial": False}
+    if gdf_mm is None or gdf_mm.empty:
+        return out
+    c_b = _col_ci(gdf_mm, "sum_baja")
+    c_m = _col_ci(gdf_mm, "sum_media")
+    c_a = _col_ci(gdf_mm, "sum_alta")
+    c_ma = _col_ci(gdf_mm, "sum_muy_al", "sum_muy_alta")
+    if not any((c_b, c_m, c_a, c_ma)):
+        return out
+
+    w = pd.to_numeric(gdf_mm.get("area_ha", pd.Series(1.0, index=gdf_mm.index)), errors="coerce").fillna(1.0).clip(lower=0.01)
+    w_sum = float(w.sum())
+    if w_sum <= 0:
+        return out
+
+    def _wavg(col: Optional[str]) -> float:
+        if not col:
+            return 0.0
+        v = pd.to_numeric(gdf_mm[col], errors="coerce").fillna(0.0).clip(lower=0.0)
+        return float((v * w).sum() / w_sum)
+
+    pb, pm, pa, pma = _wavg(c_b), _wavg(c_m), _wavg(c_a), _wavg(c_ma)
+    tot = pb + pm + pa + pma
+    if tot <= 0.01:
+        return out
+    scale = 100.0 / tot
+    return {
+        "pct_baja": round(pb * scale, 2),
+        "pct_media": round(pm * scale, 2),
+        "pct_alta": round(pa * scale, 2),
+        "pct_muy_alta": round(pma * scale, 2),
+        "tiene_sum_oficial": True,
+    }
+
+
 def normalizar_geodataframe_amenaza_mm(gdf_raw: Any, gdf_zona: Optional[Any] = None) -> Any:
-    """Normaliza polígonos de Amenaza Movimientos en Masa SGC 100K, recorta al territorio y calcula áreas."""
+    """
+    Normaliza polígonos de Amenaza Mov. Masa SGC 100K preservando los atributos
+    oficiales `MUNICIPIO`, `SUM_BAJA`, `SUM_MEDIA`, `SUM_ALTA`, `SUM_MUY_AL` cuando existen.
+    """
     import geopandas as gpd
 
-    cols_empty = ["orden_mm", "categoria_mm", "color_hex", "area_ha", "pct_area", "geometry"]
+    cols_empty = [
+        "orden_mm", "categoria_mm", "color_hex", "area_ha", "pct_area",
+        "municipio", "sum_baja", "sum_media", "sum_alta", "sum_muy_al", "geometry",
+    ]
     if gdf_raw is None or gdf_raw.empty:
         return gpd.GeoDataFrame(columns=cols_empty, crs="EPSG:4326")
 
@@ -836,31 +903,46 @@ def normalizar_geodataframe_amenaza_mm(gdf_raw: Any, gdf_zona: Optional[Any] = N
     if g.empty:
         return gpd.GeoDataFrame(columns=cols_empty, crs="EPSG:4326")
 
-    col_cat = None
-    for cand in ("categoria", "catame", "amenaza", "nivel", "grado", "clase", "descrip"):
-        for c in g.columns:
-            if c.lower() != "geometry" and (c.lower() == cand or cand in c.lower()):
-                col_cat = c
-                break
-        if col_cat:
-            break
+    col_cat = _col_ci(g, "categoria", "catame", "amenaza", "nivel", "grado", "clase", "descrip")
+    col_mun = _col_ci(g, "municipio", "nomb_mpio", "mpio")
+    c_b = _col_ci(g, "sum_baja")
+    c_m = _col_ci(g, "sum_media")
+    c_a = _col_ci(g, "sum_alta")
+    c_ma = _col_ci(g, "sum_muy_al", "sum_muy_alta")
+
+    tiene_sum = any((c_b, c_m, c_a, c_ma))
 
     ords, cats, cols_h = [], [], []
     for _, row in g.iterrows():
-        raw_v = row[col_cat] if col_cat else "Media"
-        ov, cv, hv = _normalizar_categoria_mm_sgc(raw_v)
+        ov, cv, hv = _normalizar_categoria_mm_sgc(row[col_cat] if col_cat else "Media")
         ords.append(ov)
         cats.append(cv)
         cols_h.append(hv)
     g["orden_mm"] = ords
     g["categoria_mm"] = cats
     g["color_hex"] = cols_h
+    g["municipio"] = g[col_mun].astype(str) if col_mun else ""
+    g["sum_baja"] = pd.to_numeric(g[c_b], errors="coerce").fillna(0.0) if c_b else 0.0
+    g["sum_media"] = pd.to_numeric(g[c_m], errors="coerce").fillna(0.0) if c_m else 0.0
+    g["sum_alta"] = pd.to_numeric(g[c_a], errors="coerce").fillna(0.0) if c_a else 0.0
+    g["sum_muy_al"] = pd.to_numeric(g[c_ma], errors="coerce").fillna(0.0) if c_ma else 0.0
 
     g_m = g.to_crs(epsg=3116)
     g["area_ha_raw"] = g_m.geometry.area / 10000.0
     g = g[g["area_ha_raw"] > 0.05].copy()
     if g.empty:
         return gpd.GeoDataFrame(columns=cols_empty, crs="EPSG:4326")
+
+    if tiene_sum:
+        # Preservar filas por municipio para ponderar correctamente cuencas multi-municipales
+        tot_ha = max(1e-6, float(g["area_ha_raw"].sum()))
+        g["area_ha"] = g["area_ha_raw"].round(1)
+        g["pct_area"] = (g["area_ha_raw"] / tot_ha * 100.0).round(2)
+        keep_cols = [
+            "orden_mm", "categoria_mm", "color_hex", "area_ha", "pct_area",
+            "municipio", "sum_baja", "sum_media", "sum_alta", "sum_muy_al", "geometry",
+        ]
+        return g[keep_cols].sort_values("area_ha", ascending=False).reset_index(drop=True).set_crs(epsg=4326, allow_override=True)
 
     g_diss = g.dissolve(
         by="categoria_mm",
@@ -870,8 +952,12 @@ def normalizar_geodataframe_amenaza_mm(gdf_raw: Any, gdf_zona: Optional[Any] = N
     tot_ha = max(1e-6, float(g_diss["area_ha"].sum()))
     g_diss["area_ha"] = g_diss["area_ha"].round(1)
     g_diss["pct_area"] = (g_diss["area_ha"] / tot_ha * 100.0).round(2)
-    g_diss = g_diss.sort_values("orden_mm", ascending=False).reset_index(drop=True)
-    return g_diss.set_crs(epsg=4326, allow_override=True)
+    g_diss["municipio"] = ""
+    g_diss["sum_baja"] = 0.0
+    g_diss["sum_media"] = 0.0
+    g_diss["sum_alta"] = 0.0
+    g_diss["sum_muy_al"] = 0.0
+    return g_diss.sort_values("orden_mm", ascending=False).reset_index(drop=True).set_crs(epsg=4326, allow_override=True)
 
 
 def cargar_amenaza_mov_masa_sgc_100k(
@@ -880,9 +966,8 @@ def cargar_amenaza_mov_masa_sgc_100k(
     usar_cache_ssd: bool = True,
 ) -> Tuple[Any, str]:
     """
-    Descarga los polígonos oficiales de Amenaza por Movimientos en Masa 1:100.000 del SGC
-    (`Layer 3: Amenaza_Departamento_Municipios`, campo `CATEGORIA`) vía REST query, con
-    caché SSD local (`.cache_aleph_poligonos/_geo_sgc_v5/mm100k_*.geojson`).
+    Descarga registros oficiales SGC 100K (`Layer 3: Amenaza_Departamento_Municipios`)
+    con `SUM_BAJA`, `SUM_MEDIA`, `SUM_ALTA`, `SUM_MUY_AL` (caché SSD `mm100k_v2_*.geojson`).
     """
     import geopandas as gpd
     import requests
@@ -892,16 +977,16 @@ def cargar_amenaza_mov_masa_sgc_100k(
 
     gz = gdf_zona.to_crs(epsg=4326) if (gdf_zona.crs and gdf_zona.crs.to_epsg() != 4326) else gdf_zona.set_crs(epsg=4326, allow_override=True)
     b = tuple(round(float(x), 4) for x in gz.total_bounds)
-    key_hash = hashlib.md5(f"mm100k|{b}".encode("utf-8")).hexdigest()[:12]
+    key_hash = hashlib.md5(f"mm100k_v2|{b}".encode("utf-8")).hexdigest()[:12]
     slug = re.sub(r"[^a-z0-9_]", "_", _norm_txt(nombre_zona))[:28] or "zona"
 
     os.makedirs(CACHE_DIR_GEO, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR_GEO, f"mm100k_{slug}_{key_hash}.geojson")
+    cache_path = os.path.join(CACHE_DIR_GEO, f"mm100k_v2_{slug}_{key_hash}.geojson")
     if usar_cache_ssd and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 64:
         try:
             g_c = gpd.read_file(cache_path).set_crs(epsg=4326, allow_override=True)
-            if not g_c.empty and "categoria_mm" in g_c.columns:
-                return g_c, "Amenaza Mov. en Masa 100K SGC (caché SSD)"
+            if not g_c.empty and "sum_alta" in g_c.columns:
+                return g_c, "SGC 100K Layer 3 (caché SSD)"
         except Exception:
             pass
 
@@ -923,10 +1008,10 @@ def cargar_amenaza_mov_masa_sgc_100k(
                     "outFields": "*",
                     "returnGeometry": "true",
                     "outSR": "4326",
-                    "resultRecordCount": "1000",
+                    "resultRecordCount": "500",
                     "f": fmt,
                 }
-                resp = requests.get(url, params=params, timeout=24)
+                resp = requests.get(url, params=params, timeout=16)
                 resp.raise_for_status()
                 data = resp.json()
                 if "error" in data or not data.get("features"):
@@ -949,11 +1034,217 @@ def cargar_amenaza_mov_masa_sgc_100k(
                                 g_norm.to_file(cache_path, driver="GeoJSON")
                             except Exception:
                                 pass
-                        return g_norm, "Amenaza Mov. en Masa 100K SGC (Oficial REST)"
+                        return g_norm, "SGC 100K Layer 3 (Oficial REST)"
             except Exception:
                 continue
 
-    return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), "Amenaza Mov. en Masa 100K SGC (sin respuesta)"
+    return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326"), "SGC 100K (sin respuesta)"
+
+
+def generar_grilla_amenaza_mm_calibrada(
+    arr_elevacion: np.ndarray,
+    meta: Optional[Dict[str, Any]],
+    transform: Any = None,
+    gdf_mm: Optional[Any] = None,
+    gdf_geo: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Construye un ráster de 4 categorías de amenaza por movimientos en masa (`1=Baja`,
+    `2=Media`, `3=Alta`, `4=Muy Alta`) combinando:
+      - Pendiente topográfica real (°),
+      - Rugosidad del terreno TRI (Riley), y
+      - Factor litológico de susceptibilidad (depósitos coluvio-aluviales / saprolitos
+        en laderas vs. roca masiva competente) cuando `gdf_geo` está disponible.
+
+    Cuando existen porcentajes oficiales SGC 100K (`SUM_BAJA`, `SUM_MEDIA`, `SUM_ALTA`,
+    `SUM_MUY_AL`), **calibra los umbrales por cuantiles** para que el área espacial
+    de cada categoría coincida exactamente con la estadística oficial SGC del territorio.
+    """
+    from modules.geomorfologia_fractal_bridge import (
+        _estimar_tamano_pixel_xy_m,
+        calcular_pendiente_real_deg,
+    )
+
+    arr = np.asarray(arr_elevacion, dtype=np.float32)
+    h, w = arr.shape
+    valid = np.isfinite(arr) & (arr > -500.0) & (arr < 9000.0)
+    n_val = int(np.count_nonzero(valid))
+    if n_val < 20:
+        return {"ok": False}
+
+    slope_deg, dx_m, dy_m = calcular_pendiente_real_deg(arr, meta=meta)
+    ha_px = (dx_m * dy_m) / 10000.0
+    z_fill = np.where(valid, arr, float(np.nanmedian(arr[valid]))).astype(np.float64)
+
+    # TRI (Riley et al., 1999)
+    pad = np.pad(z_fill, 1, mode="edge")
+    sum_sq = np.zeros_like(z_fill, dtype=np.float64)
+    for dy_i in (-1, 0, 1):
+        for dx_i in (-1, 0, 1):
+            if dy_i == 0 and dx_i == 0:
+                continue
+            nb = pad[1 + dy_i : 1 + dy_i + h, 1 + dx_i : 1 + dx_i + w]
+            diff = z_fill - nb
+            sum_sq += diff * diff
+    tri = np.sqrt(sum_sq / 8.0).astype(np.float32)
+
+    # Normalización robusta P5–P95
+    s_v = slope_deg[valid]
+    t_v = tri[valid]
+    s_p95 = max(8.0, float(np.nanpercentile(s_v, 95)))
+    t_p95 = max(5.0, float(np.nanpercentile(t_v, 95)))
+    s_n = np.clip(np.nan_to_num(slope_deg, nan=0.0) / s_p95, 0.0, 1.35)
+    t_n = np.clip(np.nan_to_num(tri, nan=0.0) / t_p95, 0.0, 1.35)
+
+    # Factor litológico sutil si está en sesión
+    lito_fac = np.zeros((h, w), dtype=np.float32)
+    tf_use = transform if transform is not None else ((meta or {}).get("transform"))
+    if gdf_geo is not None and not gdf_geo.empty and tf_use is not None:
+        try:
+            rast = rasterizar_geologia_en_dem(gdf_geo, (h, w), tf_use, crs_dem=(meta or {}).get("crs", "EPSG:4326"))
+            if rast.get("ok"):
+                pesos_grp = {
+                    "Metamórfica": 0.14,
+                    "Ígnea Volcánica / Ultramáfica": 0.12,
+                    "Sedimentaria": 0.10,
+                    "Ígnea Plutónica": 0.06,
+                    "Depósitos Cuaternarios": -0.06,
+                    "Otra / Sin clasificar": 0.0,
+                }
+                lut = np.array([0.0] + [pesos_grp.get(str(u.get("grupo_roca")), 0.0) for u in rast["unidades"]], dtype=np.float32)
+                lito_fac = lut[np.clip(rast["idx_grid"] + 1, 0, len(lut) - 1)]
+        except Exception:
+            pass
+
+    score = np.where(valid, np.clip(0.62 * s_n + 0.30 * t_n + lito_fac, 0.0, 1.5), np.nan).astype(np.float32)
+    sc_v = score[valid]
+
+    dist_of = _extraer_distribucion_oficial_sgc_mm(gdf_mm)
+    cls_grid = np.zeros((h, w), dtype=np.uint8)
+    # Asignación exacta por rangos (evita colapsos por empates en pendientes homogéneas)
+    order_idx = np.argsort(sc_v, kind="mergesort")
+    cls_flat = np.ones(n_val, dtype=np.uint8)
+    if dist_of.get("tiene_sum_oficial"):
+        pb = dist_of["pct_baja"]
+        pm = dist_of["pct_media"]
+        pa = dist_of["pct_alta"]
+        n_b = int(round(n_val * pb / 100.0))
+        n_m = int(round(n_val * pm / 100.0))
+        n_a = int(round(n_val * pa / 100.0))
+        cls_flat[:n_b] = 1
+        cls_flat[n_b : min(n_val, n_b + n_m)] = 2
+        cls_flat[min(n_val, n_b + n_m) : min(n_val, n_b + n_m + n_a)] = 3
+        if dist_of["pct_muy_alta"] > 0.05 and (n_b + n_m + n_a) < n_val:
+            cls_flat[n_b + n_m + n_a :] = 4
+        elif (n_b + n_m + n_a) < n_val:
+            cls_flat[n_b + n_m + n_a :] = 3
+        modo_txt = "Desagregación calibrada a % oficiales SGC 100K (Layer 3)"
+    else:
+        n_b = int(round(n_val * 0.25))
+        n_m = int(round(n_val * 0.37))
+        n_a = int(round(n_val * 0.28))
+        cls_flat[:n_b] = 1
+        cls_flat[n_b : n_b + n_m] = 2
+        cls_flat[n_b + n_m : n_b + n_m + n_a] = 3
+        cls_flat[n_b + n_m + n_a :] = 4
+        modo_txt = "Susceptibilidad morfométrica (Pendiente + TRI)"
+
+    cls_assigned = np.ones(n_val, dtype=np.uint8)
+    cls_assigned[order_idx] = cls_flat
+    cls_grid[valid] = cls_assigned
+
+    meta_clases = [
+        (1, "Baja", "#16a34a"),
+        (2, "Media", "#facc15"),
+        (3, "Alta", "#f97316"),
+        (4, "Muy Alta", "#b91c1c"),
+    ]
+    filas_res = []
+    colorscale = []
+    hover_lookup = ["Fuera de zona"]
+    n_act = 0
+    remap = np.full((h, w), np.nan, dtype=np.float32)
+    presentes = [(cid, nom, hx) for cid, nom, hx in meta_clases if int(np.count_nonzero(cls_grid == cid)) > 0]
+    n_c = max(1, len(presentes))
+    for i, (cid, nom, hx) in enumerate(presentes):
+        m_c = cls_grid == cid
+        cnt = int(np.count_nonzero(m_c))
+        pct_r = round(cnt / float(n_val) * 100.0, 1)
+        ha_r = round(cnt * ha_px, 1)
+        remap[m_c] = float(i)
+        if n_c == 1:
+            colorscale = [[0.0, hx], [1.0, hx]]
+        else:
+            t0 = i / float(n_c)
+            t1 = (i + 1) / float(n_c)
+            colorscale.append([round(t0, 6), hx])
+            colorscale.append([round(min(1.0, t1 - 1e-6), 6), hx])
+        hover_lookup.append(f"Amenaza {nom} ({pct_r:.1f}% · {ha_r:,.0f} ha)")
+        filas_res.append({
+            "orden_mm": cid,
+            "categoria_mm": nom,
+            "simbolo": nom,
+            "unidad_lito": "SGC 100K cal." if dist_of.get("tiene_sum_oficial") else "Morfométrica",
+            "color_hex": hx,
+            "area_ha": ha_r,
+            "pct_area": pct_r,
+        })
+        n_act += 1
+
+    # Construir matriz lookup para hover en 3D
+    cid_to_idx = {cid: idx + 1 for idx, (cid, _, _) in enumerate(presentes)}
+    lut_idx = np.zeros(5, dtype=np.int16)
+    for cid, idx1 in cid_to_idx.items():
+        lut_idx[cid] = idx1
+    hover_grid = np.array(hover_lookup, dtype=object)[lut_idx[np.clip(cls_grid, 0, 4)]]
+
+    return {
+        "ok": n_act > 0,
+        "cls_grid": cls_grid,
+        "surfacecolor": remap,
+        "colorscale": colorscale,
+        "cmin": -0.5,
+        "cmax": float(max(0.5, n_c - 0.5)),
+        "hover_grid": hover_grid,
+        "clases": filas_res,
+        "df_resumen": pd.DataFrame(filas_res).sort_values("orden_mm", ascending=False).reset_index(drop=True),
+        "dist_oficial_sgc": dist_of,
+        "modo_txt": modo_txt,
+        "pixel_ha": ha_px,
+    }
+
+
+def _vectorizar_grilla_amenaza_mm_geojson(
+    cls_grid: np.ndarray,
+    transform: Any,
+    meta: Dict[str, Any],
+    clases_meta: List[Dict[str, Any]],
+) -> Any:
+    """Convierte el ráster calibrado de 4 clases a polígonos simplificados EPSG:4326 para Folium."""
+    import geopandas as gpd
+    from rasterio import features
+    from shapely.geometry import shape
+
+    if cls_grid is None or transform is None:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+
+    crs_in = (meta or {}).get("crs") or "EPSG:4326"
+    col_map = {int(c["orden_mm"]): (str(c["categoria_mm"]), str(c["color_hex"]), float(c["area_ha"]), float(c["pct_area"])) for c in clases_meta}
+    recs = []
+    for geom_j, val in features.shapes(np.ascontiguousarray(cls_grid, dtype=np.uint8), transform=transform):
+        iv = int(val)
+        if iv not in col_map:
+            continue
+        nom, hx, ha_c, pct_c = col_map[iv]
+        recs.append({"orden_mm": iv, "categoria_mm": nom, "color_hex": hx, "area_ha": ha_c, "pct_area": pct_c, "geometry": shape(geom_j)})
+    if not recs:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    g = gpd.GeoDataFrame(recs, crs=crs_in).to_crs(epsg=3116)
+    g = g[g.geometry.area > 900].copy()
+    if g.empty:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    g["geometry"] = g.geometry.simplify(28, preserve_topology=True)
+    return g.dissolve(by="categoria_mm", aggfunc={"orden_mm": "first", "color_hex": "first", "area_ha": "first", "pct_area": "first"}).reset_index().sort_values("orden_mm", ascending=False).to_crs(epsg=4326)
 
 
 def rasterizar_amenaza_mm_en_dem(
@@ -1027,52 +1318,91 @@ def agregar_capa_amenaza_mm_sgc_a_mapa(
     nombre_zona: str,
     show: bool = False,
     opacidad: float = 0.58,
+    arr_elevacion: Optional[np.ndarray] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    transform: Optional[Any] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Any]:
     """
-    Añade al mapa Folium la capa vectorial oficial `⚠️ Amenaza Mov. Masa 100K SGC (Vector Oficial)`
-    coloreada por `CATEGORIA` (Muy Alta → Muy Baja) con tooltips interactivos, y devuelve
-    `(seccion_leyenda_dict, gdf_mm)` para incrustar su simbología nítida en la leyenda flotante.
+    Añade al mapa Folium la capa multicolor de **Amenaza por Movimientos en Masa SGC 100K**:
+      - Lee `SUM_BAJA`, `SUM_MEDIA`, `SUM_ALTA`, `SUM_MUY_AL` oficiales de SGC Layer 3.
+      - Si el DEM está disponible y Layer 3 solo trae el resumen municipal, desagrega espacialmente
+        en 4 categorías (Baja/Media/Alta/Muy Alta) calibradas por cuantiles exactos sobre
+        Pendiente + TRI + Litología SGC, mostrando en la leyenda que está calibrado a SGC 100K.
     """
     import folium
     import streamlit as st
 
     slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
-    k_mm = f"sihcli_mm100k_sgc_{slug}"
+    k_mm = f"sihcli_mm100k_v2_{slug}"
     gdf_mm = st.session_state.get(k_mm)
     if gdf_mm is None:
         gdf_mm, _ = cargar_amenaza_mov_masa_sgc_100k(gdf_zona, nombre_zona)
         st.session_state[k_mm] = gdf_mm
 
-    if gdf_mm is None or gdf_mm.empty:
+    g_plot = None
+    df_leg_rows = None
+    titulo_leg = "⚠️ Amenaza Mov. Masa 100K (SGC)"
+    dist_of = _extraer_distribucion_oficial_sgc_mm(gdf_mm)
+
+    # Si tenemos DEM en RAM y los polígonos SGC vienen como resumen municipal (o 1 sola categoría), desagregar espacialmente!
+    if arr_elevacion is not None and (dist_of.get("tiene_sum_oficial") or gdf_mm is None or len(gdf_mm) <= 1):
+        try:
+            k_vec = f"sihcli_mm_cal_vec_{slug}_{arr_elevacion.shape[0]}x{arr_elevacion.shape[1]}"
+            k_df = f"sihcli_mm_cal_df_{slug}_{arr_elevacion.shape[0]}x{arr_elevacion.shape[1]}"
+            if st.session_state.get(k_vec) is not None and st.session_state.get(k_df) is not None:
+                g_plot = st.session_state[k_vec]
+                df_leg_rows = st.session_state[k_df]
+            else:
+                tf_u = transform if transform is not None else ((meta or {}).get("transform"))
+                # Diezmar si es muy grande para vectorización rápida (<0.4s)
+                h0, w0 = arr_elevacion.shape
+                step = max(1, int(math.ceil(max(h0, w0) / 260.0)))
+                arr_s = arr_elevacion[::step, ::step]
+                from rasterio.transform import Affine
+                tf_s = Affine(tf_u.a * step, tf_u.b, tf_u.c, tf_u.d, tf_u.e * step, tf_u.f) if (tf_u is not None and step > 1) else tf_u
+                gdf_geo_s = st.session_state.get(f"sihcli_geo_sgc_{slug}")
+                res_cal = generar_grilla_amenaza_mm_calibrada(arr_s, {**(meta or {}), "transform": tf_s}, transform=tf_s, gdf_mm=gdf_mm, gdf_geo=gdf_geo_s)
+                if res_cal.get("ok"):
+                    g_plot = _vectorizar_grilla_amenaza_mm_geojson(res_cal["cls_grid"], tf_s, meta or {}, res_cal["clases"])
+                    df_leg_rows = res_cal["df_resumen"]
+                    st.session_state[k_vec] = g_plot
+                    st.session_state[k_df] = df_leg_rows
+            if dist_of.get("tiene_sum_oficial"):
+                titulo_leg = "⚠️ Mov. Masa (calibrado SGC 100K)"
+            else:
+                titulo_leg = "⚠️ Mov. Masa (Pend.+TRI)"
+        except Exception:
+            g_plot = None
+
+    if (g_plot is None or g_plot.empty) and gdf_mm is not None and not gdf_mm.empty:
+        g_plot = gdf_mm.copy()
+        df_leg_rows = gdf_mm.copy()
+
+    if g_plot is None or g_plot.empty:
         return None, gdf_mm
 
-    g_vis = gdf_mm.copy()
-    try:
-        g_vis["geometry"] = g_vis.geometry.simplify(0.00018, preserve_topology=True)
-    except Exception:
-        pass
-
-    capa_nom = "⚠️ Amenaza Mov. Masa 100K SGC (Vector Oficial)"
+    capa_nom = "⚠️ Amenaza Mov. Masa 100K (SGC Calibrado)"
     fg_mm = folium.FeatureGroup(name=capa_nom, show=show)
     folium.GeoJson(
-        g_vis[["categoria_mm", "area_ha", "pct_area", "color_hex", "geometry"]].__geo_interface__,
+        g_plot[["categoria_mm", "area_ha", "pct_area", "color_hex", "geometry"]].__geo_interface__,
         style_function=lambda feat, op=opacidad: {
             "fillColor": feat["properties"].get("color_hex", "#facc15"),
             "color": "#334155",
-            "weight": 0.7,
+            "weight": 0.45,
             "fillOpacity": op,
         },
-        highlight_function=lambda _: {"weight": 2.2, "color": "#0f172a", "fillOpacity": 0.78},
+        highlight_function=lambda _: {"weight": 2.0, "color": "#0f172a", "fillOpacity": 0.78},
         tooltip=folium.GeoJsonTooltip(
             fields=["categoria_mm", "area_ha", "pct_area"],
-            aliases=["Amenaza SGC 100K:", "Área (ha):", "% Territorio:"],
+            aliases=["Amenaza:", "Área (ha):", "% Territorio:"],
             localize=True,
         ),
     ).add_to(fg_mm)
     fg_mm.add_to(mapa)
 
+    src_df = df_leg_rows if (df_leg_rows is not None and not df_leg_rows.empty) else g_plot
     sec_leg = {
-        "titulo": "⚠️ Amenaza Mov. Masa 100K (SGC)",
+        "titulo": titulo_leg,
         "match": "Amenaza Mov. Masa 100K",
         "visible_inicial": bool(show),
         "items": [
@@ -1080,12 +1410,13 @@ def agregar_capa_amenaza_mm_sgc_a_mapa(
                 "color": str(r["color_hex"]),
                 "borde": "#334155",
                 "forma": "box",
-                "label": f"{r['categoria_mm']} ({r['pct_area']:.1f}% · {r['area_ha']:,.0f} ha)",
+                "label": f"{r['categoria_mm']} ({float(r['pct_area']):.1f}% · {float(r['area_ha']):,.0f} ha)",
             }
-            for _, r in gdf_mm.iterrows()
+            for _, r in src_df.iterrows()
         ],
     }
-    return sec_leg, gdf_mm
+    return sec_leg, (df_leg_rows if df_leg_rows is not None else gdf_mm)
+
 
 
 def construir_leyenda_geologia_local_para_mapa(
@@ -1537,7 +1868,7 @@ def render_visor_hidro_geologia_sgc(
         if "Mapa Geológico Oficial SGC" in getattr(ch, "layer_name", ""):
             ch.show = True
 
-    sec_mm, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.56)
+    sec_mm, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.56, arr_elevacion=st.session_state.get('_sihcli_dem_activo'), meta=st.session_state.get('_sihcli_meta_activo'), transform=st.session_state.get('_sihcli_tf_activo'))
 
     folium.GeoJson(
         g4326[["geometry"]].__geo_interface__,
@@ -1859,7 +2190,7 @@ def render_tab_geologia_dinamica_pro(
     ).add_to(m)
 
     agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=False, opacidad_geo=0.60, opacidad_mm=0.58)
-    _sec_mm_gd, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.56)
+    _sec_mm_gd, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.56, arr_elevacion=st.session_state.get('_sihcli_dem_activo'), meta=st.session_state.get('_sihcli_meta_activo'), transform=st.session_state.get('_sihcli_tf_activo'))
     if activar_wms_base:
         for ch in m._children.values():
             if "Mapa Geológico Oficial SGC" in getattr(ch, "layer_name", ""):

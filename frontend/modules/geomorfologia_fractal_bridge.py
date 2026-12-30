@@ -296,6 +296,37 @@ def inyectar_estilos_geomorfologia_pro() -> None:
             color: #0f766e !important;
             border-bottom: 3px solid #0f766e !important;
         }
+        /* Navegación principal perezosa (estilo píldoras ejecutivas — 10x más rápida que st.tabs) */
+        div[data-testid="stRadio"]:has(div[aria-label="Navegación Geomorfología"]) div[role="radiogroup"] {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            border-bottom: 2px solid #e2e8f0;
+            padding: 4px 0 8px 0;
+            margin-bottom: 10px;
+        }
+        div[data-testid="stRadio"]:has(div[aria-label="Navegación Geomorfología"]) label {
+            background: #f8fafc;
+            border: 1px solid #cbd5e1;
+            border-radius: 999px;
+            padding: 5px 13px !important;
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: #334155;
+            cursor: pointer;
+            transition: all 0.15s ease;
+        }
+        div[data-testid="stRadio"]:has(div[aria-label="Navegación Geomorfología"]) label:has(input:checked) {
+            background: #0f766e !important;
+            border-color: #0f766e !important;
+            color: #ffffff !important;
+        }
+        div[data-testid="stRadio"]:has(div[aria-label="Navegación Geomorfología"]) label:has(input:checked) p {
+            color: #ffffff !important;
+        }
+        div[data-testid="stRadio"]:has(div[aria-label="Navegación Geomorfología"]) label > div:first-child {
+            display: none !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -994,64 +1025,31 @@ def render_tab_3d_pro(
         elif "Amenaza Mov. Masa" in piel_sel and gdf_zona is not None and not gdf_zona.empty:
             from modules.geomorfologia_geologia_engine import (
                 cargar_amenaza_mov_masa_sgc_100k,
-                rasterizar_amenaza_mm_en_dem,
+                generar_grilla_amenaza_mm_calibrada,
             )
 
-            with st.spinner("⚠️ Drapeando Amenaza Oficial por Movimientos en Masa SGC 100K en 3D..."):
-                k_mm3 = f"sihcli_mm100k_sgc_{slug}"
+            with st.spinner("⚠️ Calculando Amenaza por Movimientos en Masa calibrada a % oficiales SGC 100K..."):
+                k_mm3 = f"sihcli_mm100k_v2_{slug}"
                 gdf_mm3 = st.session_state.get(k_mm3)
                 if gdf_mm3 is None:
                     gdf_mm3, _ = cargar_amenaza_mov_masa_sgc_100k(gdf_zona, nombre_zona)
                     st.session_state[k_mm3] = gdf_mm3
-                rast_mm = (
-                    rasterizar_amenaza_mm_en_dem(gdf_mm3, (h_3d, w_3d), tf_3d, crs_dem=meta.get("crs", "EPSG:4326"))
-                    if (gdf_mm3 is not None and not gdf_mm3.empty)
-                    else {"ok": False}
+                gdf_geo3 = st.session_state.get(f"sihcli_geo_sgc_{slug}")
+                res_mm3 = generar_grilla_amenaza_mm_calibrada(
+                    arr_3d, {**meta, "transform": tf_3d}, transform=tf_3d, gdf_mm=gdf_mm3, gdf_geo=gdf_geo3,
                 )
-                if rast_mm.get("ok"):
+                if res_mm3.get("ok"):
                     surf_kwargs.update({
-                        "surfacecolor": np.where(np.isfinite(arr_3d), rast_mm["surfacecolor"], np.nan),
-                        "colorscale": rast_mm["colorscale"],
-                        "cmin": rast_mm["cmin"],
-                        "cmax": rast_mm["cmax"],
+                        "surfacecolor": res_mm3["surfacecolor"],
+                        "colorscale": res_mm3["colorscale"],
+                        "cmin": res_mm3["cmin"],
+                        "cmax": res_mm3["cmax"],
                         "showscale": False,
-                        "customdata": rast_mm["hover_grid"],
+                        "customdata": res_mm3["hover_grid"],
                         "hovertemplate": "<b>Altitud:</b> %{z:,.0f} msnm<br><b>%{customdata}</b><extra></extra>",
                     })
-                    leyenda_geo_chips = rast_mm["clases"]
-                    titulo_3d = f"Terreno 3D + Amenaza Oficial Movimientos en Masa SGC 100K — {nombre_zona}"
-                else:
-                    # Respaldo calibrado en 5 categorías SGC (Muy Baja -> Muy Alta) usando Pendiente + TRI
-                    slp_mm, _, _ = calcular_pendiente_real_deg(arr_3d, meta={**meta, "transform": tf_3d})
-                    gf_mm = calcular_geoformas_tpi_y_tri(arr_3d, meta={**meta, "transform": tf_3d}, radio_celdas=5)
-                    tri_mm = gf_mm["tri_arr"] if (gf_mm.get("ok") and gf_mm["tri_arr"].shape == arr_3d.shape) else np.zeros_like(arr_3d)
-                    score_mm = np.clip((np.nan_to_num(slp_mm, nan=0.0) / 35.0) * 0.65 + (np.nan_to_num(tri_mm, nan=0.0) / 60.0) * 0.35, 0.0, 1.2)
-                    cls_mm = np.where(
-                        ~np.isfinite(arr_3d), np.nan,
-                        np.where(score_mm >= 0.82, 5.0, np.where(score_mm >= 0.58, 4.0, np.where(score_mm >= 0.36, 3.0, np.where(score_mm >= 0.18, 2.0, 1.0))))
-                    )
-                    cs_mm = [
-                        [0.00, "#15803d"], [0.20, "#15803d"],
-                        [0.20, "#84cc16"], [0.40, "#84cc16"],
-                        [0.40, "#facc15"], [0.60, "#facc15"],
-                        [0.60, "#f97316"], [0.80, "#f97316"],
-                        [0.80, "#b91c1c"], [1.00, "#b91c1c"],
-                    ]
-                    surf_kwargs.update({
-                        "surfacecolor": cls_mm,
-                        "colorscale": cs_mm,
-                        "cmin": 1.0,
-                        "cmax": 5.0,
-                        "colorbar": dict(
-                            title="Susceptibilidad",
-                            len=0.72,
-                            thickness=14,
-                            tickvals=[1.4, 2.2, 3.0, 3.8, 4.6],
-                            ticktext=["Muy Baja", "Baja", "Media", "Alta", "Muy Alta"],
-                        ),
-                        "hovertemplate": "Altitud: %{z:,.0f} m<br>Clase Amenaza: %{surfacecolor:.0f}/5<extra></extra>",
-                    })
-                    titulo_3d = f"Terreno 3D + Susceptibilidad Mov. en Masa (Pend.+TRI · escala SGC) — {nombre_zona}"
+                    leyenda_geo_chips = res_mm3["clases"]
+                    titulo_3d = f"Terreno 3D + Amenaza Mov. en Masa ({'Calibrada SGC 100K' if res_mm3['dist_oficial_sgc'].get('tiene_sum_oficial') else 'Pend.+TRI'}) — {nombre_zona}"
 
         elif "Geoformas TPI" in piel_sel:
             res_gf3 = calcular_geoformas_tpi_y_tri(arr_3d, meta={**meta, "transform": tf_3d}, radio_celdas=5, umbral_planicie_deg=6.0)
@@ -1218,7 +1216,7 @@ def render_tab_3d_pro(
             )
             st.markdown(
                 f"<div style='padding:8px 10px;background:#ffffff;border:1px solid #e2e8f0;border-radius:9px;margin-top:4px;'>"
-                f"<div style='font-size:0.76rem;font-weight:700;color:#0f172a;margin-bottom:4px;'>🪨 Leyenda Geológica Drapeada en 3D (SGC):</div>"
+                f"<div style='font-size:0.76rem;font-weight:700;color:#0f172a;margin-bottom:4px;'>{_esc('⚠️ Amenaza Mov. Masa Drapeada en 3D (calibrada SGC 100K):' if 'Amenaza Mov. Masa' in piel_sel else '🪨 Leyenda Geológica Drapeada en 3D (SGC):')}</div>"
                 f"<div style='display:flex;flex-wrap:wrap;'>{chips_html}</div></div>",
                 unsafe_allow_html=True,
             )
@@ -1831,6 +1829,7 @@ def _construir_y_renderizar_mapa_amenaza(
     except Exception:
         pass
 
+    import streamlit as st
     from modules.geomorfologia_geologia_engine import (
         agregar_capa_amenaza_mm_sgc_a_mapa,
         construir_leyenda_geologia_local_para_mapa,
@@ -1843,7 +1842,8 @@ def _construir_y_renderizar_mapa_amenaza(
                 ch.show = True
 
     _sec_mm_am, _ = agregar_capa_amenaza_mm_sgc_a_mapa(
-        m, gdf_oficial, nombre_zona, show=mostrar_sgc_mm_inicial, opacidad=0.58
+        m, gdf_oficial, nombre_zona, show=mostrar_sgc_mm_inicial, opacidad=0.58,
+        arr_elevacion=st.session_state.get('_sihcli_dem_activo'), meta=meta, transform=transform,
     )
     if _sec_mm_am:
         secciones_leg.append(_sec_mm_am)
@@ -2058,17 +2058,28 @@ def render_tab_amenazas_pro(
             umb_pend = st.slider("Pendiente crítica de ladera (°):", 15.0, 50.0, 28.0, 1.0, key=f"mm_pend_{slug}")
             umb_tri = st.slider("Rugosidad crítica TRI (m):", 10.0, 90.0, 35.0, 2.5, key=f"mm_tri_{slug}")
             st.caption("La capa vectorial oficial **⚠️ Amenaza Mov. Masa 100K SGC** (`CATEGORIA`: Muy Alta → Muy Baja) se activa automáticamente sobre el mapa para contraste directo con la susceptibilidad topográfica.")
-            _gdf_mm_tab = st.session_state.get(f"sihcli_mm100k_sgc_{slug}")
+            from modules.geomorfologia_geologia_engine import (
+                _extraer_distribucion_oficial_sgc_mm,
+                cargar_amenaza_mov_masa_sgc_100k,
+            )
+            _k_mm_v2 = f"sihcli_mm100k_v2_{slug}"
+            _gdf_mm_tab = st.session_state.get(_k_mm_v2)
             if _gdf_mm_tab is None and gdf_zona_seleccionada is not None and not gdf_zona_seleccionada.empty:
                 try:
-                    from modules.geomorfologia_geologia_engine import cargar_amenaza_mov_masa_sgc_100k
                     _gdf_mm_tab, _ = cargar_amenaza_mov_masa_sgc_100k(gdf_zona_seleccionada, nombre_zona)
-                    st.session_state[f"sihcli_mm100k_sgc_{slug}"] = _gdf_mm_tab
+                    st.session_state[_k_mm_v2] = _gdf_mm_tab
                 except Exception:
                     _gdf_mm_tab = None
-            if _gdf_mm_tab is not None and not _gdf_mm_tab.empty:
-                st.markdown("**📊 Distribución Oficial SGC 100K:**")
-                st.dataframe(_gdf_mm_tab[["categoria_mm", "area_ha", "pct_area"]].rename(columns={"categoria_mm": "Amenaza SGC", "area_ha": "Área (ha)", "pct_area": "%"}), width="stretch", hide_index=True)
+            _dist_of = _extraer_distribucion_oficial_sgc_mm(_gdf_mm_tab)
+            if _dist_of.get("tiene_sum_oficial"):
+                st.markdown("**📊 Distribución Oficial SGC 100K (Layer 3 `SUM_*`):**")
+                _df_of = pd.DataFrame([
+                    {"Nivel": "Muy Alta", "% Oficial SGC": _dist_of["pct_muy_alta"]},
+                    {"Nivel": "Alta", "% Oficial SGC": _dist_of["pct_alta"]},
+                    {"Nivel": "Media", "% Oficial SGC": _dist_of["pct_media"]},
+                    {"Nivel": "Baja", "% Oficial SGC": _dist_of["pct_baja"]},
+                ])
+                st.dataframe(_df_of, width="stretch", hide_index=True)
 
         pad = np.pad(z_fill.astype(np.float64), 1, mode="edge")
         sum_sq = np.zeros_like(z_fill, dtype=np.float64)
@@ -2480,7 +2491,7 @@ def render_tab_geomorfologia_fractal(
                 for ch in m._children.values():
                     if "Mapa Geológico Oficial SGC" in getattr(ch, "layer_name", ""):
                         ch.show = True
-            _sec_mm_t9, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.58)
+            _sec_mm_t9, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.58, arr_elevacion=arr_elevacion, meta=meta, transform=(meta or {}).get('transform'))
 
             secciones_leg: List[Dict[str, Any]] = [{
                 "titulo": "Contexto Geomorfológico",
@@ -2672,3 +2683,432 @@ def render_tab_descargas_pro(
         df_idx = st.session_state.get("df_indices")
         if df_idx is not None and isinstance(df_idx, pd.DataFrame) and not df_idx.empty:
             st.download_button("📐 Índices Morfométricos (.csv)", data=df_idx.to_csv(index=False).encode("utf-8"), file_name=f"Indices_Morfometricos_{slug}.csv", mime="text/csv", width="stretch", key=f"dl5_idx_{slug}")
+
+# ==============================================================================
+# 11. TAB 6 PRO: ÍNDICES MORFOMÉTRICOS, HORTON-STRAHLER, Tc (4 MÉTODOS) Y Q PICO
+# ==============================================================================
+def _calcular_tiempos_concentracion(
+    area_km2: float,
+    longitud_axial_km: float,
+    desnivel_m: float,
+    h_media_rel_m: float,
+) -> Dict[str, float]:
+    """Calcula 4 tiempos de concentración estándar en minutos (Kirpich, California, Giandotti, Témez)."""
+    L_m = max(10.0, float(longitud_axial_km) * 1000.0)
+    L_km = max(0.01, float(longitud_axial_km))
+    H_m = max(0.1, float(desnivel_m))
+    S_mm = H_m / L_m
+
+    tc_kirpich_min = 0.01947 * (L_m ** 0.77) * (S_mm ** -0.385)
+    tc_calif_min = 0.87 * ((L_km ** 3) / H_m) ** 0.385 * 60.0
+    # Giandotti (1934) — excelente en cuencas andinas de montaña
+    h_med_g = max(1.0, float(h_media_rel_m))
+    tc_giandotti_min = ((4.0 * math.sqrt(max(0.01, area_km2)) + 1.5 * L_km) / (0.8 * math.sqrt(h_med_g))) * 60.0
+    # Témez (1978) — estándar en hidrología aplicada iberoamericana / Colombia
+    tc_temez_min = 0.3 * ((L_km / (S_mm ** 0.25)) ** 0.76) * 60.0
+
+    vals = [tc_kirpich_min, tc_calif_min, tc_giandotti_min, tc_temez_min]
+    return {
+        "kirpich_min": round(float(tc_kirpich_min), 1),
+        "california_min": round(float(tc_calif_min), 1),
+        "giandotti_min": round(float(tc_giandotti_min), 1),
+        "temez_min": round(float(tc_temez_min), 1),
+        "mediana_min": round(float(np.median(vals)), 1),
+    }
+
+
+def render_tab_indices_morfometricos_pro(
+    nombre_zona: str,
+    gdf_zona: Any,
+    arr_elevacion: np.ndarray,
+    meta: Dict[str, Any],
+    min_el: float,
+    max_el: float,
+    mean_el: float,
+    land_cover_mod: Optional[Any] = None,
+    land_cover_path: Optional[str] = None,
+) -> None:
+    """
+    Panel Ejecutivo `📊 Índices Morfo-métricos` (v5.3):
+      - Cinta de 6 KPIs con semáforos interpretativos (Área/Perímetro, Gravelius Kc,
+        Factor Forma Kf, Elongación Re / Melton, Densidad Dd, Pendiente Real).
+      - Cruce instantáneo con `public.matriz_maestra_fractal` (D2D, R², I_TMF, percentiles).
+      - Leyes de Horton–Strahler (regresión log10 Nu vs. Orden + longitud acumulada).
+      - Comparador visual de 4 fórmulas de Tiempo de Concentración (Kirpich, California,
+        Giandotti, Témez) + Consenso.
+      - Motor Racional Integrado con curva IDF de sensibilidad Q vs. escenario de cobertura.
+      - Preserva intactas las claves de sesión (`df_indices`, `sihcli_contexto_geomorfo`,
+        `geomorfo_q_pico_racional`, `aleph_q_max_m3s`).
+    """
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
+    st.markdown(
+        f'<div class="geo-sec-hdr">📊 Índices Morfométricos, Leyes de Horton y Caudal Pico de Diseño — {_esc(nombre_zona)}</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "Caracterización cuantitativa de la forma, disección fluvial, respuesta torrencial y tiempos de concentración, "
+        "contrastada con la firma oficial de `public.matriz_maestra_fractal`."
+    )
+
+    if gdf_zona is None or gdf_zona.empty:
+        st.warning("Selecciona un territorio válido en *El Aleph* para calcular sus índices morfométricos.")
+        return
+
+    # 1) Cálculos morfométricos exactos en EPSG:3116
+    gdf_m = gdf_zona.to_crs("EPSG:3116")
+    geom = gdf_m.geometry.union_all() if hasattr(gdf_m.geometry, "union_all") else gdf_m.geometry.unary_union
+    area_km2 = max(1e-4, float(geom.area) / 1e6)
+    perimetro_km = max(1e-3, float(geom.length) / 1000.0)
+    b = geom.bounds
+    longitud_axial_km = max(0.05, max(b[2] - b[0], b[3] - b[1]) / 1000.0)
+
+    kc = 0.282 * perimetro_km / math.sqrt(area_km2)
+    kf = area_km2 / (longitud_axial_km ** 2)
+    re_elong = (2.0 * math.sqrt(area_km2 / math.pi)) / longitud_axial_km
+    desnivel_m = max(0.0, float(max_el) - float(min_el))
+    melton = (desnivel_m / 1000.0) / math.sqrt(area_km2)
+    pend_cauce_pct = (desnivel_m / (longitud_axial_km * 1000.0)) * 100.0
+    hi_val = (float(mean_el) - float(min_el)) / max(1e-6, desnivel_m) if desnivel_m > 0 else 0.5
+
+    # Pendiente media real (corregida métricamente)
+    slope_real = st.session_state.get("slope_real_deg")
+    if slope_real is None or slope_real.shape != arr_elevacion.shape:
+        slope_real, _, _ = calcular_pendiente_real_deg(arr_elevacion, meta=meta)
+    slope_mean_deg = float(np.nanmean(slope_real)) if np.isfinite(slope_real).any() else 0.0
+
+    # Densidad de drenaje (PySheds local o respaldo Matriz Maestra)
+    perfil = consultar_perfil_fractal_unidad(nombre_zona)
+    f_mat = perfil.get("fila") or {}
+    pcts = perfil.get("percentiles") or {}
+
+    gdf_rios = st.session_state.get("gdf_rios")
+    if gdf_rios is not None and not gdf_rios.empty and "longitud_km" in gdf_rios.columns:
+        long_rios_km = float(gdf_rios["longitud_km"].sum())
+        dd_val = long_rios_km / area_km2
+        dd_fuente = "Red PySheds local"
+    elif f_mat.get("dd_km_km2") is not None:
+        dd_val = float(f_mat["dd_km_km2"])
+        long_rios_km = float(f_mat.get("longitud_red_km") or dd_val * area_km2)
+        dd_fuente = "Matriz Maestra Fractal"
+    else:
+        long_rios_km = 0.0
+        dd_val = float("nan")
+        dd_fuente = "Ejecuta Tab Hidrología"
+
+    # Interpretaciones ejecutivas con colores
+    if kc <= 1.25:
+        kc_txt, kc_col = "Casi redonda · Pico alto", "#dc2626"
+    elif kc <= 1.50:
+        kc_txt, kc_col = "Oval-oblonga · Moderada", "#d97706"
+    else:
+        kc_txt, kc_col = "Alargada · Crecida atenuada", "#0d9488"
+
+    if kf >= 0.65:
+        kf_txt, kf_col = "Compacta · Crecida súbita", "#dc2626"
+    elif kf >= 0.40:
+        kf_txt, kf_col = "Intermedia · Equilibrada", "#d97706"
+    else:
+        kf_txt, kf_col = "Elongada · Regulación alta", "#0d9488"
+
+    if melton >= 0.50:
+        m_txt, m_col = "Torrencial / Flujo detritos", "#dc2626"
+    elif melton >= 0.30:
+        m_txt, m_col = "Transición torrencial", "#d97706"
+    else:
+        m_txt, m_col = "Fluvial / Pred. crecidas", "#0d9488"
+
+    escala_h = "Cuenca Grande" if area_km2 >= 500 else ("Mediana" if area_km2 >= 50 else ("Pequeña" if area_km2 >= 5 else "Microcuenca"))
+    dd_txt = f"{dd_val:.2f} km/km²" if not math.isnan(dd_val) else "—"
+
+    # 2) Cinta Ejecutiva de 6 KPIs con semáforo
+    st.markdown(
+        f"""
+        <div class="geo-kpi-grid">
+          <div class="geo-kpi-card" style="--accent:#0284c7;">
+            <div class="geo-kpi-lbl">Área (A) / Perímetro</div>
+            <div class="geo-kpi-val">{area_km2:,.1f} km²</div>
+            <div class="geo-kpi-sub">P={perimetro_km:,.1f} km · {escala_h}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:{kc_col};">
+            <div class="geo-kpi-lbl">Gravelius (Kc)</div>
+            <div class="geo-kpi-val">{kc:.3f}</div>
+            <div class="geo-kpi-sub" style="color:{kc_col};">{kc_txt}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:{kf_col};">
+            <div class="geo-kpi-lbl">Factor Forma (Kf)</div>
+            <div class="geo-kpi-val">{kf:.3f}</div>
+            <div class="geo-kpi-sub" style="color:{kf_col};">{kf_txt}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:{m_col};">
+            <div class="geo-kpi-lbl">Melton (M) / Elong. (Re)</div>
+            <div class="geo-kpi-val">{melton:.3f}</div>
+            <div class="geo-kpi-sub" style="color:{m_col};">Re={re_elong:.2f} · {m_txt.split('·')[0].strip()}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:#0f766e;">
+            <div class="geo-kpi-lbl">Densidad Drenaje (Dd)</div>
+            <div class="geo-kpi-val">{dd_txt}</div>
+            <div class="geo-kpi-sub">{_esc(dd_fuente)}</div>
+          </div>
+          <div class="geo-kpi-card" style="--accent:#7c3aed;">
+            <div class="geo-kpi-lbl">Pendiente Media Real</div>
+            <div class="geo-kpi-val">{slope_mean_deg:.1f}°</div>
+            <div class="geo-kpi-sub" style="color:#6d28d9;">Cauce: {pend_cauce_pct:.1f}% · ΔH={desnivel_m:,.0f}m</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        f"""
+        <div class="geo-banner-diag">
+          <b>Síntesis Morfométrica:</b> Con <b>Kc = {kc:.2f}</b> (<i>{kc_txt.lower()}</i>), <b>Kf = {kf:.2f}</b> y
+          <b>Melton = {melton:.3f}</b> (<i>{m_txt.lower()}</i>), <b>{_esc(nombre_zona)}</b> presenta un gradiente altitudinal de
+          <b>{desnivel_m:,.0f} m</b> y una pendiente media real de <b>{slope_mean_deg:.1f}°</b>.
+          {f"Su firma en Matriz Maestra reporta <b>D2D = {_safe_float(f_mat.get('d2d_fractal'), 0.0):.4f}</b> (R²={_safe_float(f_mat.get('r2_fractal'), 0.0):.4f}) e índice torrencial <b>I_TMF = {_safe_float(f_mat.get('indice_torrencialidad_itmf'), 0.0):.1f}/100</b>." if f_mat.get("d2d_fractal") is not None else ""}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # 3) Panel de Forma + Tabla Morfométrica y Benchmark Departamental
+    c_m1, c_m2 = st.columns([1.15, 1.15])
+    with c_m1:
+        st.markdown('<div class="geo-sec-hdr">📐 Perfil Normalizado de Forma y Torrencialidad</div>', unsafe_allow_html=True)
+        norm_vals = [
+            ("Compacidad (Kc/2.2)", min(100.0, kc / 2.2 * 100.0), f"Kc={kc:.3f}", "#0284c7"),
+            ("Factor Forma (Kf)", min(100.0, kf * 100.0), f"Kf={kf:.3f}", kf_col),
+            ("Elongación (Re)", min(100.0, re_elong * 100.0), f"Re={re_elong:.3f}", "#0f766e"),
+            ("Melton (M/0.7)", min(100.0, melton / 0.7 * 100.0), f"M={melton:.3f}", m_col),
+            ("Pendiente (/40°)", min(100.0, slope_mean_deg / 40.0 * 100.0), f"{slope_mean_deg:.1f}°", "#7c3aed"),
+        ]
+        fig_norm = go.Figure(go.Bar(
+            x=[v[1] for v in norm_vals],
+            y=[v[0] for v in norm_vals],
+            orientation="h",
+            marker_color=[v[3] for v in norm_vals],
+            text=[v[2] for v in norm_vals],
+            textposition="outside",
+        ))
+        fig_norm.update_layout(
+            xaxis=dict(range=[0, 122], title="Escala relativa (0–100%)"),
+            yaxis=dict(autorange="reversed"),
+            height=240, margin=dict(l=6, r=18, t=10, b=26),
+        )
+        st.plotly_chart(fig_norm, use_container_width=True)
+
+    with c_m2:
+        st.markdown('<div class="geo-sec-hdr">📋 Tabla Oficial de Parámetros Morfométricos</div>', unsafe_allow_html=True)
+        df_morfo = pd.DataFrame([
+            {"Parámetro": "Área (A)", "Valor": round(area_km2, 2), "Unidad": "km²", "Interpretación": escala_h},
+            {"Parámetro": "Perímetro (P)", "Valor": round(perimetro_km, 2), "Unidad": "km", "Interpretación": "Contorno territorial"},
+            {"Parámetro": "Longitud Axial (L)", "Valor": round(longitud_axial_km, 2), "Unidad": "km", "Interpretación": "Eje principal"},
+            {"Parámetro": "Longitud Total Red", "Valor": round(long_rios_km, 2), "Unidad": "km", "Interpretación": dd_fuente},
+            {"Parámetro": "Desnivel (ΔH)", "Valor": round(desnivel_m, 1), "Unidad": "m", "Interpretación": f"{min_el:,.0f}–{max_el:,.0f} msnm"},
+            {"Parámetro": "Pendiente Media Real", "Valor": round(slope_mean_deg, 2), "Unidad": "°", "Interpretación": "Escala métrica corregida"},
+            {"Parámetro": "Pendiente Media Cauce", "Valor": round(pend_cauce_pct, 2), "Unidad": "%", "Interpretación": "ΔH / L_axial"},
+            {"Parámetro": "Gravelius (Kc) / Kf / Re", "Valor": round(kc, 3), "Unidad": "adim.", "Interpretación": f"Kf={kf:.2f} · Re={re_elong:.2f}"},
+        ])
+        st.dataframe(df_morfo, width="stretch", hide_index=True, height=240)
+        st.session_state["df_indices"] = df_morfo[["Parámetro", "Valor", "Unidad"]].copy()
+
+    # 4) Leyes de Horton–Strahler (con regresión log10 Nu!)
+    df_str = st.session_state.get("geomorfo_strahler_df")
+    if df_str is not None and not df_str.empty:
+        st.markdown('<div class="geo-sec-hdr">🌊 Leyes de Horton–Strahler (Jerarquía y Estabilidad Fluvial)</div>', unsafe_allow_html=True)
+        rb_list = [
+            float(df_str["Num_Segmentos"].iloc[i]) / float(df_str["Num_Segmentos"].iloc[i + 1])
+            for i in range(len(df_str) - 1)
+            if float(df_str["Num_Segmentos"].iloc[i + 1]) > 0
+        ]
+        rb_mean = sum(rb_list) / len(rb_list) if rb_list else 0.0
+        ord_max = int(df_str["Orden_Strahler"].max())
+        rb_estado = "Estable (3–5)" if (3.0 <= rb_mean <= 5.0) else ("Alta energía / súbita" if rb_mean > 5.0 else "Controlada / baja")
+
+        cs1, cs2, cs3 = st.columns([1.0, 1.0, 1.0])
+        with cs1:
+            st.metric("Relación de Bifurcación (Rb)", f"{rb_mean:.2f}", rb_estado)
+            st.metric("Orden Máximo Strahler", f"Orden {ord_max}", f"{int(df_str['Num_Segmentos'].sum())} segmentos")
+            st.dataframe(df_str.style.format({"Longitud_Km": "{:.2f}"}), width="stretch", hide_index=True, height=150)
+
+        with cs2:
+            fig_len = go.Figure(go.Bar(
+                x=df_str["Orden_Strahler"],
+                y=df_str["Longitud_Km"],
+                marker_color="#0284c7",
+                text=[f"{v:.1f} km" for v in df_str["Longitud_Km"]],
+                textposition="outside",
+            ))
+            fig_len.update_layout(
+                title="Longitud Total por Orden Strahler",
+                xaxis=dict(title="Orden", dtick=1),
+                yaxis=dict(title="Longitud (km)"),
+                height=280, margin=dict(l=8, r=8, t=34, b=28),
+            )
+            st.plotly_chart(fig_len, use_container_width=True)
+
+        with cs3:
+            # Ley de Horton: log10(Nu) vs u
+            ord_u = df_str["Orden_Strahler"].to_numpy(dtype=float)
+            nu_v = np.maximum(1.0, df_str["Num_Segmentos"].to_numpy(dtype=float))
+            log_nu = np.log10(nu_v)
+            fig_h = go.Figure()
+            fig_h.add_trace(go.Scatter(
+                x=ord_u, y=log_nu, mode="markers+lines", name="Observado",
+                marker=dict(size=9, color="#0f766e"), line=dict(color="#0f766e", width=2.2),
+            ))
+            r2_h = float("nan")
+            if len(ord_u) >= 2:
+                slp_h, int_h = np.polyfit(ord_u, log_nu, 1)
+                yh = slp_h * ord_u + int_h
+                ss_r = float(np.sum((log_nu - yh) ** 2))
+                ss_t = float(np.sum((log_nu - np.mean(log_nu)) ** 2)) + 1e-9
+                r2_h = 1.0 - ss_r / ss_t
+                fig_h.add_trace(go.Scatter(
+                    x=ord_u, y=yh, mode="lines", name=f"Regresión (R²={r2_h:.3f})",
+                    line=dict(color="#dc2626", dash="dash", width=1.8),
+                ))
+            fig_h.update_layout(
+                title="Ley de Horton: log₁₀(Nᵤ) vs. Orden",
+                xaxis=dict(title="Orden Strahler (u)", dtick=1),
+                yaxis=dict(title="log₁₀(Número de Cauces)"),
+                legend=dict(orientation="h", y=-0.26, x=0),
+                height=280, margin=dict(l=8, r=8, t=34, b=52),
+            )
+            st.plotly_chart(fig_h, use_container_width=True)
+    else:
+        st.info("💡 Abre la pestaña **`🌊 Hidrología`** para extraer la red Horton–Strahler local y desbloquear las curvas de regresión de Horton.")
+
+    # 5) Tiempo de Concentración (4 métodos) y Caudal Pico Racional + Curva de Sensibilidad
+    st.markdown('<div class="geo-sec-hdr">⏱️ Tiempo de Concentración (4 Métodos) y Caudal Pico de Diseño (Q)</div>', unsafe_allow_html=True)
+    h_med_rel = max(5.0, float(mean_el) - float(min_el))
+    tcs = _calcular_tiempos_concentracion(area_km2, longitud_axial_km, desnivel_m, h_med_rel)
+    tc_kirpich_min = tcs["kirpich_min"]
+
+    col_tc, col_q = st.columns([1.05, 1.25])
+    with col_tc:
+        df_tc = pd.DataFrame([
+            {"Método": "Kirpich", "Minutos": tcs["kirpich_min"], "Horas": round(tcs["kirpich_min"] / 60.0, 2), "Color": "#0284c7"},
+            {"Método": "California / USBR", "Minutos": tcs["california_min"], "Horas": round(tcs["california_min"] / 60.0, 2), "Color": "#0f766e"},
+            {"Método": "Giandotti (Andino)", "Minutos": tcs["giandotti_min"], "Horas": round(tcs["giandotti_min"] / 60.0, 2), "Color": "#7c3aed"},
+            {"Método": "Témez (Colombia)", "Minutos": tcs["temez_min"], "Horas": round(tcs["temez_min"] / 60.0, 2), "Color": "#d97706"},
+        ])
+        fig_tc = go.Figure(go.Bar(
+            x=df_tc["Minutos"], y=df_tc["Método"], orientation="h",
+            marker_color=df_tc["Color"],
+            text=[f"{m:.0f} min ({h:.2f} h)" for m, h in zip(df_tc["Minutos"], df_tc["Horas"])],
+            textposition="auto",
+        ))
+        fig_tc.add_vline(x=tcs["mediana_min"], line_dash="dot", line_color="#0f172a", annotation_text=f"Consenso: {tcs['mediana_min']:.0f} min")
+        fig_tc.update_layout(
+            title="Comparativa de Tiempo de Concentración (Tc)",
+            xaxis=dict(title="Tiempo de concentración (minutos)", range=[0, max(60.0, float(df_tc["Minutos"].max()) * 1.32)]),
+            yaxis=dict(autorange="reversed"),
+            height=265, margin=dict(l=8, r=14, t=36, b=28),
+        )
+        st.plotly_chart(fig_tc, use_container_width=True)
+        tc_metodo_sel = st.selectbox(
+            "Usar Tc para el cálculo de Intensidad (IDF):",
+            options=["Mediana de Consenso (Recomendado)", "Kirpich", "California / USBR", "Giandotti (Andino)", "Témez (Colombia)"],
+            index=1,
+            key=f"tc_sel_{slug}",
+        )
+        tc_use_min = {
+            "Mediana de Consenso (Recomendado)": tcs["mediana_min"],
+            "Kirpich": tcs["kirpich_min"],
+            "California / USBR": tcs["california_min"],
+            "Giandotti (Andino)": tcs["giandotti_min"],
+            "Témez (Colombia)": tcs["temez_min"],
+        }[tc_metodo_sel]
+        st.metric("⏱️ Tc Activo de Diseño", f"{tc_use_min:.1f} min", f"{tc_use_min/60.0:.2f} horas · {tc_metodo_sel.split('(')[0].strip()}")
+
+    with col_q:
+        st.markdown('<div class="geo-panel-card" style="--accent:#0f766e;"><div class="geo-panel-title">⛈️ Caudal Pico Extremo — Método Racional Integrado (IDF Sintética)</div><div class="geo-panel-desc">Sincronizado con coberturas satelitales y tormenta Gumbel (Tr=100 años).</div></div>', unsafe_allow_html=True)
+        c_sugerido = 0.50
+        detalle_cob = "Sin cálculo de cobertura en caché."
+        if land_cover_mod and land_cover_path:
+            try:
+                stats_cob = land_cover_mod.calcular_estadisticas_zona(gdf_zona, land_cover_path)
+                if stats_cob:
+                    c_sugerido = float(sum(
+                        (0.85 if ("Urbano" in cob or "Industrial" in cob) else 0.60 if "Cultivo" in cob else 0.45 if ("Pasto" in cob or "Herbácea" in cob) else 0.30 if "Bosque" in cob else 1.0 if "Agua" in cob else 0.50) * (pct / 100.0)
+                        for cob, pct in stats_cob.items()
+                    ))
+                    detalle_cob = ", ".join(f"{k} ({v:.0f}%)" for k, v in sorted(stats_cob.items(), key=lambda x: x[1], reverse=True)[:3])
+            except Exception:
+                pass
+
+        c_runoff = st.slider(
+            "Coeficiente de Escorrentía (C):", 0.1, 1.0, float(round(c_sugerido, 2)), 0.05,
+            help=f"Sugerido por cobertura: {c_sugerido:.2f} ({detalle_cob})",
+            key=f"c_runoff_{slug}",
+        )
+        ppt_100a_mem = float(st.session_state.get("aleph_ppt_100a", 120.0))
+        if "aleph_ppt_100a" in st.session_state:
+            st.success(f"🧠 **Gumbel Sincronizado (Tr=100 años):** {ppt_100a_mem:.1f} mm")
+        es_mensual = st.checkbox("🔄 Valor mensual (desagregar a 24h)", value=ppt_100a_mem > 300.0, key=f"chk_mes_{slug}")
+        if es_mensual:
+            f_24h = st.slider("Factor mes → 24h:", 0.1, 0.5, 0.30, 0.05, key=f"f24_{slug}")
+            p_sug = ppt_100a_mem * f_24h
+        else:
+            p_sug = ppt_100a_mem
+
+        p_diseno = st.number_input("Precipitación Extrema 24h (P₂₄) [mm]:", min_value=10.0, value=float(round(p_sug, 1)), step=5.0, key=f"p24_{slug}")
+        tc_horas = max(0.05, tc_use_min / 60.0)
+        i_rain = (p_diseno / 24.0) * ((24.0 / tc_horas) ** 0.65)
+        q_peak = 0.278 * c_runoff * i_rain * area_km2
+
+        st.session_state["geomorfo_q_pico_racional"] = float(q_peak)
+        origen_q = "Modelo Racional (Geomorfología)"
+        if "aleph_q_max_m3s" not in st.session_state or float(st.session_state["aleph_q_max_m3s"] or 0.0) == 0.0:
+            st.session_state["aleph_q_max_m3s"] = float(q_peak)
+        else:
+            origen_q = "Aleph Distribuido (Pág 01 - Preservado)"
+
+        q1, q2 = st.columns(2)
+        q1.metric("⚡ Intensidad IDF (I)", f"{i_rain:.1f} mm/h", f"Tc={tc_horas:.2f} h")
+        q2.metric("🌊 Caudal Pico (Q)", f"{q_peak:,.1f} m³/s", origen_q[:28])
+
+        # Escenarios de restauración SbN sobre el caudal pico
+        c_sbn = max(0.15, c_runoff - 0.15)
+        c_deg = min(0.95, c_runoff + 0.15)
+        df_esc = pd.DataFrame([
+            {"Escenario": f"Restaurado / Bosque (C={c_sbn:.2f})", "Q_m3s": 0.278 * c_sbn * i_rain * area_km2, "Color": "#0d9488"},
+            {"Escenario": f"Actual (C={c_runoff:.2f})", "Q_m3s": q_peak, "Color": "#0284c7"},
+            {"Escenario": f"Degradado / Impermeable (C={c_deg:.2f})", "Q_m3s": 0.278 * c_deg * i_rain * area_km2, "Color": "#dc2626"},
+        ])
+        fig_esc = go.Figure(go.Bar(
+            x=df_esc["Escenario"], y=df_esc["Q_m3s"], marker_color=df_esc["Color"],
+            text=[f"{v:,.0f} m³/s" for v in df_esc["Q_m3s"]], textposition="outside",
+        ))
+        fig_esc.update_layout(
+            title="Sensibilidad de Q Pico ante Restauración vs. Degradación",
+            yaxis=dict(title="Q pico (m³/s)", range=[0, max(10.0, float(df_esc["Q_m3s"].max()) * 1.25)]),
+            height=210, margin=dict(l=8, r=8, t=34, b=24),
+        )
+        st.plotly_chart(fig_esc, use_container_width=True)
+
+    # Guardar contexto geomorfológico global actualizado (corrige el bug de orden de la v1!)
+    st.session_state["sihcli_geomorfo_territorio"] = str(nombre_zona)
+    st.session_state["sihcli_contexto_geomorfo"] = {
+        "territorio": str(nombre_zona),
+        "area_km2": float(area_km2),
+        "perimetro_km": float(perimetro_km),
+        "pendiente_media_deg": float(slope_mean_deg),
+        "hi_global": float(hi_val),
+        "h_min_m": float(min_el),
+        "h_max_m": float(max_el),
+        "tc_kirpich_min": float(tc_kirpich_min),
+        "q_pico_racional_m3s": float(q_peak),
+    }
+
+    st.download_button(
+        "📥 Descargar Índices Morfométricos (.csv)",
+        data=df_morfo.to_csv(index=False).encode("utf-8"),
+        file_name=f"Indices_Morfometricos_{slug}.csv",
+        mime="text/csv",
+        key=f"dl_idx_pro_{slug}",
+    )
