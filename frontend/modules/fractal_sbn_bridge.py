@@ -1,6 +1,8 @@
 # frontend/modules/fractal_sbn_bridge.py
 """
 Puente Hidro-Geológico Fases 7C/7D -> Portafolio Arcoíris (6E) y Toma de Decisiones (09).
+(v2 — DFI: Mapa base OpenStreetMap sin API Key, decodificación real de `predios_catastro`
+(`mz_igac`, `predios`, `municipio` -> nombre DANE) y Score dinámico normalizado para modo 7C-only).
 
 Conecta automáticamente los hallazgos biofísicos generados en `04_🍃_Biodiversidad.py`
 (Fase 7C: k_sn, knickpoints y discordancias morfo-litológicas; Fase 7D: humedales HAND+TWI,
@@ -33,7 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from shapely.geometry import Point, box, shape
+from shapely.geometry import Point, box
 
 CACHE_DIR_DEFAULT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -122,6 +124,36 @@ def _geojson_a_gdf(gj: Any) -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
 
 
+def _cargar_mapa_codigos_mpio(cache_dir: str = CACHE_DIR_DEFAULT) -> Dict[str, str]:
+    """
+    Construye un diccionario rápido {codigo_3_o_5_digitos -> Nombre Municipio}
+    desde el caché local SSD de `municipios` (0 bytes de red).
+    """
+    mapa: Dict[str, str] = {}
+    try:
+        from modules.aleph_fast_loader import leer_cache_sql_disco
+        g_mp = leer_cache_sql_disco("SELECT * FROM municipios", geom_col="geometry", cache_dir=cache_dir, permitir_expirado=True)
+        if g_mp is not None and not g_mp.empty:
+            cols_l = [c for c in g_mp.columns if c.lower() != "geometry"]
+            c_nom = next((c for c in cols_l if c.lower() in ("mpio_cnmbr", "municipio", "nomb_mpio", "nom_mpio", "nombre", "nom_muni")), None)
+            c_cod = next((c for c in cols_l if c != c_nom and c.lower() in ("mpio_cdpmp", "codigo_dane", "cod_dane", "cod_mpio", "mpio_ccdgo", "codigo")), None)
+            if c_nom and c_cod:
+                for cod, nom in zip(g_mp[c_cod], g_mp[c_nom]):
+                    cs = re.sub(r"\D", "", str(cod or ""))
+                    ns = str(nom or "").strip()
+                    if cs and ns:
+                        mapa[cs] = ns
+                        if len(cs) == 5 and cs.startswith("05"):
+                            mapa[cs[2:]] = ns
+                            mapa[str(int(cs[2:]))] = ns
+                        elif len(cs) == 3:
+                            mapa["05" + cs] = ns
+                            mapa[str(int(cs))] = ns
+    except Exception:
+        pass
+    return mapa
+
+
 # ==============================================================================
 # 1. PUBLICACIÓN Y LECTURA DEL ESTADO COMPARTIDO (RAM + DISCO)
 # ==============================================================================
@@ -155,7 +187,6 @@ def publicar_en_puente_7c(
     cc = res_7c.get("cicatrices") or {}
     gg = res_7c.get("geologia") or {}
 
-    # Detectar número de discordancias o unidades litológicas contrastadas en 7C
     n_disc = int(_safe_float(gg.get("n_discordancias") or gg.get("n_anomalias"), 0))
     if n_disc == 0 and isinstance(gg.get("discordancias"), list):
         n_disc = len(gg.get("discordancias"))
@@ -184,7 +215,6 @@ def publicar_en_puente_7c(
 
     estado = cargar_estado_puente_7cd(session_state, cache_dir=cache_dir)
     if estado.get("territorio_norm") and estado.get("territorio_norm") != paquete_7c["territorio_norm"]:
-        # Cambió de territorio: iniciar paquete fresco para no mezclar cuencas
         estado = {}
     estado["territorio"] = paquete_7c["territorio"]
     estado["territorio_norm"] = paquete_7c["territorio_norm"]
@@ -332,7 +362,6 @@ def _extraer_predios_bbox_postgis(
             if not gcol:
                 return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
 
-            # Detectar prefijo PostGIS (public. o extensions.)
             pref = ""
             for sch in ("public", "extensions"):
                 ok = conn.execute(
@@ -398,6 +427,7 @@ def cruzar_puente_7cd_con_predios(
     gdf_ejecutados: Optional[gpd.GeoDataFrame] = None,
     radio_manantial_m: float = 200.0,
     radio_kp_m: float = 250.0,
+    mapa_mpios: Optional[Dict[str, str]] = None,
 ) -> Tuple[pd.DataFrame, gpd.GeoDataFrame, Dict[str, Any]]:
     """
     Cruza las zonas prioritarias de Fase 7D (recarga GWP >= umbral, humedales HAND+TWI,
@@ -412,7 +442,6 @@ def cruzar_puente_7cd_con_predios(
     gdf_rec = _geojson_a_gdf(f7d.get("geojson_recarga_acuiferos"))
     gdf_hum = _geojson_a_gdf(f7d.get("geojson_humedales"))
 
-    # Determinar bbox de consulta espacial
     bbox_ref: Optional[Tuple[float, float, float, float]] = None
     if gdf_poligono is not None and not gdf_poligono.empty:
         zp = gdf_poligono.to_crs(epsg=4326) if (gdf_poligono.crs and gdf_poligono.crs.to_epsg() != 4326) else gdf_poligono
@@ -422,7 +451,6 @@ def cruzar_puente_7cd_con_predios(
     elif f7c.get("bbox_wgs84") and len(f7c["bbox_wgs84"]) == 4:
         bbox_ref = tuple(float(v) for v in f7c["bbox_wgs84"])
 
-    # Cargar predios desde PostGIS (solo bbox) o caché disco si no se inyectaron
     if gdf_catastro is None and bbox_ref is not None:
         gdf_catastro = _extraer_predios_bbox_postgis("predios_catastro", bbox_ref, timeout_s=25)
     if gdf_ejecutados is None and bbox_ref is not None:
@@ -440,7 +468,6 @@ def cruzar_puente_7cd_con_predios(
     gdf_cat = gdf_catastro.copy() if (gdf_catastro is not None and not gdf_catastro.empty) else gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
     gdf_eje = gdf_ejecutados.copy() if (gdf_ejecutados is not None and not gdf_ejecutados.empty) else gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
 
-    # Recortar exactamente al polígono activo de la unidad si fue entregado
     if gdf_poligono is not None and not gdf_poligono.empty:
         zp4326 = gdf_poligono.to_crs(epsg=4326) if (gdf_poligono.crs and gdf_poligono.crs.to_epsg() != 4326) else gdf_poligono
         if not gdf_cat.empty:
@@ -456,7 +483,6 @@ def cruzar_puente_7cd_con_predios(
             except Exception:
                 pass
 
-    # Armar universo predial evaluable (prioriza catastro; si catastro viene vacío usa ejecutados)
     frames_u: List[gpd.GeoDataFrame] = []
     if not gdf_cat.empty:
         g1 = gdf_cat.copy()
@@ -478,6 +504,7 @@ def cruzar_puente_7cd_con_predios(
                 "ha_recarga_en_predios": 0.0,
                 "ha_humedal_en_predios": 0.0,
                 "n_predios_alerta_7c": 0,
+                "modo_score": "Sin datos",
                 "nota": "No se encontraron predios en `predios_catastro` ni `predios` dentro de esta unidad territorial.",
             },
         )
@@ -486,7 +513,6 @@ def cruzar_puente_7cd_con_predios(
     gdf_eval = gpd.GeoDataFrame(gdf_eval, geometry="geometry", crs="EPSG:4326")
     gdf_eval = gdf_eval[gdf_eval.geometry.notna() & (~gdf_eval.geometry.is_empty)].reset_index(drop=True)
 
-    # Proyectar a EPSG:3116 (metros) para cálculos de hectáreas y buffers exactos
     g_eval_m = gdf_eval.to_crs(epsg=3116)
     g_eval_m["geometry"] = g_eval_m.geometry.buffer(0)
 
@@ -511,7 +537,6 @@ def cruzar_puente_7cd_con_predios(
         except Exception:
             union_eje = None
 
-    # Puntos de manantiales (7D) y knickpoints (7C) en EPSG:3116
     pts_man: List[Any] = []
     if f7d.get("manantiales"):
         g_m = gpd.GeoDataFrame(
@@ -520,17 +545,25 @@ def cruzar_puente_7cd_con_predios(
         ).to_crs(epsg=3116)
         pts_man = list(g_m.geometry)
 
-    pts_kp: List[Any] = []
+    pts_kp_meta: List[Tuple[Any, float]] = []
     if f7c.get("knickpoints"):
         g_k = gpd.GeoDataFrame(
             geometry=[Point(float(k["lon"]), float(k["lat"])) for k in f7c["knickpoints"]],
             crs="EPSG:4326",
         ).to_crs(epsg=3116)
-        pts_kp = list(g_k.geometry)
+        for gm_k, k_dict in zip(g_k.geometry, f7c["knickpoints"]):
+            pts_kp_meta.append((gm_k, _safe_float(k_dict.get("ksn"), 0.0)))
 
-    col_id = _detectar_columna(gdf_eval, ("pk_predio", "codigo_predial", "numero_predial", "matricula", "ced_cat", "codigo", "id"))
-    col_nom = _detectar_columna(gdf_eval, ("nombre_predio", "predio", "finca", "nombre", "propietario", "direccion"))
+    ksn_ref_max = max([_safe_float(f7c.get("ksn_max"), 0.0)] + [kv for _, kv in pts_kp_meta] + [1.0])
+    tiene_7d_geo = (union_rec is not None) or (union_hum is not None) or bool(pts_man)
+    modo_score = "Integral 7C + 7D" if (tiene_7d_geo and pts_kp_meta) else ("Fase 7D (GWP + Humedales)" if tiene_7d_geo else "Solo Fase 7C (Normalizado 0–100)")
+
+    # Columnas reales confirmadas en `public.predios_catastro`:
+    # ['objectid_1', 'predios', 'municipio', 'shape_leng', 'shape_area', 'mz_igac']
+    col_id = _detectar_columna(gdf_eval, ("mz_igac", "pk_predio", "codigo_predial", "numero_predial", "matricula", "ced_cat", "codigo", "objectid_1", "id"))
+    col_nom = _detectar_columna(gdf_eval, ("nombre_predio", "finca", "propietario", "direccion", "nombre", "predios", "predio"))
     col_ver = _detectar_columna(gdf_eval, ("vereda", "nombre_ver", "nomb_mpio", "municipio"))
+    mpio_lookup = mapa_mpios if isinstance(mapa_mpios, dict) else _cargar_mapa_codigos_mpio()
 
     filas: List[Dict[str, Any]] = []
     geoms_4326_out: List[Any] = []
@@ -543,7 +576,6 @@ def cruzar_puente_7cd_con_predios(
         if area_ha <= 0.01:
             continue
 
-        # 1) Intersección con Recarga Prioritaria GWP (7D)
         ha_rec = 0.0
         if union_rec is not None and gm.intersects(union_rec):
             try:
@@ -552,7 +584,6 @@ def cruzar_puente_7cd_con_predios(
                 ha_rec = 0.0
         pct_rec = min(100.0, (ha_rec / area_ha) * 100.0)
 
-        # 2) Intersección con Humedales / Criptohumedales HAND+TWI (7D)
         ha_hum = 0.0
         if union_hum is not None and gm.intersects(union_hum):
             try:
@@ -561,15 +592,18 @@ def cruzar_puente_7cd_con_predios(
                 ha_hum = 0.0
         pct_hum = min(100.0, (ha_hum / area_ha) * 100.0)
 
-        # 3) Proximidad a Manantiales (7D) y Knickpoints (7C)
         n_man = sum(1 for pt in pts_man if gm.distance(pt) <= float(radio_manantial_m))
-        n_kp = sum(1 for pt in pts_kp if gm.distance(pt) <= float(radio_kp_m))
 
-        # Filtrar predios que sí tienen al menos 1 cruce con 7C o 7D
+        kp_hits: List[Tuple[float, float]] = []
+        for pt_k, ksn_v in pts_kp_meta:
+            dist_k = float(gm.distance(pt_k))
+            if dist_k <= float(radio_kp_m):
+                kp_hits.append((dist_k, ksn_v))
+        n_kp = len(kp_hits)
+
         if ha_rec <= 0.005 and ha_hum <= 0.005 and n_man == 0 and n_kp == 0:
             continue
 
-        # 4) Estado de gestión (¿ya fue intervenido por CuencaVerde?)
         ya_interv = (str(gdf_eval.loc[i, "_origen_predio"]) == "Ejecutado")
         if (not ya_interv) and union_eje is not None and gm.intersects(union_eje):
             try:
@@ -580,16 +614,21 @@ def cruzar_puente_7cd_con_predios(
                 pass
         estado_gest = "✅ Ya Intervenido" if ya_interv else "🎯 Elegible Nuevo (SbN/PSA)"
 
-        # 5) Índice Compuesto de Prioridad SbN / PSA (0–100)
-        #    40 pts Recarga GWP (cobertura % + magnitud ha)
-        #    35 pts Humedales HAND+TWI (cobertura % + magnitud ha)
-        #    15 pts Manantiales / Nacimientos próximos
-        #    10 pts Anomalías / Knickpoints 7C (bioingeniería / retención de sedimentos)
-        sc_rec = 40.0 * min(1.0, 0.55 * (pct_rec / 60.0) + 0.45 * min(1.0, ha_rec / 8.0))
-        sc_hum = 35.0 * min(1.0, 0.55 * (pct_hum / 30.0) + 0.45 * min(1.0, ha_hum / 3.0))
-        sc_man = 15.0 * min(1.0, n_man / 2.0)
-        sc_7c = 10.0 * min(1.0, n_kp / 2.0)
-        score_tot = round(min(100.0, sc_rec + sc_hum + sc_man + sc_7c), 1)
+        # Índice Compuesto de Prioridad SbN / PSA (0–100)
+        if tiene_7d_geo:
+            sc_rec = 40.0 * min(1.0, 0.55 * (pct_rec / 60.0) + 0.45 * min(1.0, ha_rec / 8.0))
+            sc_hum = 35.0 * min(1.0, 0.55 * (pct_hum / 30.0) + 0.45 * min(1.0, ha_hum / 3.0))
+            sc_man = 15.0 * min(1.0, n_man / 2.0)
+            sc_7c = 10.0 * min(1.0, n_kp / 2.0)
+            score_tot = round(min(100.0, sc_rec + sc_hum + sc_man + sc_7c), 1)
+        else:
+            # Modo Solo Fase 7C: normalización 0–100 por cercanía, severidad k_sn y densidad de knickpoints
+            dist_min_kp = min(d for d, _ in kp_hits) if kp_hits else float(radio_kp_m)
+            ksn_max_hit = max(kv for _, kv in kp_hits) if kp_hits else 0.0
+            prox_f = max(0.0, min(1.0, 1.0 - (dist_min_kp / max(1.0, float(radio_kp_m)))))
+            sev_f = max(0.0, min(1.0, ksn_max_hit / max(1.0, ksn_ref_max)))
+            cnt_f = min(1.0, n_kp / 2.0)
+            score_tot = round(min(100.0, 40.0 * prox_f + 35.0 * sev_f + 25.0 * cnt_f), 1)
 
         if score_tot >= 65.0:
             cat_prio = "🔴 Muy Alta"
@@ -600,7 +639,6 @@ def cruzar_puente_7cd_con_predios(
         else:
             cat_prio = "🟢 Complementaria"
 
-        # Prescripción táctica SbN/PSA según combinación biofísica
         if ha_rec >= 0.5 and ha_hum >= 0.2:
             accion = "💧 PSA Recarga Acuífera + Protección de Humedal"
         elif n_kp >= 1 and (ha_rec >= 0.2 or ha_hum >= 0.1):
@@ -610,11 +648,26 @@ def cruzar_puente_7cd_con_predios(
         elif ha_rec >= 0.2:
             accion = "💧 Restauración de Zona de Recarga (GWP)"
         else:
-            accion = "⛰️ Control de Erosión / Estabilización 7C"
+            accion = "⛰️ Control de Erosión / Bioingeniería 7C"
 
+        # Decodificación limpia de Código Predial IGAC, Nombre Predio y Municipio
         id_val = str(gdf_eval.loc[i, col_id]).strip() if col_id and pd.notna(gdf_eval.loc[i, col_id]) else f"PR-{i+1:04d}"
-        nom_val = str(gdf_eval.loc[i, col_nom]).strip() if col_nom and pd.notna(gdf_eval.loc[i, col_nom]) else f"Predio {id_val}"
-        ver_val = str(gdf_eval.loc[i, col_ver]).strip() if col_ver and pd.notna(gdf_eval.loc[i, col_ver]) else str(puente.get("territorio") or "")
+        raw_nom = str(gdf_eval.loc[i, col_nom]).strip() if col_nom and pd.notna(gdf_eval.loc[i, col_nom]) else ""
+        if not raw_nom:
+            nom_val = f"Predio IGAC #{id_val[-6:]}"
+        elif raw_nom.replace("-", "").isdigit():
+            nom_val = f"Predio IGAC #{raw_nom}"
+        else:
+            nom_val = raw_nom
+
+        raw_ver = str(gdf_eval.loc[i, col_ver]).strip() if col_ver and pd.notna(gdf_eval.loc[i, col_ver]) else ""
+        if raw_ver and raw_ver.isdigit():
+            k_dig = raw_ver.zfill(3) if len(raw_ver) <= 3 else raw_ver
+            ver_val = mpio_lookup.get(k_dig) or mpio_lookup.get(raw_ver) or str(puente.get("territorio") or f"DANE {k_dig}")
+        elif raw_ver:
+            ver_val = raw_ver
+        else:
+            ver_val = str(puente.get("territorio") or "")
 
         filas.append({
             "Codigo_Predio": id_val,
@@ -645,15 +698,15 @@ def cruzar_puente_7cd_con_predios(
                 "ha_recarga_en_predios": 0.0,
                 "ha_humedal_en_predios": 0.0,
                 "n_predios_alerta_7c": 0,
+                "modo_score": modo_score,
                 "nota": f"Se evaluaron {len(g_eval_m)} predios, pero ninguno intersecta polígonos de Recarga GWP, Humedales HAND+TWI ni alertas 7C.",
             },
         )
 
     df_rank = pd.DataFrame(filas)
     gdf_out = gpd.GeoDataFrame(df_rank.copy(), geometry=geoms_4326_out, crs="EPSG:4326")
-    # Ordenar: primero elegibles nuevos por puntaje descendente, luego intervenidos
     df_rank["_ord_est"] = (df_rank["Estado_Gestion"] == "✅ Ya Intervenido").astype(int)
-    ord_idx = df_rank.sort_values(by=["_ord_est", "Score_SbN_PSA", "Recarga_GWP_ha"], ascending=[True, False, False]).index
+    ord_idx = df_rank.sort_values(by=["_ord_est", "Score_SbN_PSA", "Recarga_GWP_ha", "Area_Predio_ha"], ascending=[True, False, False, False]).index
     df_rank = df_rank.loc[ord_idx].drop(columns=["_ord_est"]).reset_index(drop=True)
     gdf_out = gdf_out.loc[ord_idx].reset_index(drop=True)
 
@@ -666,6 +719,7 @@ def cruzar_puente_7cd_con_predios(
         "ha_humedal_en_predios": round(float(df_rank["Humedal_HAND_ha"].sum()), 2),
         "n_predios_alerta_7c": int((df_rank["Knickpoints_7C"] > 0).sum()),
         "score_medio": round(float(df_rank["Score_SbN_PSA"].mean()), 1),
+        "modo_score": modo_score,
         "nota": "",
     }
     return df_rank, gdf_out, resumen
@@ -678,11 +732,6 @@ def construir_tarjeta_puente_arcoiris_html(
     puente: Dict[str, Any],
     nombre_territorio: str = "",
 ) -> str:
-    """
-    Genera una tarjeta ejecutiva compacta (HTML inline, sin dependencias externas)
-    para insertar en Portafolio Arcoíris (6E) y su ficha HTML->PDF cuando existan
-    resultados activos de Fase 7C y/o Fase 7D.
-    """
     if not puente or (not puente.get("fase_7c") and not puente.get("fase_7d")):
         return ""
 
@@ -731,16 +780,9 @@ def construir_reporte_ejecutivo_sbn_html(
     resumen: Dict[str, Any],
     nombre_territorio: str,
 ) -> str:
-    """
-    Construye un Reporte Ejecutivo autocontenido HTML -> PDF (CSS inline, SVG nativo,
-    @media print A4 horizontal/vertical limpio, cero dependencias externas CDN)
-    integrando Fases 7C + 7D + Priorización Predial SbN / PSA.
-    """
-    f7c = puente.get("fase_7c") or {}
-    f7d = puente.get("fase_7d") or {}
     fecha_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    modo_sc = str(resumen.get("modo_score") or "Integral 7C + 7D")
 
-    # Mini gráfico SVG nativo del Top 8 predios elegibles
     top_svg_rows = []
     if df_ranking is not None and not df_ranking.empty:
         df_top8 = df_ranking.head(8)
@@ -749,7 +791,7 @@ def construir_reporte_ejecutivo_sbn_html(
             sc = _safe_float(r.get("Score_SbN_PSA"))
             bw = max(6.0, (sc / 100.0) * 320.0)
             col_b = "#dc2626" if sc >= 65 else ("#ea580c" if sc >= 42 else "#0d9488")
-            lbl = _esc(f"{r.get('Nombre_Predio', '')} ({r.get('Codigo_Predio', '')})")[:38]
+            lbl = _esc(f"{r.get('Nombre_Predio', '')} · {r.get('Ubicacion', '')}")[:38]
             top_svg_rows.append(
                 f'<text x="4" y="{y_pos+11}" font-size="10.5" fill="#1e293b">{lbl}</text>'
                 f'<rect x="235" y="{y_pos}" width="{bw:.1f}" height="14" rx="3" fill="{col_b}"/>'
@@ -764,7 +806,6 @@ def construir_reporte_ejecutivo_sbn_html(
         + "</svg>"
     ) if top_svg_rows else ""
 
-    # Tabla HTML de los Top 25 predios
     tr_html: List[str] = []
     if df_ranking is not None and not df_ranking.empty:
         for idx, (_, r) in enumerate(df_ranking.head(25).iterrows(), 1):
@@ -773,6 +814,7 @@ def construir_reporte_ejecutivo_sbn_html(
                 f"<td>{idx}</td>"
                 f"<td><b>{_esc(r.get('Codigo_Predio'))}</b></td>"
                 f"<td>{_esc(r.get('Nombre_Predio'))}</td>"
+                f"<td>{_esc(r.get('Ubicacion'))}</td>"
                 f"<td>{_esc(r.get('Estado_Gestion'))}</td>"
                 f"<td><b>{_safe_float(r.get('Score_SbN_PSA')):.1f}</b></td>"
                 f"<td>{_safe_float(r.get('Area_Predio_ha')):.2f}</td>"
@@ -802,7 +844,7 @@ def construir_reporte_ejecutivo_sbn_html(
   .kpi .lbl {{ font-size: 0.72rem; color: #475569; text-transform: uppercase; letter-spacing: 0.03em; }}
   .kpi .val {{ font-size: 1.18rem; font-weight: 700; color: #0f172a; margin-top: 2px; }}
   h2 {{ font-size: 1.02rem; color: #0f766e; margin: 14px 0 6px 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 3px; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 0.76rem; margin-top: 6px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.74rem; margin-top: 6px; }}
   th {{ background: #0f172a; color: #ffffff; text-align: left; padding: 6px 7px; font-weight: 600; }}
   td {{ border-bottom: 1px solid #e2e8f0; padding: 5px 7px; vertical-align: top; }}
   tr:nth-child(even) {{ background: #f8fafc; }}
@@ -822,7 +864,7 @@ def construir_reporte_ejecutivo_sbn_html(
     </div>
     <div style="text-align:right;font-size:0.78rem;color:#475569;">
       <b>Generado:</b> {_esc(fecha_str)}<br/>
-      <b>Proyección métrica:</b> EPSG:3116 (MAGNA-SIRGAS)
+      <b>Modo Score:</b> {_esc(modo_sc)} · EPSG:3116
     </div>
   </div>
 
@@ -843,7 +885,7 @@ def construir_reporte_ejecutivo_sbn_html(
   <table>
     <thead>
       <tr>
-        <th>#</th><th>Código Predial</th><th>Predio</th><th>Estado</th><th>Score</th>
+        <th>#</th><th>Código IGAC</th><th>Predio</th><th>Municipio</th><th>Estado</th><th>Score</th>
         <th>Área (ha)</th><th>Recarga GWP</th><th>Humedal (ha)</th><th>Manant. / 7C</th><th>Acción Recomendada SbN / PSA</th>
       </tr>
     </thead>
@@ -854,7 +896,7 @@ def construir_reporte_ejecutivo_sbn_html(
 
   <div class="foot">
     <span>SIHCLI-POTER v2 · Puente Hidro-Geológico 7C/7D → Portafolio Arcoíris &amp; Toma de Decisiones</span>
-    <span>Fórmula Score SbN/PSA: 40% Recarga GWP + 35% Humedales HAND+TWI + 15% Manantiales + 10% Alertas 7C</span>
+    <span>Modo Score: {_esc(modo_sc)}</span>
   </div>
 </body>
 </html>"""
@@ -865,12 +907,12 @@ def exportar_ranking_predios_excel_bytes(
     resumen: Dict[str, Any],
     puente: Dict[str, Any],
 ) -> bytes:
-    """Genera libro Excel (.xlsx) con pestaña de Resumen Biofísico y Ranking Predial SbN/PSA."""
     buf = io.BytesIO()
     f7c = puente.get("fase_7c") or {}
     f7d = puente.get("fase_7d") or {}
     df_res = pd.DataFrame([
         {"Indicador": "Territorio", "Valor": puente.get("territorio", "")},
+        {"Indicador": "Modo Score aplicado", "Valor": resumen.get("modo_score", "")},
         {"Indicador": "Predios evaluados en unidad", "Valor": resumen.get("n_predios_evaluados", 0)},
         {"Indicador": "Predios elegibles nuevos (SbN/PSA)", "Valor": resumen.get("n_elegibles_nuevos", 0)},
         {"Indicador": "Predios ya intervenidos", "Valor": resumen.get("n_ya_intervenidos", 0)},
@@ -894,7 +936,6 @@ def render_puente_7cd_en_toma_decisiones(
     gdf_zona: Optional[gpd.GeoDataFrame],
     nombre_zona: str,
 ) -> None:
-    """Panel interactivo en Priorización Predial (09) que consume el Puente 7C/7D."""
     import streamlit as st
 
     puente = cargar_estado_puente_7cd(st.session_state, nombre_territorio_actual=nombre_zona)
@@ -926,7 +967,7 @@ def render_puente_7cd_en_toma_decisiones(
         rad_man = c_p1.slider("Radio influencia manantiales (m):", 50, 500, 200, 25, key="sbn_br_rad_man")
         rad_kp = c_p2.slider("Radio influencia knickpoints 7C (m):", 50, 600, 250, 25, key="sbn_br_rad_kp")
         slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Unidad")).strip("_")[:28] or "Unidad"
-        ck_res = f"sbn_bridge_res_{slug}_{puente.get('actualizado_en', '')}_{rad_man}_{rad_kp}"
+        ck_res = f"sbn_bridge_v2_{slug}_{puente.get('actualizado_en', '')}_{rad_man}_{rad_kp}"
 
         if c_p3.button(
             "🚀 Cruzar Zonas Críticas 7C/7D con Predios (Catastro + Ejecutados)",
@@ -953,6 +994,13 @@ def render_puente_7cd_en_toma_decisiones(
             st.warning(res_b.get("nota") or "No se encontraron intersecciones prediales.")
             return
 
+        if res_b.get("modo_score", "").startswith("Solo Fase 7C"):
+            st.info(
+                "ℹ️ **Modo Solo Fase 7C activo:** el índice `Score_SbN_PSA (0–100)` está normalizado por cercanía, "
+                "severidad $k_{sn}$ y densidad de *knickpoints*. Ejecuta también **Fase 7D (Humedales y Acuíferos)** en "
+                "`🍃 Biodiversidad` sobre esta unidad para sumar Recarga GWP y Humedales HAND+TWI al ranking."
+            )
+
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("🎯 Elegibles Nuevos", f"{res_b['n_elegibles_nuevos']:,}", f"de {res_b['n_predios_evaluados']:,} eval.")
         k2.metric("✅ Ya Intervenidos", f"{res_b['n_ya_intervenidos']:,}")
@@ -964,7 +1012,7 @@ def render_puente_7cd_en_toma_decisiones(
         df_show = df_rk[df_rk["Estado_Gestion"] != "✅ Ya Intervenido"].copy() if solo_nuevos else df_rk.copy()
         st.dataframe(df_show, width="stretch", hide_index=True)
 
-        # Visor Folium ligero con leyenda nativa Leaflet
+        # Visor Folium con mapas base 100% libres de API Key (OSM + OpenTopoMap + Satélite Esri)
         try:
             import folium
             from streamlit_folium import st_folium
@@ -973,10 +1021,30 @@ def render_puente_7cd_en_toma_decisiones(
             bounds = gdf_pr.total_bounds
             lat_c = 0.5 * (bounds[1] + bounds[3])
             lon_c = 0.5 * (bounds[0] + bounds[2])
-            m_b = folium.Map(location=[lat_c, lon_c], zoom_start=13, tiles="CartoDB positron", control_scale=True)
+            m_b = folium.Map(location=[lat_c, lon_c], zoom_start=13, tiles=None, control_scale=True)
+            folium.TileLayer(
+                tiles="OpenStreetMap",
+                name="🗺️ Callejero (OpenStreetMap)",
+                overlay=False,
+                control=True,
+                show=True,
+            ).add_to(m_b)
+            folium.TileLayer(
+                tiles="https://tile.opentopomap.org/{z}/{x}/{y}.png",
+                attr="© OpenTopoMap",
+                name="⛰️ Topográfico (OpenTopoMap)",
+                overlay=False,
+                control=True,
+                show=False,
+                max_zoom=17,
+            ).add_to(m_b)
             folium.TileLayer(
                 tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                attr="Esri", name="🛰️ Satélite (Esri)", overlay=False, control=True, show=False,
+                attr="Esri",
+                name="🛰️ Satélite (Esri)",
+                overlay=False,
+                control=True,
+                show=False,
             ).add_to(m_b)
 
             f7d = puente.get("fase_7d") or {}
@@ -1010,15 +1078,15 @@ def render_puente_7cd_en_toma_decisiones(
                 name="🎯 Predios Prioritarios SbN / PSA",
                 style_function=_st_pred,
                 tooltip=folium.GeoJsonTooltip(
-                    fields=["Codigo_Predio", "Nombre_Predio", "Estado_Gestion", "Score_SbN_PSA", "Recarga_GWP_ha", "Humedal_HAND_ha", "Accion_Recomendada"],
-                    aliases=["Código:", "Predio:", "Estado:", "Score SbN/PSA:", "Recarga GWP (ha):", "Humedal (ha):", "Acción:"],
+                    fields=["Codigo_Predio", "Nombre_Predio", "Ubicacion", "Estado_Gestion", "Score_SbN_PSA", "Recarga_GWP_ha", "Humedal_HAND_ha", "Accion_Recomendada"],
+                    aliases=["Código IGAC:", "Predio:", "Municipio:", "Estado:", "Score SbN/PSA:", "Recarga GWP (ha):", "Humedal (ha):", "Acción:"],
                 ),
             ).add_to(m_b)
 
             agregar_leyenda_dinamica_folium(
                 m_b,
                 titulo="Priorización Predial SbN / PSA",
-                subtitulo=str(nombre_zona),
+                subtitulo=f"{nombre_zona} · {res_b.get('modo_score', '')}",
                 secciones=[{
                     "titulo": "Predios y Zonas Biofísicas",
                     "match": "Predios Prioritarios",
@@ -1038,7 +1106,6 @@ def render_puente_7cd_en_toma_decisiones(
         except Exception as exc_m:
             st.caption(f"Visor cartográfico no disponible en esta vista ({exc_m}).")
 
-        # Exportaciones ejecutivas unificadas
         e1, e2, e3 = st.columns(3)
         e1.download_button(
             "🖨️ Reporte Ejecutivo SbN/PSA (HTML → PDF)",

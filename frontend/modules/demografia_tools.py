@@ -76,36 +76,93 @@ def render_motor_demografico(lugar_defecto="Antioquia"):
 # ====================================================================
 @st.cache_data(show_spinner="Cargando Parquet DANE en Memoria...")
 def cargar_datos_dane_crudos():
-    url_parquet = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/sihcli_maestros/Poblacion_Colombia_1985_2042_Optimizado.parquet" 
-    try:
-        df = pd.read_parquet(url_parquet)
-        columnas_base = {'DPNOM': 'depto_nom', 'DPMP': 'municipio', 'AÑO': 'año', 'AREA_GEOGRAFICA': 'area_geografica'}
-        for col_orig in df.columns:
-            col_upper = str(col_orig).strip().upper()
-            if col_upper in columnas_base:
-                df = df.rename(columns={col_orig: columnas_base[col_upper]})
-                
-        df.columns = df.columns.str.lower()
-        if 'depto_nom' in df.columns: df['dpto_norm'] = df['depto_nom'].apply(normalizar_texto)
-        if 'municipio' in df.columns: df['mun_norm'] = df['municipio'].apply(normalizar_texto)
-            
-        if 'area_geografica' in df.columns:
-            def clasificar_dane(x):
-                x = str(x).lower()
-                if 'cabecera' in x or 'urban' in x: return 'urbana'
-                if 'rural' in x or 'centros' in x or 'resto' in x: return 'rural'
-                return 'total'
-            df['area_geografica'] = df['area_geografica'].apply(clasificar_dane)
-        return df
-    except Exception as e:
-        return pd.DataFrame()
+    # ⚡ PASO 3 FIX: CACHE DISCO PARQUET DANE PRE-NORMALIZADO (MODO OFFLINE)
+    import os
+    import time
+    import requests
+    from io import BytesIO
 
+    url_parquet = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/sihcli_maestros/Poblacion_Colombia_1985_2042_Optimizado.parquet"
+    cache_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        ".cache_aleph_poligonos",
+    )
+    os.makedirs(cache_dir, exist_ok=True)
+    p_norm = os.path.join(cache_dir, "dane_poblacion_1985_2042_norm.parquet")
+    ttl_s = 30.0 * 86400.0
+
+    # 1) Lectura ultrarrápida desde SSD local ya pre-normalizado (< 0.1 s, 0 bytes red)
+    if os.path.isfile(p_norm) and os.path.getsize(p_norm) > 1024:
+        if (time.time() - os.path.getmtime(p_norm)) <= ttl_s:
+            try:
+                df_c = pd.read_parquet(p_norm)
+                if df_c is not None and not df_c.empty:
+                    return df_c
+            except Exception:
+                pass
+
+    # 2) Descarga HTTP con timeout estricto + normalización única vectorizada + guardado atómico
+    try:
+        resp = requests.get(url_parquet, timeout=30)
+        if resp.status_code == 200 and len(resp.content) > 1024:
+            df = pd.read_parquet(BytesIO(resp.content))
+            columnas_base = {'DPNOM': 'depto_nom', 'DPMP': 'municipio', 'AÑO': 'año', 'AREA_GEOGRAFICA': 'area_geografica'}
+            for col_orig in df.columns:
+                col_upper = str(col_orig).strip().upper()
+                if col_upper in columnas_base:
+                    df = df.rename(columns={col_orig: columnas_base[col_upper]})
+
+            df.columns = df.columns.str.lower()
+            if 'depto_nom' in df.columns:
+                _u_dp = {v: normalizar_texto(v) for v in df['depto_nom'].dropna().unique()}
+                df['dpto_norm'] = df['depto_nom'].map(_u_dp).fillna('')
+            if 'municipio' in df.columns:
+                _u_mn = {v: normalizar_texto(v) for v in df['municipio'].dropna().unique()}
+                df['mun_norm'] = df['municipio'].map(_u_mn).fillna('')
+
+            if 'area_geografica' in df.columns:
+                def clasificar_dane(x):
+                    x = str(x).lower()
+                    if 'cabecera' in x or 'urban' in x: return 'urbana'
+                    if 'rural' in x or 'centros' in x or 'resto' in x: return 'rural'
+                    return 'total'
+                _u_ar = {v: clasificar_dane(v) for v in df['area_geografica'].dropna().unique()}
+                df['area_geografica'] = df['area_geografica'].map(_u_ar).fillna('total')
+
+            try:
+                tmp_p = p_norm + ".tmp"
+                df.to_parquet(tmp_p, compression="snappy", index=False)
+                os.replace(tmp_p, p_norm)
+            except Exception:
+                pass
+            return df
+    except Exception:
+        pass
+
+    # 3) Respaldo offline: servir copia local aunque haya superado el TTL de 30 días
+    if os.path.isfile(p_norm) and os.path.getsize(p_norm) > 1024:
+        try:
+            return pd.read_parquet(p_norm)
+        except Exception:
+            pass
+    return pd.DataFrame()
 # 🚀 NUEVO: CEREBRO DE PROPORCIONES (CACHÉ)
 @st.cache_data(show_spinner=False)
 def cargar_proporciones_cuencas():
+    # ⚡ PASO 3 FIX: CACHE DISCO PROPORCIONES CUENCAS CSV (MODO OFFLINE)
+    import os, time, requests
     url_prop = "https://ldunpssoxvifemoyeuac.supabase.co/storage/v1/object/public/sihcli_maestros/cuencas_mpios_proporcion.csv"
+    _cdir_p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".cache_aleph_poligonos")
+    os.makedirs(_cdir_p, exist_ok=True)
+    _p_csv = os.path.join(_cdir_p, "cuencas_mpios_proporcion.csv")
     try:
-        df_prop = pd.read_csv(url_prop, sep=';', encoding='utf-8')
+        if not (os.path.isfile(_p_csv) and os.path.getsize(_p_csv) > 100 and (time.time() - os.path.getmtime(_p_csv)) <= 30.0 * 86400.0):
+            _rp = requests.get(url_prop, timeout=20)
+            if _rp.status_code == 200 and len(_rp.content) > 100:
+                with open(_p_csv + ".tmp", "wb") as _fp:
+                    _fp.write(_rp.content)
+                os.replace(_p_csv + ".tmp", _p_csv)
+        df_prop = pd.read_csv(_p_csv, sep=";", encoding="utf-8") if os.path.isfile(_p_csv) else pd.read_csv(url_prop, sep=";", encoding="utf-8")
         df_prop.columns = [c.strip() for c in df_prop.columns]
         
         def limpiar_cuenca(texto):
