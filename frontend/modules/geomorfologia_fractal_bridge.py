@@ -84,12 +84,18 @@ def _norm_txt(val: Any) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _render_folium_html_seguro(mapa_folium: Any, height: int = 510) -> None:
+def _render_folium_html_seguro(
+    mapa_folium: Any,
+    height: int = 510,
+    bounds_fit: Optional[List[List[float]]] = None,
+) -> None:
     """
     Renderiza un mapa Folium en un iframe autocontenido al 100% de ancho mediante
-    `streamlit.components.v1.html`. Evita que los mapas desaparezcan dentro de pestañas
-    o columnas (bug clásico de `st_folium` en contenedores dinámicos) y evita reruns al hacer zoom.
+    `streamlit.components.v1.html`, con un `ResizeObserver` ligero que re-ejecuta
+    `invalidateSize()` y `fitBounds()` en cuanto la pestaña se hace visible (evita
+    tanto los recuadros en blanco como el sobre-zoom inicial a nivel 18).
     """
+    import json
     import streamlit.components.v1 as components
 
     raw_html = mapa_folium.get_root().render()
@@ -103,7 +109,44 @@ def _render_folium_html_seguro(mapa_folium: Any, height: int = 510) -> None:
         raw_html = raw_html.replace("</head>", css_fix + "</head>", 1)
     else:
         raw_html = css_fix + raw_html
+
+    if bounds_fit is not None:
+        b_json = json.dumps(bounds_fit)
+        js_fit = (
+            "<script>"
+            "(function(){"
+            "var _b = " + b_json + ";"
+            "var _fitted = false;"
+            "function _findMap(){"
+            "  for (var k in window){ try { if (window[k] && window[k] instanceof L.Map) return window[k]; } catch(e){} }"
+            "  return null;"
+            "}"
+            "function _applyFit(){"
+            "  if (_fitted) return;"
+            "  var mp = _findMap();"
+            "  if (!mp) return;"
+            "  var el = mp.getContainer();"
+            "  if (el && el.offsetWidth > 60 && el.offsetHeight > 60){"
+            "    mp.invalidateSize(true);"
+            "    mp.fitBounds(_b, {padding:[18,18], animate:false});"
+            "    _fitted = true;"
+            "  }"
+            "}"
+            "window.addEventListener('load', function(){ setTimeout(_applyFit, 120); setTimeout(_applyFit, 450); });"
+            "if (typeof ResizeObserver !== 'undefined'){"
+            "  var ro = new ResizeObserver(function(){ _applyFit(); });"
+            "  ro.observe(document.documentElement);"
+            "}"
+            "})();"
+            "</script>"
+        )
+        if "</body>" in raw_html:
+            raw_html = raw_html.replace("</body>", js_fit + "</body>", 1)
+        else:
+            raw_html = raw_html + js_fit
+
     components.html(raw_html, height=int(height), scrolling=False)
+
 
 
 # ==============================================================================
@@ -728,21 +771,87 @@ def _array_a_geotiff_bytes(
 # ==============================================================================
 # 4. TAB 1 PRO: TERRENO 3D Y CURVAS DE NIVEL
 # ==============================================================================
+def _obtener_geologia_en_sesion(gdf_zona: Any, nombre_zona: str, servicio: str = "sgc_antioquia_ucg") -> Tuple[Any, str]:
+    """Recupera la capa geológica SGC desde `st.session_state` o desde el motor con caché SSD."""
+    import streamlit as st
+    from modules.geomorfologia_geologia_engine import cargar_geologia_sgc_territorio
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
+    k_gdf = f"sihcli_geo_sgc_{slug}"
+    k_fnt = f"sihcli_geo_fuente_{slug}"
+    g_mem = st.session_state.get(k_gdf)
+    if g_mem is not None and not g_mem.empty:
+        return g_mem, str(st.session_state.get(k_fnt) or "Geología SGC (sesión)")
+    g_new, f_new = cargar_geologia_sgc_territorio(gdf_zona, nombre_zona, servicio=servicio)
+    if g_new is not None and not g_new.empty:
+        st.session_state[k_gdf] = g_new
+        st.session_state[k_fnt] = f_new
+    return g_new, f_new
+
+
+def _extraer_lineas_contacto_px(
+    gdf_geo: Any,
+    transform: Any,
+    arr_shape: Tuple[int, int],
+    step: int = 1,
+) -> Tuple[List[Optional[float]], List[Optional[float]]]:
+    """Convierte bordes de polígonos geológicos a coordenadas `(x_col, y_row_flipped)` de Heatmap."""
+    if gdf_geo is None or gdf_geo.empty or transform is None:
+        return [], []
+    h_full, _ = arr_shape
+    h_vis = int(math.ceil(h_full / float(step)))
+    inv_tf = ~transform
+    xs_out: List[Optional[float]] = []
+    ys_out: List[Optional[float]] = []
+
+    def _add_coords(coords) -> None:
+        pts = list(coords)
+        if len(pts) < 2:
+            return
+        for lon, lat in pts:
+            col_f, row_f = inv_tf * (float(lon), float(lat))
+            xs_out.append(col_f / float(step))
+            ys_out.append((h_vis - 1) - (row_f / float(step)))
+        xs_out.append(None)
+        ys_out.append(None)
+
+    for geom in gdf_geo.geometry:
+        if geom is None or geom.is_empty:
+            continue
+        try:
+            g_s = geom.simplify(0.00025, preserve_topology=True)
+        except Exception:
+            g_s = geom
+        gt = g_s.geom_type
+        if gt == "Polygon":
+            _add_coords(g_s.exterior.coords)
+        elif gt == "MultiPolygon":
+            for p in g_s.geoms:
+                _add_coords(p.exterior.coords)
+    return xs_out, ys_out
+
+
 def render_tab_3d_pro(
     nombre_zona: str,
     arr_elevacion: np.ndarray,
     meta: Dict[str, Any],
     transform: Any,
     factor: int = 1,
+    gdf_zona: Optional[Any] = None,
 ) -> None:
-    """Renderiza `🗺️ 3D` con estética Pro, controles calibrados y exportación robusta de curvas."""
+    """
+    Renderiza `🗺️ 3D` con drapeado conmutable de **Geología Oficial SGC**, **Amenaza Mov. en Masa 100K**,
+    **Geoformas TPI** y **Pendientes IGAC** directamente sobre el relieve 3D, más red de drenaje en 3D.
+    """
     import gc
     import geopandas as gpd
     import plotly.graph_objects as go
     import rasterio.transform
     import streamlit as st
+    from rasterio.transform import Affine
     from shapely.geometry import LineString
 
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
     dx_m, dy_m = _estimar_tamano_pixel_xy_m(meta, arr_elevacion.shape)
     px_m = 0.5 * (dx_m + dy_m)
     valid = np.isfinite(arr_elevacion) & (arr_elevacion > -500.0) & (arr_elevacion < 9000.0)
@@ -751,29 +860,56 @@ def render_tab_3d_pro(
     z_mean = float(np.nanmean(arr_elevacion[valid])) if valid.any() else 50.0
     area_ha = int(np.count_nonzero(valid)) * (dx_m * dy_m) / 10000.0
 
-    st.markdown(f'<div class="geo-sec-hdr">🗺️ Modelo Digital de Elevación 3D y Curvas de Nivel — {_esc(nombre_zona)}</div>', unsafe_allow_html=True)
-    st.caption("Explora el relieve en tres dimensiones con exageración vertical calibrada y genera automáticamente curvas de nivel vectoriales (GeoJSON) para el Centro de Descargas.")
+    st.markdown(f'<div class="geo-sec-hdr">🗺️ Modelo Digital de Elevación 3D, Geología Drapeada y Curvas — {_esc(nombre_zona)}</div>', unsafe_allow_html=True)
+    st.caption(
+        "Explora el relieve en 3D con exageración vertical calibrada, activa la **Geología Oficial SGC drapeada sobre la montaña** "
+        "(con nombre litológico y edad al pasar el cursor) y exporta curvas de nivel vectoriales."
+    )
 
-    c1, c2 = st.columns([1.0, 3.2])
+    c1, c2 = st.columns([1.05, 3.15])
     with c1:
         st.markdown(
             """
             <div class="geo-panel-card" style="--accent:#0f766e;">
-              <div class="geo-panel-title">🎛️ Parámetros del Modelo 3D</div>
-              <div class="geo-panel-desc">Ajusta la escala vertical, paleta hipsométrica y equidistancia de curvas.</div>
+              <div class="geo-panel-title">🎛️ Parámetros y Piel del Terreno 3D</div>
+              <div class="geo-panel-desc">Activa la geología SGC o cambia el recubrimiento temático sobre el relieve.</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        exag = st.slider("Exageración Vertical:", 0.5, 5.0, 1.8, 0.1, key="z_exag")
-        escala_color = st.selectbox(
-            "🎨 Paleta Altitudinal:",
-            options=["Earth", "Viridis", "Turbo", "Oryel", "IceFire", "Magma", "Cividis", "haline", "deep"],
-            index=0,
-            key="color_3d",
+        activar_geo_3d = st.toggle(
+            "🪨 Activar Geología SGC en 3D",
+            value=False,
+            key=f"toggle_geo_3d_{slug}",
+            help="Proyecta las unidades geológicas oficiales del SGC directamente sobre el terreno 3D con tooltip litológico.",
         )
+
+        opciones_piel = [
+            "🏔️ Hipsometría (Elevación)",
+            "🪨 Geología SGC (Unidades Litológicas)",
+            "⚠️ Amenaza Mov. Masa SGC 100K",
+            "⛰️ Geoformas TPI (Weiss)",
+            "📐 Pendientes Reales (°)",
+        ]
+        if activar_geo_3d:
+            piel_sel = "🪨 Geología SGC (Unidades Litológicas)"
+        else:
+            piel_sel = st.selectbox("🎨 Capa temática 3D:", options=opciones_piel, index=0, key=f"piel_3d_{slug}")
+
+        exag = st.slider("Exageración Vertical:", 0.5, 5.0, 1.8, 0.1, key="z_exag")
+        escala_color = "Earth"
+        if piel_sel == "🏔️ Hipsometría (Elevación)":
+            escala_color = st.selectbox(
+                "🎨 Paleta Altitudinal:",
+                options=["Earth", "Viridis", "Turbo", "Oryel", "IceFire", "Magma", "Cividis", "haline", "deep"],
+                index=0,
+                key="color_3d",
+            )
+
         ver_curvas = st.toggle("Ver Curvas de Nivel", value=True, key="toggle_curvas_3d")
         intervalo_curvas = st.select_slider("Intervalo de curvas (m):", options=[10, 25, 50, 100, 200], value=50, key="int_curvas_3d")
+        ver_rios_3d = st.toggle("🌊 Proyectar Red de Drenaje en 3D", value=False, key=f"rios_3d_{slug}")
+        ver_corte_3d = st.toggle("✂️ Proyectar Corte A–A' en 3D", value=False, key=f"corte_3d_{slug}", help="Dibuja sobre el relieve 3D la línea del corte activo en Geología Dinámica (o el corte central W–E).")
 
         st.markdown(
             f"""
@@ -793,31 +929,235 @@ def render_tab_3d_pro(
 
     with c2:
         arr_3d = arr_elevacion[::factor, ::factor]
+        h_3d, w_3d = arr_3d.shape
+        tf_3d = Affine(transform.a * factor, transform.b, transform.c, transform.d, transform.e * factor, transform.f) if (transform is not None and factor > 1) else transform
+
         contours_conf = dict(
             z=dict(
                 show=ver_curvas,
                 start=z_min,
                 end=z_max,
                 size=intervalo_curvas,
-                color="rgba(255,255,255,0.72)",
+                color="rgba(255,255,255,0.65)",
                 usecolormap=False,
                 project_z=False,
             )
         )
-        fig = go.Figure(
-            data=[
-                go.Surface(
-                    z=arr_3d,
-                    colorscale=escala_color,
-                    contours=contours_conf,
-                    name="Terreno",
-                    colorbar=dict(title="Altitud (m)", len=0.72, thickness=14, x=1.01),
-                    hovertemplate="Altitud: %{z:,.0f} msnm<extra></extra>",
-                )
-            ]
-        )
 
-        # Extracción robusta de curvas vectoriales compatible con Matplotlib 3.7 y 3.8+
+        surf_kwargs: Dict[str, Any] = dict(
+            z=arr_3d,
+            colorscale=escala_color,
+            contours=contours_conf,
+            name="Terreno",
+            colorbar=dict(title="Altitud (m)", len=0.72, thickness=14, x=1.01),
+            hovertemplate="Altitud: %{z:,.0f} msnm<extra></extra>",
+        )
+        leyenda_geo_chips: List[Dict[str, Any]] = []
+        titulo_3d = f"Superficie Topográfica 3D — {nombre_zona}"
+
+        if "Geología SGC" in piel_sel and gdf_zona is not None and not gdf_zona.empty:
+            from modules.geomorfologia_geologia_engine import (
+                obtener_textura_wms_sgc_para_3d,
+                rasterizar_geologia_en_dem,
+            )
+
+            with st.spinner("🪨 Drapeando Geología Oficial SGC sobre el relieve 3D..."):
+                gdf_geo, fuente_g = _obtener_geologia_en_sesion(gdf_zona, nombre_zona)
+                rast = rasterizar_geologia_en_dem(gdf_geo, (h_3d, w_3d), tf_3d, crs_dem=meta.get("crs", "EPSG:4326")) if (gdf_geo is not None and not gdf_geo.empty) else {"ok": False}
+
+                if rast.get("ok"):
+                    sc_3d = np.where(np.isfinite(arr_3d), rast["surfacecolor"], np.nan)
+                    surf_kwargs.update({
+                        "surfacecolor": sc_3d,
+                        "colorscale": rast["colorscale"],
+                        "cmin": rast["cmin"],
+                        "cmax": rast["cmax"],
+                        "showscale": False,
+                        "customdata": rast["hover_grid"],
+                        "hovertemplate": "<b>Altitud:</b> %{z:,.0f} msnm<br><b>Roca:</b> %{customdata}<extra></extra>",
+                    })
+                    leyenda_geo_chips = rast["unidades"]
+                    titulo_3d = f"Terreno 3D + Geología Oficial SGC — {nombre_zona}"
+                else:
+                    g4 = gdf_zona.to_crs(epsg=4326) if (gdf_zona.crs and gdf_zona.crs.to_epsg() != 4326) else gdf_zona
+                    tex = obtener_textura_wms_sgc_para_3d(tuple(g4.total_bounds), (h_3d, w_3d), tipo="mgc_2023")
+                    if tex.get("ok"):
+                        surf_kwargs.update({
+                            "surfacecolor": np.where(np.isfinite(arr_3d), tex["surfacecolor"], np.nan),
+                            "colorscale": tex["colorscale"],
+                            "cmin": tex["cmin"],
+                            "cmax": tex["cmax"],
+                            "showscale": False,
+                        })
+                        titulo_3d = f"Terreno 3D + Mapa Geológico WMS SGC V2023 — {nombre_zona}"
+
+        elif "Amenaza Mov. Masa" in piel_sel and gdf_zona is not None and not gdf_zona.empty:
+            from modules.geomorfologia_geologia_engine import (
+                cargar_amenaza_mov_masa_sgc_100k,
+                rasterizar_amenaza_mm_en_dem,
+            )
+
+            with st.spinner("⚠️ Drapeando Amenaza Oficial por Movimientos en Masa SGC 100K en 3D..."):
+                k_mm3 = f"sihcli_mm100k_sgc_{slug}"
+                gdf_mm3 = st.session_state.get(k_mm3)
+                if gdf_mm3 is None:
+                    gdf_mm3, _ = cargar_amenaza_mov_masa_sgc_100k(gdf_zona, nombre_zona)
+                    st.session_state[k_mm3] = gdf_mm3
+                rast_mm = (
+                    rasterizar_amenaza_mm_en_dem(gdf_mm3, (h_3d, w_3d), tf_3d, crs_dem=meta.get("crs", "EPSG:4326"))
+                    if (gdf_mm3 is not None and not gdf_mm3.empty)
+                    else {"ok": False}
+                )
+                if rast_mm.get("ok"):
+                    surf_kwargs.update({
+                        "surfacecolor": np.where(np.isfinite(arr_3d), rast_mm["surfacecolor"], np.nan),
+                        "colorscale": rast_mm["colorscale"],
+                        "cmin": rast_mm["cmin"],
+                        "cmax": rast_mm["cmax"],
+                        "showscale": False,
+                        "customdata": rast_mm["hover_grid"],
+                        "hovertemplate": "<b>Altitud:</b> %{z:,.0f} msnm<br><b>%{customdata}</b><extra></extra>",
+                    })
+                    leyenda_geo_chips = rast_mm["clases"]
+                    titulo_3d = f"Terreno 3D + Amenaza Oficial Movimientos en Masa SGC 100K — {nombre_zona}"
+                else:
+                    # Respaldo calibrado en 5 categorías SGC (Muy Baja -> Muy Alta) usando Pendiente + TRI
+                    slp_mm, _, _ = calcular_pendiente_real_deg(arr_3d, meta={**meta, "transform": tf_3d})
+                    gf_mm = calcular_geoformas_tpi_y_tri(arr_3d, meta={**meta, "transform": tf_3d}, radio_celdas=5)
+                    tri_mm = gf_mm["tri_arr"] if (gf_mm.get("ok") and gf_mm["tri_arr"].shape == arr_3d.shape) else np.zeros_like(arr_3d)
+                    score_mm = np.clip((np.nan_to_num(slp_mm, nan=0.0) / 35.0) * 0.65 + (np.nan_to_num(tri_mm, nan=0.0) / 60.0) * 0.35, 0.0, 1.2)
+                    cls_mm = np.where(
+                        ~np.isfinite(arr_3d), np.nan,
+                        np.where(score_mm >= 0.82, 5.0, np.where(score_mm >= 0.58, 4.0, np.where(score_mm >= 0.36, 3.0, np.where(score_mm >= 0.18, 2.0, 1.0))))
+                    )
+                    cs_mm = [
+                        [0.00, "#15803d"], [0.20, "#15803d"],
+                        [0.20, "#84cc16"], [0.40, "#84cc16"],
+                        [0.40, "#facc15"], [0.60, "#facc15"],
+                        [0.60, "#f97316"], [0.80, "#f97316"],
+                        [0.80, "#b91c1c"], [1.00, "#b91c1c"],
+                    ]
+                    surf_kwargs.update({
+                        "surfacecolor": cls_mm,
+                        "colorscale": cs_mm,
+                        "cmin": 1.0,
+                        "cmax": 5.0,
+                        "colorbar": dict(
+                            title="Susceptibilidad",
+                            len=0.72,
+                            thickness=14,
+                            tickvals=[1.4, 2.2, 3.0, 3.8, 4.6],
+                            ticktext=["Muy Baja", "Baja", "Media", "Alta", "Muy Alta"],
+                        ),
+                        "hovertemplate": "Altitud: %{z:,.0f} m<br>Clase Amenaza: %{surfacecolor:.0f}/5<extra></extra>",
+                    })
+                    titulo_3d = f"Terreno 3D + Susceptibilidad Mov. en Masa (Pend.+TRI · escala SGC) — {nombre_zona}"
+
+        elif "Geoformas TPI" in piel_sel:
+            res_gf3 = calcular_geoformas_tpi_y_tri(arr_3d, meta={**meta, "transform": tf_3d}, radio_celdas=5, umbral_planicie_deg=6.0)
+            if res_gf3.get("ok"):
+                g_vis = np.where(res_gf3["geo_cls"] == 0, np.nan, res_gf3["geo_cls"].astype(float))
+                cs_gf = [
+                    [0.00, "#1d4ed8"], [0.16, "#1d4ed8"],
+                    [0.17, "#0d9488"], [0.33, "#0d9488"],
+                    [0.34, "#84cc16"], [0.50, "#84cc16"],
+                    [0.51, "#eab308"], [0.66, "#eab308"],
+                    [0.67, "#f97316"], [0.83, "#f97316"],
+                    [0.84, "#b91c1c"], [1.00, "#b91c1c"],
+                ]
+                surf_kwargs.update({
+                    "surfacecolor": g_vis,
+                    "colorscale": cs_gf,
+                    "cmin": 1,
+                    "cmax": 6,
+                    "colorbar": dict(
+                        title="Geoforma",
+                        len=0.72,
+                        thickness=14,
+                        tickvals=[1.4, 2.2, 3.0, 3.9, 4.7, 5.6],
+                        ticktext=["Valle", "Lad. Baja", "Planicie", "Lad. Media", "Lad. Alta", "Filo/Cresta"],
+                    ),
+                })
+                titulo_3d = f"Terreno 3D + Geoformas TPI (Weiss) — {nombre_zona}"
+
+        elif "Pendientes Reales" in piel_sel:
+            slp_3d, _, _ = calcular_pendiente_real_deg(arr_3d, meta={**meta, "transform": tf_3d})
+            surf_kwargs.update({
+                "surfacecolor": slp_3d,
+                "colorscale": "Turbo",
+                "cmin": 0.0,
+                "cmax": 45.0,
+                "colorbar": dict(title="Pendiente (°)", len=0.72, thickness=14),
+                "hovertemplate": "Altitud: %{z:,.0f} m<br>Pendiente: %{surfacecolor:.1f}°<extra></extra>",
+            })
+            titulo_3d = f"Terreno 3D + Pendientes Reales IGAC (°) — {nombre_zona}"
+
+        fig = go.Figure(data=[go.Surface(**surf_kwargs)])
+
+        if ver_rios_3d:
+            gdf_r = st.session_state.get("gdf_rios")
+            if gdf_r is not None and not gdf_r.empty and tf_3d is not None:
+                try:
+                    inv_tf3 = ~tf_3d
+                    r43 = gdf_r.to_crs(epsg=4326) if (gdf_r.crs and gdf_r.crs.to_epsg() != 4326) else gdf_r
+                    rx, ry, rz = [], [], []
+                    z_off = max(14.0, 0.012 * (z_max - z_min))
+                    for geom in r43.geometry:
+                        if geom is None or geom.is_empty:
+                            continue
+                        lns = [geom] if geom.geom_type == "LineString" else (list(geom.geoms) if geom.geom_type == "MultiLineString" else [])
+                        for ln in lns:
+                            for lon, lat in ln.coords:
+                                cf, rf = inv_tf3 * (float(lon), float(lat))
+                                ci, ri = int(round(cf)), int(round(rf))
+                                if 0 <= ri < h_3d and 0 <= ci < w_3d and np.isfinite(arr_3d[ri, ci]):
+                                    rx.append(cf)
+                                    ry.append(rf)
+                                    rz.append(float(arr_3d[ri, ci]) + z_off)
+                            rx.append(None); ry.append(None); rz.append(None)
+                    if rx:
+                        fig.add_trace(go.Scatter3d(
+                            x=rx, y=ry, z=rz, mode="lines",
+                            line=dict(color="#0284c7", width=3.5),
+                            name="Red de Drenaje 3D",
+                            hoverinfo="skip",
+                        ))
+                except Exception:
+                    pass
+
+        if ver_corte_3d and tf_3d is not None:
+            corte_mem = st.session_state.get(f"sihcli_corte_activo_{slug}")
+            if not (corte_mem and corte_mem.get("ok")):
+                from modules.geomorfologia_geologia_engine import calcular_corte_topografico_geologico
+                g_c3d = st.session_state.get(f"sihcli_geo_sgc_{slug}")
+                corte_mem = calcular_corte_topografico_geologico(arr_elevacion, transform, meta, g_c3d, direccion="Oeste → Este (W–E)", posicion_pct=50.0)
+            if corte_mem and corte_mem.get("ok"):
+                try:
+                    inv_c3 = ~tf_3d
+                    cx3, cy3, cz3 = [], [], []
+                    z_lift = max(24.0, 0.022 * (z_max - z_min))
+                    for lo_c, la_c, ze_c in zip(corte_mem["lons"], corte_mem["lats"], corte_mem["elev_m"]):
+                        cf, rf = inv_c3 * (float(lo_c), float(la_c))
+                        if 0 <= cf <= w_3d - 1 and 0 <= rf <= h_3d - 1 and np.isfinite(ze_c):
+                            cx3.append(cf); cy3.append(rf); cz3.append(float(ze_c) + z_lift)
+                    if len(cx3) >= 2:
+                        fig.add_trace(go.Scatter3d(
+                            x=cx3, y=cy3, z=cz3, mode="lines",
+                            line=dict(color="#dc2626", width=6.5),
+                            name="Corte Geológico A — A'",
+                            hoverinfo="skip",
+                        ))
+                        fig.add_trace(go.Scatter3d(
+                            x=[cx3[0], cx3[-1]], y=[cy3[0], cy3[-1]], z=[cz3[0] + z_lift, cz3[-1] + z_lift],
+                            mode="markers+text", text=["A", "A'"], textposition="top center",
+                            marker=dict(size=7, color=["#059669", "#dc2626"], line=dict(color="#ffffff", width=2)),
+                            textfont=dict(size=14, color="#0f172a"),
+                            name="Extremos A / A'",
+                            hoverinfo="skip",
+                        ))
+                except Exception:
+                    pass
+
         if ver_curvas:
             try:
                 import matplotlib
@@ -850,10 +1190,9 @@ def render_tab_3d_pro(
             except Exception:
                 pass
 
-        h_3d, w_3d = arr_3d.shape
         ratio_xy = max(0.55, min(1.8, float(w_3d) / max(1.0, float(h_3d))))
         fig.update_layout(
-            title=f"Superficie Topográfica 3D — {nombre_zona}",
+            title=titulo_3d,
             autosize=True,
             height=640,
             scene=dict(
@@ -868,8 +1207,25 @@ def render_tab_3d_pro(
             margin=dict(l=0, r=10, b=0, t=38),
         )
         st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+
+        if leyenda_geo_chips:
+            chips_html = "".join(
+                f"<span style='display:inline-flex;align-items:center;gap:5px;background:#f8fafc;"
+                f"border:1px solid #cbd5e1;border-radius:999px;padding:2px 9px;font-size:0.75rem;margin:2px;'>"
+                f"<span style='width:10px;height:10px;border-radius:2px;background:{_esc(u['color_hex'])};display:inline-block;border:1px solid #334155;'></span>"
+                f"<b>{_esc(u['simbolo'])}</b> · {_esc(u['unidad_lito'][:26])} ({u['pct_area']:.1f}%)</span>"
+                for u in leyenda_geo_chips[:14]
+            )
+            st.markdown(
+                f"<div style='padding:8px 10px;background:#ffffff;border:1px solid #e2e8f0;border-radius:9px;margin-top:4px;'>"
+                f"<div style='font-size:0.76rem;font-weight:700;color:#0f172a;margin-bottom:4px;'>🪨 Leyenda Geológica Drapeada en 3D (SGC):</div>"
+                f"<div style='display:flex;flex-wrap:wrap;'>{chips_html}</div></div>",
+                unsafe_allow_html=True,
+            )
+
         del fig, arr_3d
         gc.collect()
+
 
 
 # ==============================================================================
@@ -926,19 +1282,25 @@ def render_tab_pendientes_pro(
     arr_elevacion: np.ndarray,
     meta: Dict[str, Any],
     factor: int = 1,
+    gdf_zona: Optional[Any] = None,
+    transform: Optional[Any] = None,
 ) -> None:
-    """Renderiza `📐 Pendientes` con cálculo métrico exacto y clasificación IGAC/FAO."""
+    """Renderiza `📐 Pendientes` con escala métrica exacta, clases IGAC/FAO y switch de Geología SGC."""
     import plotly.graph_objects as go
     import streamlit as st
 
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
     res = clasificar_pendientes_igac(arr_elevacion, meta=meta)
     if not res.get("ok"):
         st.warning("No se pudieron calcular las pendientes reales sobre este DEM.")
         return
 
     st.session_state["slope_real_deg"] = res["slope_real"]
+    tf_use = transform if transform is not None else (meta.get("transform") if meta else None)
 
-    st.markdown(f'<div class="geo-sec-hdr">📐 Análisis de Pendientes y Clasificación IGAC/FAO — {_esc(nombre_zona)}</div>', unsafe_allow_html=True)
+    c_hdr1, c_hdr2 = st.columns([2.4, 1.0])
+    c_hdr1.markdown(f'<div class="geo-sec-hdr">📐 Análisis de Pendientes y Clasificación IGAC/FAO — {_esc(nombre_zona)}</div>', unsafe_allow_html=True)
+    ver_geo_pend = c_hdr2.toggle("🪨 Superponer Geología SGC", value=False, key=f"toggle_geo_pend_{slug}")
     st.caption(f"Cálculo topográfico con resolución métrica calibrada ({res['pixel_size_m']:.0f} m/px · área total {res['area_total_ha']:,.0f} ha).")
 
     k1, k2, k3, k4 = st.columns(4)
@@ -955,6 +1317,11 @@ def render_tab_pendientes_pro(
         diag = f"Territorio predominantemente suave a plano (pendiente media <b>{res['s_mean_deg']:.1f}° / {res['s_mean_pct']:.1f}%</b>) con <b>{res['pct_plano_suave']:.1f}%</b> por debajo de 7°: propicio para regulación hídrica y atención a encharcamiento/TWI."
     st.markdown(f'<div class="geo-banner-diag"><b>Diagnóstico Topográfico:</b> {diag}</div>', unsafe_allow_html=True)
 
+    gdf_geo_p = None
+    if ver_geo_pend and gdf_zona is not None and not gdf_zona.empty:
+        with st.spinner("🪨 Cargando contactos geológicos SGC..."):
+            gdf_geo_p, _ = _obtener_geologia_en_sesion(gdf_zona, nombre_zona)
+
     col_p1, col_p2 = st.columns([1.3, 1.0])
     with col_p1:
         s_vis = res["slope_real"][::factor, ::factor]
@@ -968,8 +1335,17 @@ def render_tab_pendientes_pro(
                 hovertemplate="Pendiente: %{z:.1f}°<extra></extra>",
             )
         )
+        if gdf_geo_p is not None and not gdf_geo_p.empty and tf_use is not None:
+            cx, cy = _extraer_lineas_contacto_px(gdf_geo_p, tf_use, arr_elevacion.shape, step=factor)
+            if cx:
+                fig_s.add_trace(go.Scatter(
+                    x=cx, y=cy, mode="lines",
+                    line=dict(color="rgba(255,255,255,0.92)", width=1.6),
+                    name="Contactos Geología SGC",
+                    hoverinfo="skip",
+                ))
         fig_s.update_layout(
-            title=f"Mapa de Pendientes Reales (°) — {nombre_zona}",
+            title=f"Mapa de Pendientes Reales (°){' + Contactos Geología SGC' if (gdf_geo_p is not None and not gdf_geo_p.empty) else ''} — {nombre_zona}",
             xaxis=dict(visible=False),
             yaxis=dict(visible=False, scaleanchor="x", scaleratio=1),
             height=450,
@@ -1002,6 +1378,20 @@ def render_tab_pendientes_pro(
             width="stretch",
             hide_index=True,
         )
+
+    if gdf_geo_p is not None and not gdf_geo_p.empty and tf_use is not None:
+        from modules.geomorfologia_geologia_engine import calcular_matriz_morfolitologica
+
+        res_ml = calcular_matriz_morfolitologica(gdf_geo_p, arr_elevacion, tf_use, meta)
+        if res_ml.get("ok"):
+            df_ml = res_ml["df"].sort_values("Pendiente_Media_deg", ascending=False)
+            st.markdown('<div class="geo-sec-hdr">🪨 Cruce Pendiente × Litología SGC (¿Qué rocas sostienen los escarpes?)</div>', unsafe_allow_html=True)
+            st.dataframe(
+                df_ml[["Simbolo", "Unidad_Geologica", "Grupo_Roca", "Area_ha", "Pendiente_Media_deg", "Escarpe_gt25_pct", "Planicie_pct", "Competencia"]],
+                width="stretch",
+                hide_index=True,
+            )
+
 
 
 # ==============================================================================
@@ -1355,6 +1745,7 @@ def _construir_y_renderizar_mapa_amenaza(
     gdf_red: Optional[Any],
     puente_7cd: Optional[Dict[str, Any]],
     mostrar_sgc_mm_inicial: bool = False,
+    mostrar_geo_sgc_inicial: bool = False,
     height: int = 520,
 ) -> float:
     import folium
@@ -1440,11 +1831,33 @@ def _construir_y_renderizar_mapa_amenaza(
     except Exception:
         pass
 
-    agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.58, opacidad_mm=0.60)
-    if mostrar_sgc_mm_inicial:
+    from modules.geomorfologia_geologia_engine import (
+        agregar_capa_amenaza_mm_sgc_a_mapa,
+        construir_leyenda_geologia_local_para_mapa,
+    )
+
+    agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=False, opacidad_geo=0.58, opacidad_mm=0.60)
+    if mostrar_geo_sgc_inicial:
         for ch in m._children.values():
-            if getattr(ch, "layer_name", "").find("Amenaza Mov. en Masa") != -1:
+            if "Mapa Geológico Oficial SGC" in getattr(ch, "layer_name", ""):
                 ch.show = True
+
+    _sec_mm_am, _ = agregar_capa_amenaza_mm_sgc_a_mapa(
+        m, gdf_oficial, nombre_zona, show=mostrar_sgc_mm_inicial, opacidad=0.58
+    )
+    if _sec_mm_am:
+        secciones_leg.append(_sec_mm_am)
+
+    _sec_geo_am = construir_leyenda_geologia_local_para_mapa(
+        gdf_oficial, nombre_zona, visible_inicial=mostrar_geo_sgc_inicial
+    )
+    if _sec_geo_am:
+        secciones_leg.append(_sec_geo_am)
+
+    try:
+        setattr(m, "_sihcli_sgc_legends", [])
+    except Exception:
+        pass
 
     f7c = (puente_7cd or {}).get("fase_7c") or {}
     kps = f7c.get("knickpoints") or []
@@ -1469,7 +1882,7 @@ def _construir_y_renderizar_mapa_amenaza(
 
     agregar_leyenda_dinamica_folium(m, titulo="Amenazas & SGC", subtitulo="Activa capas SGC arriba a la derecha", secciones=secciones_leg)
     folium.LayerControl(collapsed=False).add_to(m)
-    _render_folium_html_seguro(m, height=height)
+    _render_folium_html_seguro(m, height=height, bounds_fit=bounds_fit)
     return area_amenaza_ha
 
 
@@ -1525,6 +1938,7 @@ def render_tab_amenazas_pro(
         label_visibility="collapsed",
         key=f"am_modo_{slug}",
     )
+    activar_geo_am = st.toggle("🪨 Activar capa Geología SGC sobre el mapa de amenaza", value=False, key=f"am_geo_sgc_{slug}")
 
     def _caja_diag(pct: float, ha_afect: float, tipo: str, color: str) -> None:
         nivel = "CRÍTICO" if pct > 5 else ("MODERADO" if pct > 1.2 else "BAJO")
@@ -1586,6 +2000,7 @@ def render_tab_amenazas_pro(
             _construir_y_renderizar_mapa_amenaza(
                 mask_t, transform, meta, "#dc2626", "🔴 Susceptibilidad Torrencial",
                 nombre_zona, gdf_zona_seleccionada, gdf_red, puente,
+                mostrar_geo_sgc_inicial=activar_geo_am,
             )
 
     elif "Inundación Aluvial" in modo:
@@ -1633,6 +2048,7 @@ def render_tab_amenazas_pro(
             _construir_y_renderizar_mapa_amenaza(
                 mask_i, transform, meta, "#0284c7", "🔵 Llanura de Inundación TWI",
                 nombre_zona, gdf_zona_seleccionada, gdf_red, puente,
+                mostrar_geo_sgc_inicial=activar_geo_am,
             )
 
     else:
@@ -1641,7 +2057,18 @@ def render_tab_amenazas_pro(
             st.markdown('<div class="geo-panel-card" style="--accent:#ea580c;"><div class="geo-panel-title">⛰️ Susceptibilidad Morfométrica + SGC 100K</div><div class="geo-panel-desc">Contrasta laderas escarpadas (Pendiente + TRI) con la zonificación oficial del SGC.</div></div>', unsafe_allow_html=True)
             umb_pend = st.slider("Pendiente crítica de ladera (°):", 15.0, 50.0, 28.0, 1.0, key=f"mm_pend_{slug}")
             umb_tri = st.slider("Rugosidad crítica TRI (m):", 10.0, 90.0, 35.0, 2.5, key=f"mm_tri_{slug}")
-            st.caption("La capa oficial **⚠️ Amenaza Mov. en Masa 100K SGC (WMS)** (Capa 3) se activa automáticamente sobre el mapa.")
+            st.caption("La capa vectorial oficial **⚠️ Amenaza Mov. Masa 100K SGC** (`CATEGORIA`: Muy Alta → Muy Baja) se activa automáticamente sobre el mapa para contraste directo con la susceptibilidad topográfica.")
+            _gdf_mm_tab = st.session_state.get(f"sihcli_mm100k_sgc_{slug}")
+            if _gdf_mm_tab is None and gdf_zona_seleccionada is not None and not gdf_zona_seleccionada.empty:
+                try:
+                    from modules.geomorfologia_geologia_engine import cargar_amenaza_mov_masa_sgc_100k
+                    _gdf_mm_tab, _ = cargar_amenaza_mov_masa_sgc_100k(gdf_zona_seleccionada, nombre_zona)
+                    st.session_state[f"sihcli_mm100k_sgc_{slug}"] = _gdf_mm_tab
+                except Exception:
+                    _gdf_mm_tab = None
+            if _gdf_mm_tab is not None and not _gdf_mm_tab.empty:
+                st.markdown("**📊 Distribución Oficial SGC 100K:**")
+                st.dataframe(_gdf_mm_tab[["categoria_mm", "area_ha", "pct_area"]].rename(columns={"categoria_mm": "Amenaza SGC", "area_ha": "Área (ha)", "pct_area": "%"}), width="stretch", hide_index=True)
 
         pad = np.pad(z_fill.astype(np.float64), 1, mode="edge")
         sum_sq = np.zeros_like(z_fill, dtype=np.float64)
@@ -1663,6 +2090,7 @@ def render_tab_amenazas_pro(
                 mask_mm, transform, meta, "#ea580c", "🟠 Ladera Crítica (Pend.+TRI)",
                 nombre_zona, gdf_zona_seleccionada, gdf_red, puente,
                 mostrar_sgc_mm_inicial=True,
+                mostrar_geo_sgc_inicial=activar_geo_am,
             )
 
 
@@ -1930,7 +2358,7 @@ def render_tab_geomorfologia_fractal(
             st.plotly_chart(fig_pct, use_container_width=True)
 
     st.markdown('<div class="geo-sec-hdr">⛰️ Clasificación Automática de Geoformas (TPI Weiss) y Rugosidad (TRI Riley)</div>', unsafe_allow_html=True)
-    c_sl1, c_sl2 = st.columns([1.15, 1.15])
+    c_sl1, c_sl2, c_sl3 = st.columns([1.05, 1.05, 0.9])
     radio_tpi = c_sl1.slider(
         "Escala de vecindad TPI (celdas DEM):", 3, 21, 7, 2, key=f"geo_tpi_rad_{slug}",
         help="Radios pequeños (3–5) resaltan quebradas y micro-terrazas; radios amplios (11–21) resaltan divisorias y grandes valles.",
@@ -1939,6 +2367,7 @@ def render_tab_geomorfologia_fractal(
         "Umbral de pendiente para Planicie / Terraza Aluvial (°):", 3.0, 12.0, 6.0, 0.5, key=f"geo_plan_deg_{slug}",
         help="Estándar Weiss = 6° (~10.5%). En valles andinos, 6°–8° delimita con nitidez el fondo aluvial y terrazas urbanas.",
     )
+    ver_geo_tpi = c_sl3.toggle("🪨 Contactos Geología SGC", value=False, key=f"geo_tpi_sgc_{slug}")
     res_gf = calcular_geoformas_tpi_y_tri(
         arr_elevacion, meta=meta, radio_celdas=int(radio_tpi), umbral_planicie_deg=float(umbral_plan),
     )
@@ -1978,6 +2407,12 @@ def render_tab_geomorfologia_fractal(
                 ),
                 hovertemplate="Clase TPI: %{z:.0f}<extra></extra>",
             ))
+            if ver_geo_tpi and gdf_zona is not None and not gdf_zona.empty and meta and meta.get("transform") is not None:
+                g_tpi_sgc, _ = _obtener_geologia_en_sesion(gdf_zona, nombre_zona)
+                if g_tpi_sgc is not None and not g_tpi_sgc.empty:
+                    cx_t, cy_t = _extraer_lineas_contacto_px(g_tpi_sgc, meta["transform"], arr_elevacion.shape, step=int(res_gf["step_diezmado"]) * int(st_v))
+                    if cx_t:
+                        fig_gf.add_trace(go.Scatter(x=cx_t, y=cy_t, mode="lines", line=dict(color="rgba(15,23,42,0.88)", width=1.6), name="Contactos Geología SGC", hoverinfo="skip"))
             fig_gf.update_layout(
                 title="Mapa de Unidades Geomorfológicas (TPI Weiss)",
                 xaxis=dict(visible=False),
@@ -2005,7 +2440,9 @@ def render_tab_geomorfologia_fractal(
                 width="stretch", hide_index=True,
             )
 
-    st.markdown('<div class="geo-sec-hdr">🪨 Geología SGC (V2023 · Antioquia · Amenaza Mov. Masa 100K) y Puente Tectónico 7C/7D</div>', unsafe_allow_html=True)
+    c_g9a, c_g9b = st.columns([2.4, 1.0])
+    c_g9a.markdown('<div class="geo-sec-hdr">🪨 Geología SGC (V2023 · Antioquia · Amenaza Mov. Masa 100K) y Puente Tectónico 7C/7D</div>', unsafe_allow_html=True)
+    encender_geo_t9 = c_g9b.toggle("🪨 Encender Geología SGC al cargar", value=True, key=f"geo9_on_{slug}")
     puente: Dict[str, Any] = {}
     try:
         from modules.fractal_sbn_bridge import cargar_estado_puente_7cd, construir_tarjeta_puente_arcoiris_html
@@ -2034,7 +2471,16 @@ def render_tab_geomorfologia_fractal(
                 name=f"📐 Límite {nombre_zona}",
                 style_function=lambda _: {"fillColor": "#0f766e", "color": "#0f172a", "weight": 2.4, "fillOpacity": 0.06},
             ).add_to(m)
-            agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=True, opacidad_geo=0.62, opacidad_mm=0.58)
+            from modules.geomorfologia_geologia_engine import (
+                agregar_capa_amenaza_mm_sgc_a_mapa,
+                construir_leyenda_geologia_local_para_mapa,
+            )
+            agregar_capas_sgc_wms_a_mapa(m, incluir_mov_masa=False, opacidad_geo=0.62, opacidad_mm=0.58)
+            if encender_geo_t9:
+                for ch in m._children.values():
+                    if "Mapa Geológico Oficial SGC" in getattr(ch, "layer_name", ""):
+                        ch.show = True
+            _sec_mm_t9, _ = agregar_capa_amenaza_mm_sgc_a_mapa(m, gdf_zona, nombre_zona, show=False, opacidad=0.58)
 
             secciones_leg: List[Dict[str, Any]] = [{
                 "titulo": "Contexto Geomorfológico",
@@ -2061,10 +2507,20 @@ def render_tab_geomorfologia_fractal(
                     "items": [{"color": "#ef4444", "borde": "#7f1d1d", "forma": "circle", "label": f"Knickpoints 7C ({len(kps)})"}],
                 })
 
-            m.fit_bounds([[float(b[1]), float(b[0])], [float(b[3]), float(b[2])]], padding=(18, 18))
-            agregar_leyenda_dinamica_folium(m, titulo="Geomorfología & SGC", subtitulo="Activa capas WMS SGC arriba a la derecha", secciones=secciones_leg)
+            _sec_geo_t9 = construir_leyenda_geologia_local_para_mapa(gdf_zona, nombre_zona, visible_inicial=encender_geo_t9)
+            if _sec_geo_t9:
+                secciones_leg.append(_sec_geo_t9)
+            if _sec_mm_t9:
+                secciones_leg.append(_sec_mm_t9)
+            try:
+                setattr(m, "_sihcli_sgc_legends", [])
+            except Exception:
+                pass
+            _bf9 = [[float(b[1]), float(b[0])], [float(b[3]), float(b[2])]]
+            m.fit_bounds(_bf9, padding=(18, 18))
+            agregar_leyenda_dinamica_folium(m, titulo="Geomorfología & SGC", subtitulo="Activa capas SGC y Mov. Masa 100K arriba a la derecha", secciones=secciones_leg)
             folium.LayerControl(collapsed=False).add_to(m)
-            _render_folium_html_seguro(m, height=480)
+            _render_folium_html_seguro(m, height=480, bounds_fit=_bf9)
         except Exception as exc_m:
             st.caption(f"Visor geológico SGC no disponible en esta sesión ({exc_m}).")
 
@@ -2174,6 +2630,12 @@ def render_tab_descargas_pro(
             st.download_button("💧 Microcuenca Delimitada (.geojson)", data=gdf_cdel.to_crs("EPSG:4326").to_json(), file_name=f"Microcuenca_{slug}.geojson", mime="application/json", width="stretch", key=f"dl5_cdel_{slug}")
         else:
             st.caption("💧 Microcuenca: delimita un punto de cierre en `💧 Delimitación de Cuencas`.")
+
+        gdf_geo_dl = st.session_state.get(f"sihcli_geo_sgc_{slug}")
+        if gdf_geo_dl is not None and not gdf_geo_dl.empty:
+            st.download_button("🪨 Unidades Geológicas SGC (.geojson)", data=gdf_geo_dl.to_json(), file_name=f"Geologia_SGC_{slug}.geojson", mime="application/json", width="stretch", key=f"dl5_geo_{slug}")
+        else:
+            st.caption("🪨 Geología SGC: abre `🪨 Geología Dinámica` o activa Geología en 3D para habilitar su descarga.")
 
     with c_rep:
         st.markdown(

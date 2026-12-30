@@ -203,6 +203,13 @@ def agregar_capas_sgc_wms_a_mapa(
         "titulo": "🪨 Simbología Oficial SGC V2023",
         "match": "SGC V2023",
         "urls": construir_urls_getlegendgraphic(SGC_WMS_MGC_2023, l_mgc, max_imgs=3),
+        "fallback_items": [
+            {"color": "#eab308", "label": "Depósitos Cuaternarios (Aluvial/Coluvial)"},
+            {"color": "#dc2626", "label": "Rocas Ígneas Plutónicas (Batolitos/Stocks)"},
+            {"color": "#9333ea", "label": "Ígneas Volcánicas / Ultramáficas"},
+            {"color": "#0d9488", "label": "Rocas Metamórficas (Esquistos/Anfibolitas)"},
+            {"color": "#2563eb", "label": "Rocas Sedimentarias"},
+        ],
     })
 
     # 2) Geología por Departamentos SGC — filtrado al grupo padre "Antioquia"
@@ -231,6 +238,13 @@ def agregar_capas_sgc_wms_a_mapa(
         "titulo": "🗺️ Simbología Geología Antioquia (SGC)",
         "match": "SGC Departamental",
         "urls": construir_urls_getlegendgraphic(SGC_WMS_ANTIOQUIA_DEPTO, l_ant, max_imgs=3),
+        "fallback_items": [
+            {"color": "#eab308", "label": "Depósitos Cuaternarios (Aluvial/Coluvial)"},
+            {"color": "#dc2626", "label": "Rocas Ígneas Plutónicas (Batolitos/Stocks)"},
+            {"color": "#9333ea", "label": "Ígneas Volcánicas / Ultramáficas"},
+            {"color": "#0d9488", "label": "Rocas Metamórficas (Esquistos/Anfibolitas)"},
+            {"color": "#2563eb", "label": "Rocas Sedimentarias"},
+        ],
     })
 
     # 3) Mapa Nacional de Amenaza por Movimientos en Masa 100K
@@ -442,6 +456,13 @@ _LEAFLET_LEGEND_SCRIPT_TMPL = r"""
           im.setAttribute('data-src', String(u));
           im.alt = wleg.titulo || 'Leyenda WMS SGC';
           im.style.cssText = 'display:block;max-width:100%;height:auto;margin:2px 0;';
+          /* 🛡️ DFI LEYENDA SGC V5.2 */
+          im.onload = function() {
+            if ((this.naturalWidth || 0) <= 26 && (this.naturalHeight || 0) <= 26) {
+              this.style.display = 'none';
+              if (fbDiv) { fbDiv.style.display = 'block'; }
+            }
+          };
           im.onerror = function() {
             this.style.display = 'none';
             if (fbDiv) { fbDiv.style.display = 'block'; }
@@ -457,6 +478,28 @@ _LEAFLET_LEGEND_SCRIPT_TMPL = r"""
 
       L.DomEvent.disableClickPropagation(div);
       L.DomEvent.disableScrollPropagation(div);
+
+      setTimeout(function() {
+        try {
+          var cbs = document.querySelectorAll('.leaflet-control-layers-overlays label');
+          cbs.forEach(function(lbl) {
+            var inp = lbl.querySelector('input[type=checkbox]');
+            var txt = (lbl.textContent || '').trim();
+            if (inp && inp.checked) {
+              rules.forEach(function(r) {
+                if (txt.indexOf(r.match) !== -1) {
+                  r.el.style.display = 'block';
+                  (r.lazyImgs || []).forEach(function(im) {
+                    if (!im.getAttribute('src') && im.getAttribute('data-src')) {
+                      im.setAttribute('src', im.getAttribute('data-src'));
+                    }
+                  });
+                }
+              });
+            }
+          });
+        } catch(e) {}
+      }, 260);
 
       map.on('overlayadd', function(e) {
         var nm = (e && e.name) ? String(e.name) : '';

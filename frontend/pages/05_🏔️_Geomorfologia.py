@@ -413,8 +413,8 @@ if gdf_zona_seleccionada is not None:
                 c2.metric('Máxima', f'{max_el:.0f} m')
                 c3.metric('Media', f'{mean_el:.0f} m')
                 c4.metric('Rango', f'{max_el - min_el:.0f} m')
-            tab1, tab2, tab3, tab4, tab6, tab7, tab8, tab9, tab5 = st.tabs([
-                "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría",
+            tab1, tab2, tab3, tab_geo, tab4, tab6, tab7, tab8, tab9, tab5 = st.tabs([
+                "🗺️ 3D", "📐 Pendientes", "📈 Hipsometría", "🪨 Geología Dinámica",
                 "🌊 Hidrología", "📊 Índices Morfo-métricos", "🚨 Amenazas",
                 "💧 Delimitación de Cuencas", "🔬 Fractal, Geoformas & SGC", "📥 Descargas"
             ])
@@ -434,6 +434,7 @@ if gdf_zona_seleccionada is not None:
                         meta=meta,
                         transform=transform,
                         factor=factor,
+                        gdf_zona=gdf_zona_seleccionada,
                     )
                 except Exception as _exc_t1:
                     st.error(f'Error en Modelo 3D Pro: {_exc_t1}')
@@ -449,6 +450,8 @@ if gdf_zona_seleccionada is not None:
                         arr_elevacion=arr_elevacion,
                         meta=meta,
                         factor=factor,
+                        gdf_zona=gdf_zona_seleccionada,
+                        transform=transform,
                     )
                 except Exception as _exc_t2:
                     st.error(f'Error en Pendientes Pro: {_exc_t2}')
@@ -470,10 +473,31 @@ if gdf_zona_seleccionada is not None:
                 except Exception as _exc_t3:
                     st.error(f'Error en Hipsometría Pro: {_exc_t3}')
 
+            # 🪨 TAB GEOLOGÍA DINÁMICA Y MORFOESTRUCTURA (v5)
+            with tab_geo:
+                try:
+                    from modules.geomorfologia_geologia_engine import render_tab_geologia_dinamica_pro
+                    render_tab_geologia_dinamica_pro(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        transform=transform,
+                        meta=meta,
+                        gdf_zona=gdf_zona_seleccionada,
+                        engine=engine if 'engine' in locals() else None,
+                    )
+                except Exception as _exc_geo_dyn:
+                    st.error(f'Error en Geología Dinámica: {_exc_geo_dyn}')
+
             with tab4:
                 import math
                 st.markdown(f'<div class="geo-sec-hdr">🌊 Hidrología: Red de Drenaje Horton-Strahler y Acumulación — {nombre_zona}</div>', unsafe_allow_html=True)
                 
+                if st.toggle('🪨 Activar Visor Hidro-Geológico (Red Strahler sobre Geología SGC)', value=False, key='toggle_hidro_geo_sgc'):
+                    try:
+                        from modules.geomorfologia_geologia_engine import render_visor_hidro_geologia_sgc
+                        render_visor_hidro_geologia_sgc(nombre_zona, gdf_zona_seleccionada, gdf_rios=st.session_state.get('gdf_rios'))
+                    except Exception as _exc_hg:
+                        st.caption(f'Visor hidro-geológico no disponible: {_exc_hg}')
                 c_conf, c_map = st.columns([1, 3])
                 with c_conf:
                     st.markdown("#### ⚙️ Configuración")
@@ -895,6 +919,17 @@ if gdf_zona_seleccionada is not None:
                             ).add_to(m_pour)
 
                     m_pour.add_child(folium.LatLngPopup())
+                    # 🪨 GEOLOGÍA SGC EN DELIMITACIÓN POUR POINT
+                    try:
+                        from modules.fractal_wms_legend import agregar_capas_sgc_wms_a_mapa as _add_sgc_pour
+                        _ver_geo_pour = st.toggle('🪨 Mostrar Geología SGC en mapa de delimitación', value=False, key='toggle_pour_geo_sgc')
+                        _add_sgc_pour(m_pour, incluir_mov_masa=True, opacidad_geo=0.58, opacidad_mm=0.55)
+                        if _ver_geo_pour:
+                            for _ch_p in m_pour._children.values():
+                                if 'Mapa Geológico Oficial SGC' in getattr(_ch_p, 'layer_name', ''):
+                                    _ch_p.show = True
+                    except Exception:
+                        pass
                     folium.LayerControl().add_to(m_pour)
                     
                     if st.button("🔄 Centrar / Recargar Mapa", key="btn_reload_pour"):
