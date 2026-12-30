@@ -558,10 +558,10 @@ def rasterizar_geologia_en_dem(
         if n_u == 1:
             colorscale = [[0.0, col_h], [1.0, col_h]]
         else:
-            t0 = i / float(n_u)
-            t1 = (i + 1) / float(n_u)
-            colorscale.append([round(t0, 6), col_h])
-            colorscale.append([round(min(1.0, t1 - 1e-6), 6), col_h])
+            t0 = 0.0 if i == 0 else round(i / float(n_u), 6)
+            t1 = 1.0 if i == (n_u - 1) else round((i + 1) / float(n_u) - 1e-6, 6)
+            colorscale.append([t0, col_h])
+            colorscale.append([t1, col_h])
         sim = str(row.get("simbolo") or "SGC")
         uni = str(row.get("unidad_lito") or "")
         grp = str(row.get("grupo_roca") or "")
@@ -756,10 +756,10 @@ def obtener_textura_wms_sgc_para_3d(
         if len(col_list) == 1:
             colorscale = [[0.0, hx], [1.0, hx]]
         else:
-            t0 = i / float(len(col_list))
-            t1 = (i + 1) / float(len(col_list))
-            colorscale.append([round(t0, 6), hx])
-            colorscale.append([round(min(1.0, t1 - 1e-6), 6), hx])
+            t0 = 0.0 if i == 0 else round(i / float(len(col_list)), 6)
+            t1 = 1.0 if i == (len(col_list) - 1) else round((i + 1) / float(len(col_list)) - 1e-6, 6)
+            colorscale.append([t0, hx])
+            colorscale.append([t1, hx])
 
     return {
         "ok": True,
@@ -1175,10 +1175,10 @@ def generar_grilla_amenaza_mm_calibrada(
         if n_c == 1:
             colorscale = [[0.0, hx], [1.0, hx]]
         else:
-            t0 = i / float(n_c)
-            t1 = (i + 1) / float(n_c)
-            colorscale.append([round(t0, 6), hx])
-            colorscale.append([round(min(1.0, t1 - 1e-6), 6), hx])
+            t0 = 0.0 if i == 0 else round(i / float(n_c), 6)
+            t1 = 1.0 if i == (n_c - 1) else round((i + 1) / float(n_c) - 1e-6, 6)
+            colorscale.append([t0, hx])
+            colorscale.append([t1, hx])
         hover_lookup.append(f"Amenaza {nom} ({pct_r:.1f}% · {ha_r:,.0f} ha)")
         filas_res.append({
             "orden_mm": cid,
@@ -1286,10 +1286,10 @@ def rasterizar_amenaza_mm_en_dem(
         if n_c == 1:
             colorscale = [[0.0, hx], [1.0, hx]]
         else:
-            t0 = i / float(n_c)
-            t1 = (i + 1) / float(n_c)
-            colorscale.append([round(t0, 6), hx])
-            colorscale.append([round(min(1.0, t1 - 1e-6), 6), hx])
+            t0 = 0.0 if i == 0 else round(i / float(n_c), 6)
+            t1 = 1.0 if i == (n_c - 1) else round((i + 1) / float(n_c) - 1e-6, 6)
+            colorscale.append([t0, hx])
+            colorscale.append([t1, hx])
         cat_nom = str(row.get("categoria_mm") or "Media")
         clases_meta.append({
             "simbolo": cat_nom,
@@ -1456,14 +1456,14 @@ def construir_leyenda_geologia_local_para_mapa(
         items.append({"color": "#0f172a", "forma": "dashed", "label": "Fallas / contactos estructurales (SGC)"})
         return {
             "titulo": "🪨 Geología Oficial SGC (Unidades)",
-            "match": "Geológico Oficial SGC",
+            "match": "Geol",
             "visible_inicial": bool(visible_inicial),
             "items": items,
         }
 
     return {
         "titulo": "🪨 Geología Oficial SGC (Grupos)",
-        "match": "Geológico Oficial SGC",
+        "match": "Geol",
         "visible_inicial": bool(visible_inicial),
         "items": [
             {"color": "#eab308", "borde": "#334155", "forma": "box", "label": "Depósitos Cuaternarios (Aluvial/Coluvial)"},

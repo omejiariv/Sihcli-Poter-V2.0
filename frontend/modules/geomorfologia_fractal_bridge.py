@@ -3112,3 +3112,396 @@ def render_tab_indices_morfometricos_pro(
         mime="text/csv",
         key=f"dl_idx_pro_{slug}",
     )
+
+# ==============================================================================
+# 12. TAB 4 PRO: HIDROLOGÍA, RED HORTON–STRAHLER Y ACUMULACIÓN D8
+# ==============================================================================
+def _estimar_zoom_mapbox_desde_bounds(bounds_4326: Tuple[float, float, float, float]) -> float:
+    """Estima un zoom inicial limpio para Mapbox a partir del ancho/alto del territorio en grados."""
+    try:
+        span = max(abs(float(bounds_4326[2]) - float(bounds_4326[0])), abs(float(bounds_4326[3]) - float(bounds_4326[1])))
+        if span <= 0.02:
+            return 13.4
+        if span <= 0.06:
+            return 12.4
+        if span <= 0.14:
+            return 11.4
+        if span <= 0.30:
+            return 10.5
+        if span <= 0.70:
+            return 9.4
+        return 8.2
+    except Exception:
+        return 10.8
+
+
+def render_tab_hidrologia_pro(
+    nombre_zona: str,
+    arr_elevacion: np.ndarray,
+    transform: Any,
+    meta: Dict[str, Any],
+    crs_actual: Any,
+    gdf_zona: Optional[Any],
+    grid: Optional[Any],
+    acc: Optional[Any],
+    fdir: Optional[Any],
+) -> None:
+    """
+    Pestaña `🌊 Hidrología` (v5.4 Pro):
+      - Identidad visual unificada (cinta KPI de 6 tarjetas, banner diagnóstico, panel
+        de control limpio, visor hidro-geológico conmutable sin duplicar mapas, y
+        síntesis Horton–Strahler con gráfico y exportación GeoJSON).
+      - Preserva intactas las variables de sesión: `gdf_rios`, `geomorfo_strahler_df`,
+        `x_pour_calib`, `y_pour_calib` y `fig_mapa_hidro`.
+    """
+    import geopandas as gpd
+    import plotly.express as px
+    import plotly.graph_objects as go
+    import streamlit as st
+    from rasterio import features
+    from shapely.geometry import shape
+
+    slug = re.sub(r"[^A-Za-z0-9_]", "_", str(nombre_zona or "Territorio")).strip("_")[:28] or "Territorio"
+
+    c_hdr1, c_hdr2 = st.columns([2.25, 1.15])
+    c_hdr1.markdown(
+        f'<div class="geo-sec-hdr">🌊 Hidrología: Red de Drenaje Horton–Strahler y Acumulación D8 — {_esc(nombre_zona)}</div>',
+        unsafe_allow_html=True,
+    )
+    ver_geo_hidro = c_hdr2.toggle(
+        "🪨 Superponer Geología SGC (Visor Hidro-Geológico)",
+        value=False,
+        key=f"toggle_hidro_geo_sgc_{slug}",
+        help="Reemplaza el mapa base por el visor interactivo Folium con Geología Oficial SGC, fallas y Amenaza Mov. Masa 100K bajo la red de drenaje.",
+    )
+    st.caption(
+        "Extracción topológica de la red hídrica (algoritmo D8 / PySheds), jerarquización de cauces por Leyes de Horton–Strahler, "
+        "detección automática del punto de cierre y contraste estructural con la geología SGC."
+    )
+
+    if grid is None or acc is None or fdir is None:
+        st.info("⏳ El motor hidrológico (PySheds) aún está inicializando para este territorio. Recarga o verifica que PySheds esté activo.")
+        return
+
+    # 1) Área territorial + punto clave de salida
+    area_km2 = 0.0
+    lat_c, lon_c = 6.25, -75.56
+    zoom_auto = 11.0
+    g4326 = None
+    if gdf_zona is not None and not gdf_zona.empty:
+        g4326 = gdf_zona.to_crs(epsg=4326) if (gdf_zona.crs and gdf_zona.crs.to_epsg() != 4326) else gdf_zona.set_crs(epsg=4326, allow_override=True)
+        b4 = g4326.total_bounds
+        lat_c, lon_c = 0.5 * (float(b4[1]) + float(b4[3])), 0.5 * (float(b4[0]) + float(b4[2]))
+        zoom_auto = _estimar_zoom_mapbox_desde_bounds(tuple(b4))
+        try:
+            area_km2 = float(gdf_zona.to_crs("EPSG:3116").geometry.area.sum()) / 1e6
+        except Exception:
+            area_km2 = 0.0
+
+    dx_m, dy_m = _estimar_tamano_pixel_xy_m(meta, acc.shape)
+    km2_px = (dx_m * dy_m) / 1e6
+
+    idx_max = int(np.nanargmax(acc))
+    r_smart, c_smart = np.unravel_index(idx_max, acc.shape)
+    acc_max_val = float(acc[r_smart, c_smart])
+    try:
+        if gdf_zona is not None and not gdf_zona.empty:
+            mask_poly = features.rasterize(
+                ((g, 1) for g in gdf_zona.to_crs(meta["crs"]).geometry),
+                out_shape=acc.shape, transform=transform, fill=0, dtype="uint8",
+            )
+            acc_masked = np.where(mask_poly == 1, acc, -1.0)
+            r_smart, c_smart = np.unravel_index(int(np.argmax(acc_masked)), acc_masked.shape)
+            acc_max_val = float(acc[r_smart, c_smart])
+    except Exception:
+        pass
+
+    # 2) Controles principales en columna izquierda, resultados + mapa en columna derecha
+    c_conf, c_map = st.columns([1.0, 2.85])
+    with c_conf:
+        st.markdown(
+            '<div class="geo-panel-card" style="--accent:#0284c7;">'
+            '<div class="geo-panel-title">🎛️ Configuración de Red D8</div>'
+            '<div class="geo-panel-desc">Ajusta el umbral de acumulación para afinar cabeceras o cauces troncales.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        modo_viz = st.radio(
+            "Modo de visualización:",
+            options=["Vectores (Líneas)", "Raster (Acumulación)", "Catchment (Mascara)", "Divisoria (Línea)"],
+            key=f"hidro_modo_{slug}",
+        )
+        umbral = st.slider("Umbral Acumulación (celdas):", 5, 5000, 100, 5, key=f"hidro_umb_{slug}")
+
+        st.markdown(
+            f"""
+            <div class="geo-panel-card" style="--accent:#0f766e; margin-top:8px;">
+              <div class="geo-panel-title">📍 Puntos Clave Detectados</div>
+              <div style="font-size:0.80rem; color:#1e293b; line-height:1.55;">
+                <b>Centroide:</b> {lat_c:.4f}, {lon_c:.4f}<br/>
+                <b>Salida D8 (máx. acc):</b> <code>X:{int(c_smart)} · Y:{int(r_smart)}</code><br/>
+                <b>Resolución malla:</b> {0.5 * (dx_m + dy_m):.0f} m/px
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("🎯 Fijar Salida Detectada", type="primary", width="stretch", key=f"btn_hidro_sal_{slug}"):
+            st.session_state["x_pour_calib"] = int(c_smart)
+            st.session_state["y_pour_calib"] = int(r_smart)
+            st.toast(f"🎯 Salida fijada en X:{int(c_smart)}, Y:{int(r_smart)}", icon="💧")
+
+        xp_val = int(st.session_state.get("x_pour_calib", int(c_smart)))
+        yp_val = int(st.session_state.get("y_pour_calib", int(r_smart)))
+        if modo_viz in ("Catchment (Mascara)", "Divisoria (Línea)"):
+            st.markdown('<div style="font-size:0.80rem;font-weight:700;color:#0f172a;margin-top:6px;">🔧 Ajuste Manual de Salida</div>', unsafe_allow_html=True)
+            cx1, cx2 = st.columns(2)
+            xp_val = int(cx1.number_input("X:", value=xp_val, step=1, key=f"hidro_xp_{slug}"))
+            yp_val = int(cx2.number_input("Y:", value=yp_val, step=1, key=f"hidro_yp_{slug}"))
+            st.session_state["x_pour_calib"] = xp_val
+            st.session_state["y_pour_calib"] = yp_val
+
+    # 3) Extracción de red + Leyes de Horton (cacheada en sesión por territorio + umbral)
+    dirmap = (64, 128, 1, 2, 4, 8, 16, 32)
+    cache_key_red = f"{nombre_zona}|{int(umbral)}"
+    if st.session_state.get("_hidro_red_cache_key") != cache_key_red or st.session_state.get("gdf_rios") is None:
+        with st.spinner("⚡ Extrayendo red de drenaje y calculando órdenes Horton–Strahler..."):
+            branches = grid.extract_river_network(fdir, acc > umbral, dirmap=dirmap)
+            gdf_streams = None
+            if branches and len(branches.get("features") or []) > 0:
+                gdf_raw = gpd.GeoDataFrame.from_features(branches["features"], crs=crs_actual)
+                if gdf_zona is not None and not gdf_zona.empty:
+                    gdf_streams = gpd.clip(gdf_raw, gdf_zona.to_crs(crs_actual))
+                else:
+                    gdf_streams = gdf_raw
+
+                if gdf_streams is not None and not gdf_streams.empty:
+                    gdf_streams["longitud_km"] = gdf_streams.to_crs(epsg=3116).length / 1000.0
+                    try:
+                        inv_affine = ~grid.affine
+                        orden_list = []
+                        Ra = 4.5
+                        for geom in gdf_streams.geometry:
+                            acc_vals = []
+                            lineas = [geom] if geom.geom_type == "LineString" else (list(geom.geoms) if geom.geom_type == "MultiLineString" else [])
+                            for linea in lineas:
+                                if linea.is_empty:
+                                    continue
+                                pts = list(linea.coords)
+                                muestra = [pts[0], pts[len(pts) // 2], pts[-1]] if len(pts) > 2 else pts
+                                for pt in muestra:
+                                    try:
+                                        cf, rf = inv_affine * pt
+                                        ci, ri = int(round(cf)), int(round(rf))
+                                        win = acc[max(0, ri - 1) : min(acc.shape[0], ri + 2), max(0, ci - 1) : min(acc.shape[1], ci + 2)]
+                                        if win.size > 0:
+                                            acc_vals.append(float(np.max(win)))
+                                    except Exception:
+                                        pass
+                            if acc_vals:
+                                acc_m = max(acc_vals)
+                                ord_i = int(math.floor(math.log(acc_m / float(umbral), Ra))) + 1 if acc_m >= umbral else 1
+                            else:
+                                ord_i = 1
+                            orden_list.append(max(1, ord_i))
+                        gdf_streams["Orden_Strahler"] = orden_list
+                    except Exception:
+                        gdf_streams["Orden_Strahler"] = 1
+
+                    st.session_state["gdf_rios"] = gdf_streams
+                    st.session_state["geomorfo_strahler_df"] = (
+                        gdf_streams.groupby("Orden_Strahler")
+                        .agg(Num_Segmentos=("geometry", "count"), Longitud_Km=("longitud_km", "sum"))
+                        .reset_index()
+                    )
+                else:
+                    st.session_state["gdf_rios"] = None
+                    st.session_state["geomorfo_strahler_df"] = None
+            else:
+                st.session_state["gdf_rios"] = None
+                st.session_state["geomorfo_strahler_df"] = None
+            st.session_state["_hidro_red_cache_key"] = cache_key_red
+
+    gdf_rios = st.session_state.get("gdf_rios")
+    df_str = st.session_state.get("geomorfo_strahler_df")
+
+    n_seg = int(len(gdf_rios)) if (gdf_rios is not None and not gdf_rios.empty) else 0
+    long_tot_km = float(gdf_rios["longitud_km"].sum()) if n_seg > 0 else 0.0
+    dd_val = (long_tot_km / area_km2) if (area_km2 > 0 and n_seg > 0) else 0.0
+    ord_max = int(df_str["Orden_Strahler"].max()) if (df_str is not None and not df_str.empty) else 0
+    rb_list = (
+        [
+            float(df_str["Num_Segmentos"].iloc[i]) / float(df_str["Num_Segmentos"].iloc[i + 1])
+            for i in range(len(df_str) - 1)
+            if float(df_str["Num_Segmentos"].iloc[i + 1]) > 0
+        ]
+        if (df_str is not None and len(df_str) >= 2)
+        else []
+    )
+    rb_mean = sum(rb_list) / len(rb_list) if rb_list else 0.0
+    rb_col = "#0d9488" if (3.0 <= rb_mean <= 5.0) else ("#dc2626" if rb_mean > 5.0 else "#d97706")
+    rb_lbl = "Estable (3–5)" if (3.0 <= rb_mean <= 5.0) else ("Crecida súbita" if rb_mean > 5.0 else ("Controlada" if rb_mean > 0 else "—"))
+    area_aport_km2 = acc_max_val * km2_px
+
+    with c_map:
+        # 4) Cinta Ejecutiva de KPIs de Hidrología (4 tarjetas compactas sobre el mapa)
+        st.markdown(
+            f"""
+            <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:10px;">
+              <div class="geo-kpi-card" style="--accent:#0284c7;">
+                <div class="geo-kpi-lbl">Red Extraída</div>
+                <div class="geo-kpi-val">{n_seg:,} seg.</div>
+                <div class="geo-kpi-sub">{long_tot_km:,.1f} km · Umb. {int(umbral)}</div>
+              </div>
+              <div class="geo-kpi-card" style="--accent:#0f766e;">
+                <div class="geo-kpi-lbl">Densidad Drenaje (Dd)</div>
+                <div class="geo-kpi-val">{dd_val:.2f} km/km²</div>
+                <div class="geo-kpi-sub">Área: {area_km2:,.1f} km²</div>
+              </div>
+              <div class="geo-kpi-card" style="--accent:{rb_col};">
+                <div class="geo-kpi-lbl">Strahler / Horton Rb</div>
+                <div class="geo-kpi-val">Ord. {ord_max} · Rb {rb_mean:.2f}</div>
+                <div class="geo-kpi-sub" style="color:{rb_col};">{rb_lbl}</div>
+              </div>
+              <div class="geo-kpi-card" style="--accent:#7c3aed;">
+                <div class="geo-kpi-lbl">Acumulación Máx. D8</div>
+                <div class="geo-kpi-val">{acc_max_val:,.0f} px</div>
+                <div class="geo-kpi-sub" style="color:#6d28d9;">~{area_aport_km2:,.1f} km² aportantes</div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # 5) Visor Principal (Hidro-Geológico SGC si toggle ON, o modo D8 seleccionado)
+        if ver_geo_hidro and gdf_zona is not None and not gdf_zona.empty:
+            try:
+                from modules.geomorfologia_geologia_engine import render_visor_hidro_geologia_sgc
+                render_visor_hidro_geologia_sgc(nombre_zona, gdf_zona, gdf_rios=gdf_rios, height=540)
+            except Exception as exc_hg:
+                st.warning(f"Visor hidro-geológico no disponible: {exc_hg}")
+        elif modo_viz == "Raster (Acumulación)":
+            acc_viz = acc.copy().astype(np.float32)
+            try:
+                if gdf_zona is not None and not gdf_zona.empty:
+                    mask_poly = features.rasterize(
+                        ((g, 1) for g in gdf_zona.to_crs(meta["crs"]).geometry),
+                        out_shape=acc.shape, transform=transform, fill=0, dtype="uint8",
+                    )
+                    acc_viz = np.where(mask_poly == 1, acc_viz, np.nan)
+            except Exception:
+                pass
+            h_a, w_a = acc_viz.shape
+            fac_a = max(1, int(max(h_a, w_a) / 480) + 1)
+            fig_acc = px.imshow(
+                np.log1p(np.maximum(0.0, acc_viz[::fac_a, ::fac_a])),
+                color_continuous_scale="Blues",
+                title=f"Acumulación de Flujo D8 (log₁₊ₐ) — {nombre_zona}",
+                labels={"color": "log(1 + acc)"},
+            )
+            fig_acc.update_layout(height=540, margin=dict(l=8, r=8, t=38, b=8), xaxis=dict(visible=False), yaxis=dict(visible=False))
+            st.plotly_chart(fig_acc, use_container_width=True, config={"scrollZoom": True})
+        else:
+            fig = go.Figure()
+            if g4326 is not None and not g4326.empty:
+                poly = g4326.geometry.iloc[0]
+                ext_p = poly if poly.geom_type == "Polygon" else max(poly.geoms, key=lambda a: a.area)
+                xx, yy = ext_p.exterior.coords.xy
+                fig.add_trace(go.Scattermapbox(
+                    mode="lines", lon=list(xx), lat=list(yy),
+                    line={"width": 2.4, "color": "#0f766e"},
+                    name=f"Límite {nombre_zona}",
+                ))
+
+            if modo_viz == "Vectores (Líneas)":
+                if gdf_rios is not None and not gdf_rios.empty:
+                    r43 = gdf_rios.to_crs("EPSG:4326")
+                    colores_ord = {1: "#38bdf8", 2: "#0284c7", 3: "#1d4ed8", 4: "#1e3a8a", 5: "#0f172a"}
+                    for ord_v in sorted(r43["Orden_Strahler"].unique()):
+                        lo_l, la_l, tx_l = [], [], []
+                        for _, row in r43[r43["Orden_Strahler"] == ord_v].iterrows():
+                            gm = row.geometry
+                            lns = [gm] if gm.geom_type == "LineString" else (list(gm.geoms) if gm.geom_type == "MultiLineString" else [])
+                            for sg in lns:
+                                xs_l, ys_l = sg.xy
+                                lo_l.extend(list(xs_l) + [None])
+                                la_l.extend(list(ys_l) + [None])
+                                tx_l.extend([f"Cauce Orden {int(ord_v)} ({float(row['longitud_km']):.2f} km)"] * (len(xs_l) + 1))
+                        fig.add_trace(go.Scattermapbox(
+                            mode="lines", lon=lo_l, lat=la_l, text=tx_l, hoverinfo="text",
+                            line={"width": 1.2 + (int(ord_v) * 0.85), "color": colores_ord.get(min(5, int(ord_v)), "#0f172a")},
+                            name=f"Orden {int(ord_v)}",
+                        ))
+                else:
+                    st.warning("No se detectaron cauces con este umbral. Reduce el *Umbral Acumulación* a la izquierda.")
+            else:
+                try:
+                    with st.spinner("Calculando cuenca aportante / divisoria..."):
+                        catch = grid.catchment(x=xp_val, y=yp_val, fdir=fdir, dirmap=dirmap, xytype="index")
+                        geoms = [shape(g) for g, v in features.shapes(np.ascontiguousarray(catch, dtype=np.uint8), transform=transform) if v > 0]
+                        if geoms:
+                            gdf_c = gpd.GeoDataFrame({"geometry": geoms}, crs=crs_actual).dissolve().to_crs("EPSG:4326")
+                            area_c_km2 = float(gdf_c.to_crs("EPSG:3116").area.sum()) / 1e6
+                            if modo_viz == "Catchment (Mascara)":
+                                fig.add_trace(go.Choroplethmapbox(
+                                    geojson=gdf_c.geometry.__geo_interface__,
+                                    locations=gdf_c.index, z=[1] * len(gdf_c),
+                                    colorscale=[[0, "#0284c7"], [1, "#0284c7"]],
+                                    showscale=False, marker_opacity=0.42, name=f"Cuenca ({area_c_km2:.1f} km²)",
+                                ))
+                            else:
+                                g_ext = gdf_c.geometry.iloc[0]
+                                g_ext = g_ext if g_ext.geom_type == "Polygon" else max(g_ext.geoms, key=lambda a: a.area)
+                                xc, yc = g_ext.exterior.coords.xy
+                                fig.add_trace(go.Scattermapbox(
+                                    mode="lines", lon=list(xc), lat=list(yc),
+                                    line={"width": 3.0, "color": "#dc2626"},
+                                    name=f"Divisoria ({area_c_km2:.1f} km²)",
+                                ))
+                            st.markdown(f'<div class="geo-banner-diag"><b>Cuenca delimitada desde X:{xp_val}, Y:{yp_val}:</b> área aportante calculada = <b>{area_c_km2:,.2f} km²</b>.</div>', unsafe_allow_html=True)
+                except Exception as exc_c:
+                    st.warning(f"No fue posible delimitar el catchment en ({xp_val}, {yp_val}): {exc_c}")
+
+            fig.update_layout(
+                mapbox_style="open-street-map",
+                mapbox_zoom=zoom_auto,
+                mapbox_center={"lat": lat_c, "lon": lon_c},
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0),
+                height=540,
+                margin=dict(l=0, r=0, t=30, b=0),
+            )
+            st.session_state["fig_mapa_hidro"] = fig
+            st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+
+    # 6) Resumen Horton–Strahler y descarga directa bajo el mapa
+    if df_str is not None and not df_str.empty:
+        st.markdown('<div class="geo-sec-hdr">📊 Jerarquía Fluvial Horton–Strahler y Descarga</div>', unsafe_allow_html=True)
+        ch1, ch2 = st.columns([1.35, 1.0])
+        with ch1:
+            fig_sb = go.Figure(go.Bar(
+                x=[f"Orden {int(o)}" for o in df_str["Orden_Strahler"]],
+                y=df_str["Longitud_Km"],
+                marker_color=["#38bdf8", "#0284c7", "#1d4ed8", "#1e3a8a", "#0f172a"][: len(df_str)],
+                text=[f"{l:.1f} km ({int(n)} seg.)" for l, n in zip(df_str["Longitud_Km"], df_str["Num_Segmentos"])],
+                textposition="outside",
+            ))
+            fig_sb.update_layout(
+                title="Longitud y Número de Cauces por Orden Strahler",
+                yaxis=dict(title="Longitud (km)", range=[0, max(5.0, float(df_str["Longitud_Km"].max()) * 1.25)]),
+                height=240, margin=dict(l=8, r=8, t=34, b=24),
+            )
+            st.plotly_chart(fig_sb, use_container_width=True)
+        with ch2:
+            df_show = df_str.rename(columns={"Orden_Strahler": "Orden", "Num_Segmentos": "Segmentos", "Longitud_Km": "Longitud (km)"}).copy()
+            df_show["% Red"] = (df_show["Longitud (km)"] / max(1e-6, long_tot_km) * 100.0).round(1)
+            df_show["Longitud (km)"] = df_show["Longitud (km)"].round(2)
+            st.dataframe(df_show, width="stretch", hide_index=True, height=185)
+            if gdf_rios is not None and not gdf_rios.empty:
+                st.download_button(
+                    "🌊 Descargar Red Horton–Strahler (.geojson)",
+                    data=gdf_rios.to_crs("EPSG:4326").to_json(),
+                    file_name=f"Red_Horton_Strahler_{slug}.geojson",
+                    mime="application/json",
+                    width="stretch",
+                    key=f"dl_hidro_gj_{slug}",
+                )
