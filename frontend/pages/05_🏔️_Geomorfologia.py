@@ -426,83 +426,32 @@ if gdf_zona_seleccionada is not None:
             # --- TAB 1: 3D Y CURVAS ---
             # =====================================================================
             with tab1:
-                c1, c2 = st.columns([1, 4])
-                with c1:
-                    st.markdown("#### Visualización")
-                    exag = st.slider("Exageración Vertical:", 0.5, 5.0, 1.5, 0.1, key="z_exag")
-                    st.markdown("---")
-                    
-                    escala_color = st.selectbox(
-                        "🎨 Escala de Color:",
-                        options=["Earth", "Viridis", "Turbo", "Oryel", "IceFire", "Magma", "Cividis", "haline", "deep"],
-                        index=0,
-                        key="color_3d"
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_3d_pro
+                    render_tab_3d_pro(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        transform=transform,
+                        factor=factor,
                     )
-                    st.markdown("---")
-                    
-                    ver_curvas = st.toggle("Ver Curvas de Nivel", value=True)
-                    intervalo_curvas = st.select_slider("Intervalo (m):", options=[10, 25, 50, 100], value=50)
-                    
-                with c2:
-                    arr_3d = arr_elevacion[::factor, ::factor]
-                    contours_conf = dict(z=dict(show=ver_curvas, start=np.nanmin(arr_elevacion), end=np.nanmax(arr_elevacion), size=intervalo_curvas, color="white", usecolormap=False, project_z=False))
-                    
-                    fig = go.Figure(data=[go.Surface(z=arr_3d, colorscale=escala_color, contours=contours_conf, name="Terreno")])
-
-                    if ver_curvas:
-                        try:
-                            import matplotlib.pyplot as plt
-                            min_z, max_z = np.nanmin(arr_elevacion), np.nanmax(arr_elevacion)
-                            levels = np.arange(np.floor(min_z), np.ceil(max_z), intervalo_curvas)
-                            contours_obj = plt.contour(arr_elevacion, levels=levels)
-                            geoms_2d = [] 
-                            for level, collection in zip(levels, contours_obj.collections):
-                                for path in collection.get_paths():
-                                    v = path.vertices
-                                    if len(v) < 2: continue 
-                                    xs_geo, ys_geo = rasterio.transform.xy(transform, v[:, 0], v[:, 1])
-                                    geoms_2d.append({'geometry': LineString(zip(xs_geo, ys_geo)), 'elevation': level})
-                            plt.close() 
-                            if geoms_2d: st.session_state['gdf_contours'] = gpd.GeoDataFrame(geoms_2d, crs=meta['crs'])
-                        except: pass
-
-                    fig.update_layout(
-                        title="Terreno 3D (Curvas Nativas)", 
-                        autosize=True, 
-                        height=900, 
-                        scene=dict(
-                            aspectmode='manual', 
-                            aspectratio=dict(x=1, y=1, z=0.2*exag), 
-                            camera=dict(eye=dict(x=1.5, y=1.5, z=1.5)),
-                            xaxis=dict(autorange='reversed')
-                        ), 
-                        margin=dict(l=0, r=0, b=0, t=40)
-                    )
-                    st.plotly_chart(fig, width="stretch", config={'scrollZoom': True})
-                    
-                    del fig
-                    del arr_3d
-                    import gc; gc.collect()
+                except Exception as _exc_t1:
+                    st.error(f'Error en Modelo 3D Pro: {_exc_t1}')
 
             # =====================================================================
             # --- TAB 2: PENDIENTES ---
             # =====================================================================
             with tab2:
-                st.subheader("Mapa de Pendientes")
-                st.info(texto_analisis, icon="🤖") 
-                
-                fig_slope = px.imshow(slope_deg[::factor, ::factor], color_continuous_scale='Turbo', labels={'color': 'Grados'}, title=f"Pendientes: {nombre_zona}")
-                fig_slope.update_layout(height=700, dragmode='pan', hovermode='closest')
-                st.plotly_chart(fig_slope, config={'scrollZoom': True, 'displayModeBar': True})
-
-                slope_flat = slope_deg[~np.isnan(slope_deg)].flatten()
-                if len(slope_flat) > 0:
-                    bins = [0, 3, 7, 12, 25, 50, 90]
-                    labels = ['Plano', 'Suave', 'Inclinado', 'Ondulado', 'Escarpado', 'Muy Escarpado']
-                    cats = pd.cut(slope_flat, bins=bins, labels=labels)
-                    counts = cats.value_counts().sort_index()
-                    df_slopes = pd.DataFrame({'Categoría': list(labels), '%': [(counts.get(lbl, 0)/len(slope_flat)*100).round(1) for lbl in labels]}).astype(str)
-                    st.dataframe(df_slopes.T)
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_pendientes_pro
+                    render_tab_pendientes_pro(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        factor=factor,
+                    )
+                except Exception as _exc_t2:
+                    st.error(f'Error en Pendientes Pro: {_exc_t2}')
 
             # =====================================================================
             # --- TAB 3: HIPSOMETRÍA ---
@@ -523,7 +472,7 @@ if gdf_zona_seleccionada is not None:
 
             with tab4:
                 import math
-                st.subheader(f"🌊 Hidrología: Red de Drenaje y Cuencas - {nombre_zona}")
+                st.markdown(f'<div class="geo-sec-hdr">🌊 Hidrología: Red de Drenaje Horton-Strahler y Acumulación — {nombre_zona}</div>', unsafe_allow_html=True)
                 
                 c_conf, c_map = st.columns([1, 3])
                 with c_conf:
@@ -704,7 +653,7 @@ if gdf_zona_seleccionada is not None:
                         
             # --- TAB 6: ÍNDICES Y MODELACIÓN ---
             with tab6:
-                st.subheader(f"📊 Panel Hidrológico: {nombre_zona}")
+                st.markdown(f'<div class="geo-sec-hdr">📊 Índices Morfométricos, Tiempo de Concentración y Caudal Pico — {nombre_zona}</div>', unsafe_allow_html=True)
                 try:
                     gdf_metric = gdf_zona_seleccionada.to_crs("EPSG:3116")
                     geom = gdf_metric.geometry.iloc[0]
@@ -723,7 +672,7 @@ if gdf_zona_seleccionada is not None:
                     desnivel_m = max_el - min_el
                     pendiente_cauce_m_m = desnivel_m / (longitud_axial_km * 1000)
                     
-                    st.markdown("##### 📐 Índices Morfométricos")
+                    st.markdown('<div class="geo-sec-hdr">📐 Parámetros Morfométricos Clásicos (Horton / Gravelius)</div>', unsafe_allow_html=True)
                     c1, c2, c3, c4 = st.columns(4)
                     c1.metric("Área (A)", f"{area_km2:.2f} km²")
                     c2.metric("Perímetro (P)", f"{perimetro_km:.2f} km")
@@ -753,7 +702,7 @@ if gdf_zona_seleccionada is not None:
                 }
                     
                     if st.session_state.get('geomorfo_strahler_df') is not None:
-                        st.markdown("##### 🌊 Red de Drenaje y Potencial Ripario (Strahler)")
+                        st.markdown('<div class="geo-sec-hdr">🌊 Red de Drenaje y Jerarquía Fluvial (Strahler)</div>', unsafe_allow_html=True)
                         df_str = st.session_state['geomorfo_strahler_df']
                         
                         c_str1, c_str2 = st.columns([1, 1.5])
@@ -768,7 +717,7 @@ if gdf_zona_seleccionada is not None:
                             fig_str.update_layout(height=250, margin=dict(t=30, b=0, l=0, r=0), xaxis=dict(tickmode='linear', dtick=1))
                             st.plotly_chart(fig_str, width="stretch")
                     
-                    st.markdown("##### ⏱️ Tiempo de Concentración (Tc) y Caudales")
+                    st.markdown('<div class="geo-sec-hdr">⏱️ Tiempo de Concentración (Tc) y Caudal Pico de Diseño</div>', unsafe_allow_html=True)
                     col_tc, col_q = st.columns(2)
                     
                     with col_tc:
@@ -871,7 +820,7 @@ if gdf_zona_seleccionada is not None:
             # --- TAB 8: DELIMITACIÓN Y MORFOMETRÍA DE CUENCAS ---
             # =====================================================================
             with tab8:
-                st.markdown("### 💧 Motor de Delimitación y Análisis Morfométrico")
+                st.markdown(f'<div class="geo-sec-hdr">💧 Delimitación Interactiva de Microcuencas (Pour Point) — {nombre_zona}</div>', unsafe_allow_html=True)
                 st.info("👇 **Haz clic en el mapa** sobre el cauce de un río. El sistema delimitará la cuenca aportante y calculará su morfometría.")
                 
                 c_mapa_pour, c_controles_pour = st.columns([2, 1])
@@ -1101,88 +1050,20 @@ if gdf_zona_seleccionada is not None:
 
             # --- TAB 5: DESCARGAS ---
             with tab5:
-                st.subheader("Centro de Descargas")
-                st.caption("Descarga los productos generados en las pestañas anteriores.")
-                
-                c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
-                
-                with c1:
-                    st.write("🏔️ **DEM**")
-                    c1.download_button("💾 .TIF", to_tif(arr_elevacion, meta), f"DEM_{nombre_zona}.tif")
-                
-                with c2:
-                    st.write("〰️ **Curvas**")
-                    if st.session_state['gdf_contours'] is not None:
-                        c2.download_button("💾 .JSON", st.session_state['gdf_contours'].to_json(), f"Curvas_{nombre_zona}.geojson", "application/json")
-                    else: st.warning("⚠️ Ver Tab 3D")
-
-                with c3:
-                    st.write("📐 **Pendiente**")
-                    slope_meta = meta.copy(); slope_meta.update(dtype=rasterio.float32)
-                    c3.download_button("💾 .TIF", to_tif(slope_deg, slope_meta), f"Slope_{nombre_zona}.tif")
-
-                with c4:
-                    st.write("📈 **Hipso**")
-                    try:
-                        elevs_sort = np.sort(elevs_valid)[::-1]
-                        df_hyp = pd.DataFrame({"Porcentaje_Area": np.linspace(0, 100, len(elevs_sort)), "Altitud": elevs_sort})
-                        c4.download_button("💾 .CSV", df_hyp.to_csv(index=False).encode('utf-8'), f"Hipsometria_{nombre_zona}.csv", "text/csv")
-                    except: st.error("Error calc.")
-
-                with c5:
-                    st.write("🌊 **Ríos**")
-                    if st.session_state['gdf_rios'] is not None:
-                        c5.download_button("💾 .JSON", st.session_state['gdf_rios'].to_json(), f"Rios_{nombre_zona}.geojson", "application/json")
-                    else: st.warning("⚠️ Ver Tab Hidro")
-
-                with c6:
-                    st.write("📊 **Índices**")
-                    if st.session_state['df_indices'] is not None:
-                        c6.download_button("💾 .CSV", st.session_state['df_indices'].to_csv(index=False).encode('utf-8'), f"Indices_{nombre_zona}.csv", "text/csv")
-                    else: st.warning("⚠️ Ver Tab Índices")
-
-                with c7:
-                    st.write("🟦 **Cuenca**")
-                    if st.session_state['catchment_raster'] is not None:
-                        catch_meta = meta.copy(); catch_meta.update(dtype=rasterio.uint8, nodata=0)
-                        c7.download_button("💾 .TIF", to_tif(st.session_state['catchment_raster'].astype(np.uint8), catch_meta), f"Catchment_{nombre_zona}.tif")
-                    else: st.warning("⚠️ Calc. Tab Hidro")
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.markdown("#### 🌐 Mapas Interactivos y Vectores SIG")
-                col_d1, col_d2, col_d3 = st.columns(3)
-                
-                with col_d1:
-                    if 'fig_mapa_hidro' in st.session_state and st.session_state['fig_mapa_hidro'] is not None:
-                        st.download_button("📥 Mapa Interactivo (HTML)", st.session_state['fig_mapa_hidro'].to_html(include_plotlyjs='cdn'), f"Mapa_Hidrologia_{nombre_zona}.html", "text/html", width="stretch")
-                    else: st.info("⚠️ Genera el mapa en Tab Hidrología primero.")
-                
-                with col_d2:
-                    if st.session_state.get('gdf_rios') is not None:
-                        st.download_button("📥 Red de Drenaje (GeoJSON)", st.session_state['gdf_rios'].to_crs("EPSG:4326").to_json(), f"Red_Drenaje_Strahler_{nombre_zona}.geojson", "application/json", width="stretch")
-                    else: st.info("⚠️ Calcula los ríos en Tab Hidrología primero.")
-                        
-                with col_d3:
-                    if st.session_state.get('gdf_rios') is not None:
-                        import tempfile, zipfile
-                        from io import BytesIO
-                        
-                        def create_shp_zip():
-                            temp_dir = tempfile.mkdtemp()
-                            shp_path = os.path.join(temp_dir, f"Drenaje_{nombre_zona}".replace(" ", "_") + ".shp")
-                            gdf_export = st.session_state['gdf_rios'].to_crs("EPSG:4326").copy()
-                            if 'Orden_Strahler' in gdf_export.columns: gdf_export = gdf_export.rename(columns={'Orden_Strahler': 'Orden_Stra'})
-                            if 'longitud_km' in gdf_export.columns: gdf_export = gdf_export.rename(columns={'longitud_km': 'Long_km'})
-                            gdf_export.to_file(shp_path, driver='ESRI Shapefile')
-                            
-                            zip_buffer = BytesIO()
-                            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                                for root, dirs, files in os.walk(temp_dir):
-                                    for file in files: zip_file.write(os.path.join(root, file), arcname=file)
-                            return zip_buffer.getvalue()
-                            
-                        st.download_button("📥 Red de Drenaje (Shapefile .zip)", create_shp_zip(), f"Shapefile_Drenaje_{nombre_zona}.zip", "application/zip", width="stretch")
-                    else: st.info("⚠️ Calcula los ríos en Tab Hidrología primero.")
+                try:
+                    from modules.geomorfologia_fractal_bridge import render_tab_descargas_pro
+                    render_tab_descargas_pro(
+                        nombre_zona=nombre_zona,
+                        arr_elevacion=arr_elevacion,
+                        meta=meta,
+                        elevs_valid=elevs_valid,
+                        min_el=min_el,
+                        max_el=max_el,
+                        mean_el=mean_el,
+                        to_tif_fn=to_tif,
+                    )
+                except Exception as _exc_t5:
+                    st.error(f'Error en Centro de Descargas Pro: {_exc_t5}')
 
 else:
     st.info("👈 Selecciona una zona.")
